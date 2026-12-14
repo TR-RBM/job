@@ -222,6 +222,13 @@ fn signals_reach_only_the_job(name: &str, narrow: bool) {
     scene.wait_file("bystander/ready");
     let mut delivered = 0;
     for round in 0..ROUNDS {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while scene.number("work/progress").unwrap_or(0) < (round + 1) * 4
+            || scene.number("bystander/progress").unwrap_or(0) < (round + 1) * 2
+        {
+            assert!(Instant::now() < deadline, "no churn before signal {round}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         if round % 5 == 0 {
             let sent = scene.job(&["signal", "-s", "USR1", "1"]);
             assert!(

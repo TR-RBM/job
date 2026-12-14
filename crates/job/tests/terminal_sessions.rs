@@ -274,8 +274,18 @@ fn smallest_attached_terminal_sets_shared_size() {
     small.send(1, b"size\n");
     small.until("20 60");
     drop(small);
-    large.send(1, b"size\n");
-    large.until("40 120");
+    for round in 0.. {
+        large.send(1, format!("size\nasked-{round}\n").as_bytes());
+        large.until(&format!("received:asked-{round}"));
+        if large.screen.screen().contents().contains("40 120") {
+            break;
+        }
+        assert!(
+            round < 1200,
+            "the size stayed small after the small client left"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 #[test]

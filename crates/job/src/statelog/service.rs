@@ -890,6 +890,7 @@ impl Held {
     fn ended(&mut self) -> io::Result<()> {
         let mut ends = std::mem::take(&mut self.ends);
         let mut fresh: Vec<(Meta, Vec<u8>)> = Vec::new();
+        let mut rewritten: Vec<Meta> = Vec::new();
         for (meta, mut record) in ends.drain(..) {
             if self.log.archived(meta.id, meta.attempt) {
                 let mut new: Value = serde_json::from_slice(&record)?;
@@ -905,6 +906,7 @@ impl Held {
                     record = serde_json::to_vec(&new)?;
                 }
                 self.log.rewrite(meta, &record).map_err(refused)?;
+                rewritten.push(meta);
             } else if let Some(earlier) = fresh
                 .iter_mut()
                 .find(|(other, _)| (other.id, other.attempt) == (meta.id, meta.attempt))
@@ -913,6 +915,12 @@ impl Held {
             } else {
                 fresh.push((meta, record));
             }
+        }
+        for meta in &rewritten {
+            self.appended(
+                Kind::Ended,
+                &json!({"id": meta.id, "attempt": meta.attempt}),
+            )?;
         }
         if fresh.is_empty() {
             return Ok(());

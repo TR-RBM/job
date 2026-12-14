@@ -30,10 +30,10 @@ jobs:
       - name: Allow user namespaces
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
-      - name: Install the manual and completion checkers and the PAM headers
+      - name: Install the manual and completion checkers, the PAM headers and mkfs.erofs
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends groff mandoc fish libpam0g-dev
+          sudo apt-get install -y --no-install-recommends groff mandoc fish libpam0g-dev erofs-utils
 
       - uses: Swatinem/rust-cache@v2
 

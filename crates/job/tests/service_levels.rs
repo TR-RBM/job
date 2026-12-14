@@ -416,6 +416,12 @@ fn handed(command: &mut Command, pairs: &[(i32, i32)]) {
                 }
                 parked.push(high);
             }
+            libc::syscall(
+                libc::SYS_close_range,
+                3 as libc::c_uint,
+                libc::c_uint::MAX,
+                libc::CLOSE_RANGE_CLOEXEC,
+            );
             for (high, (_, to)) in parked.iter().zip(&pairs) {
                 if libc::dup2(*high, *to) < 0 {
                     return Err(std::io::Error::last_os_error());

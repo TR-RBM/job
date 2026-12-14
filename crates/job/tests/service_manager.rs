@@ -530,7 +530,7 @@ fn systemd_units_pass_static_verification_where_systemd_is_installed() {
     std::fs::create_dir_all(base.join("bin")).unwrap();
     std::os::unix::fs::symlink(JOB, base.join("bin/jobd")).unwrap();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/systemd");
-    let mut failures = Vec::new();
+    let mut units = Vec::new();
     for (template, scope, name) in [
         ("jobd.service.in", "--system", "jobd.service"),
         ("jobd-user.service.in", "--user", "jobd.service"),
@@ -552,6 +552,10 @@ fn systemd_units_pass_static_verification_where_systemd_is_installed() {
         std::fs::create_dir_all(&directory).unwrap();
         let path = directory.join(name);
         std::fs::write(&path, unit).unwrap();
+        units.push((template, scope, path));
+    }
+    let mut failures = Vec::new();
+    for (template, scope, path) in units {
         let output = Command::new("systemd-analyze")
             .args(["verify", "--man=no", scope])
             .arg(&path)
