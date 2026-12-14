@@ -103,7 +103,7 @@ const CATALOGUE: &[(&str, &str)] = &[
     ),
     (
         "native does not carry the internal output stream; use the request output",
-        "native überträgt den internen Ausgabestrom nicht; nimm die Anfrage output",
+        "native überträgt den internen Ausgabe-Stream nicht; nimm die Anfrage output",
     ),
     (
         "native carries reading requests only; send a change as the words of a job command with the request command",
@@ -157,6 +157,10 @@ const CATALOGUE: &[(&str, &str)] = &[
     (
         "`cursor` in the arguments of jobs is not a cursor of this service; send one from an earlier answer unchanged",
         "`cursor` in den Argumenten von jobs ist kein Cursor dieses Dienstes; schick einen aus einer früheren Antwort unverändert",
+    ),
+    (
+        "the page of subscribe takes the orders activity, id, started and ended; ask for the orders memory and cpu with jobs",
+        "die Seite von subscribe nimmt die Reihenfolgen activity, id, started und ended; frag nach den Reihenfolgen memory und cpu mit jobs",
     ),
     (
         "the cursor belongs to another order or filter; send it with the order and filter of the answer it came from, or ask without a cursor",
@@ -226,15 +230,50 @@ const CATALOGUE: &[(&str, &str)] = &[
         "interest needs a subscription on the same connection; send subscribe first",
         "interest braucht ein Abonnement auf derselben Verbindung; schick zuerst subscribe",
     ),
+    (
+        "names needs `kind`: a value kind of grammar or commands",
+        "names braucht `kind`: eine Wertart aus grammar oder commands",
+    ),
+    (
+        "`limit` in the arguments of names is from 1 to {limit}",
+        "`limit` in den Argumenten von names liegt zwischen 1 und {limit}",
+    ),
+    (
+        "the service lists no names of the kind `{kind}`",
+        "der Dienst nennt keine Namen der Art `{kind}`",
+    ),
+    (
+        "a user lists no integrations; they are for root and the members of wheel",
+        "ein Benutzer listet keine Integrationen auf; sie sind für root und die Mitglieder von wheel",
+    ),
+    (
+        "`{member}` in the arguments of report must be {wanted}",
+        "`{member}` in den Argumenten von report muss {wanted} sein",
+    ),
+    (
+        "a line of text without control characters",
+        "eine Textzeile ohne Steuerzeichen",
+    ),
+    (", at most {most} bytes", ", höchstens {most} Bytes"),
+    ("an object or null", "ein Objekt oder null"),
+    ("a list of lines", "eine Liste von Zeilen"),
+    (", at most {most} of them", ", höchstens {most} davon"),
+    (
+        "report is answered only to a process the service can identify",
+        "report wird nur einem Prozess beantwortet, den der Dienst erkennen kann",
+    ),
+    (
+        "report is answered only to a process inside a running Job; it reports for its own Job",
+        "report wird nur einem Prozess in einem laufenden Job beantwortet; er meldet für seinen eigenen Job",
+    ),
+    (
+        "report takes `progress`, `waiting` and `paused`, not `{member}`",
+        "report nimmt `progress`, `waiting` und `paused`, nicht `{member}`",
+    ),
 ];
 
 pub fn message(key: &str) -> String {
-    let locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
-        .iter()
-        .filter_map(|name| std::env::var(name).ok())
-        .find(|value| !value.is_empty())
-        .unwrap_or_default();
-    if locale.starts_with("de") {
+    if crate::reader::german() {
         CATALOGUE
             .iter()
             .find(|(english, _)| *english == key)

@@ -60,6 +60,58 @@ pub fn parse_bytes(text: &str) -> Result<u64, String> {
     Ok((value * unit_bytes as f64).round() as u64)
 }
 
+pub fn parse_deadline_ms(text: &str, now_ms: u64) -> Result<u64, String> {
+    let refused = || {
+        format!(
+            "--deadline takes +DURATION, such as +2h, or a UTC time YYYY-MM-DDTHH:MM:SSZ, not {text}"
+        )
+    };
+    if let Some(after) = text.strip_prefix('+') {
+        return parse_duration_ms(after).map(|duration| now_ms.saturating_add(duration));
+    }
+    let bytes = text.as_bytes();
+    if bytes.len() != 20
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b'T'
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+        || bytes[19] != b'Z'
+    {
+        return Err(refused());
+    }
+    let number = |from: usize, to: usize| text.get(from..to)?.parse::<i64>().ok();
+    let (Some(year), Some(month), Some(day), Some(hour), Some(minute), Some(second)) = (
+        number(0, 4),
+        number(5, 7),
+        number(8, 10),
+        number(11, 13),
+        number(14, 16),
+        number(17, 19),
+    ) else {
+        return Err(refused());
+    };
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return Err(refused());
+    }
+    let shifted = if month <= 2 { year - 1 } else { year };
+    let era = shifted.div_euclid(400);
+    let of_era = shifted - era * 400;
+    let of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let of_cycle = of_era * 365 + of_era / 4 - of_era / 100 + of_year;
+    let days = era * 146_097 + of_cycle - 719_468;
+    let seconds = days * 86_400 + hour * 3_600 + minute * 60 + second;
+    u64::try_from(seconds)
+        .ok()
+        .and_then(|seconds| seconds.checked_mul(1000))
+        .ok_or_else(refused)
+}
+
 pub fn parse_duration_ms(text: &str) -> Result<u64, String> {
     let text = text.trim();
     let split = text
@@ -138,6 +190,23 @@ pub fn format_rate(bits_per_second: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_deadline_is_a_utc_time_or_a_duration_from_now() {
+        assert_eq!(
+            parse_deadline_ms("2026-10-14T03:00:00Z", 0),
+            Ok(1_791_946_800_000)
+        );
+        assert_eq!(
+            parse_deadline_ms("2000-02-29T23:59:59Z", 0),
+            Ok(951_868_799_000)
+        );
+        assert_eq!(parse_deadline_ms("+90s", 1_000), Ok(91_000));
+        assert!(parse_deadline_ms("2026-13-01T00:00:00Z", 0).is_err());
+        assert!(parse_deadline_ms("2026-10-14 03:00:00", 0).is_err());
+        assert!(parse_deadline_ms("tomorrow", 0).is_err());
+    }
+
     use super::*;
 
     #[test]

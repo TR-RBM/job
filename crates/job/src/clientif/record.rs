@@ -56,6 +56,19 @@ pub fn figures(
     now: u64,
     table: &mut Option<Vec<crate::procs::Stat>>,
 ) -> serde_json::Map<String, Value> {
+    let mut figures = measured(subject, now, table);
+    let report = super::report::of(subject.id);
+    if !report.is_null() {
+        figures.insert("report".to_owned(), report);
+    }
+    figures
+}
+
+fn measured(
+    subject: &Subject,
+    now: u64,
+    table: &mut Option<Vec<crate::procs::Stat>>,
+) -> serde_json::Map<String, Value> {
     let sample = subject.sample.as_ref();
     match &subject.cgroup {
         Some(path) => {
@@ -68,6 +81,10 @@ pub fn figures(
             }
             let mut figures = counters.written();
             figures.insert("cpu_at_ms".to_owned(), Value::from(now));
+            for (name, value) in measure::traffic(path) {
+                figures.insert(name.to_owned(), value);
+            }
+            figures.insert("devices".to_owned(), measure::devices(path));
             figures
         }
         None => {
@@ -110,6 +127,8 @@ pub fn figures(
                 "oom_kill",
                 "oom_group_kill",
                 "pids_max_events",
+                "received",
+                "sent",
             ] {
                 figures.insert(name.to_owned(), Value::from("not_measured"));
             }

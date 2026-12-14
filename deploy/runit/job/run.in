@@ -16,4 +16,4 @@ echo $$ > "$CG/daemon/cgroup.procs"
 
 HOME=$(getent passwd "$SERVICE_USER" | cut -d: -f6)
 export HOME
-exec chpst -u "$SERVICE_USER:$SERVICE_GROUP${SOCKET_GROUP:+:$SOCKET_GROUP}" "$BIN" --foreground 2>&1
+exec chpst -u "$SERVICE_USER:$SERVICE_GROUP${SOCKET_GROUP:+:$SOCKET_GROUP}" "$BIN" --foreground --level user 2>&1

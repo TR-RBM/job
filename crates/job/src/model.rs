@@ -34,6 +34,10 @@ pub struct Declared {
     pub wall_ms: Option<u64>,
     #[serde(default)]
     pub confine: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preemptible: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lasting: bool,
     #[serde(default)]
     pub allow_write: Vec<PathBuf>,
     #[serde(default)]
@@ -56,6 +60,59 @@ pub struct Declared {
     pub labels: std::collections::BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stdin: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<Box<crate::services::Identity>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub console: Option<std::path::PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_as: Option<crate::isolation::subordinate::RunAs>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub views: Vec<crate::images::run::View>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after: Vec<Dependency>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retries: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_directory: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_directory: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub listen: Vec<crate::services::listen::Socket>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<crate::services::domain::Domain>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub verifies_passwords: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub may_act: Vec<crate::services::domain::Grant>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_to: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_user: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Dependency {
+    pub id: u64,
+    pub any: bool,
+}
+
+pub fn dependencies(text: &str, any: bool) -> Result<Vec<Dependency>, String> {
+    text.split(',')
+        .map(|word| {
+            word.trim()
+                .parse::<u64>()
+                .ok()
+                .filter(|id| *id > 0)
+                .map(|id| Dependency { id, any })
+                .ok_or_else(|| format!("--after takes Job numbers separated by commas, not {text}"))
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -326,6 +383,9 @@ pub enum StopKind {
     WorkingDirectoryGone,
     LimitChanged,
     DaemonLost,
+    GuardRefused,
+    GuardUnavailable,
+    Shutdown,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -367,6 +427,8 @@ pub struct ShimResult {
     pub kept_helpers: Vec<String>,
     #[serde(default)]
     pub output_held_open: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_ended_ms: Option<u64>,
     pub usage: Usage,
     pub oom_group_kill: u64,
     #[serde(default)]
@@ -427,12 +489,24 @@ impl State {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Job {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preempted_for: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub preempted_attempts: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dynamic: Option<crate::isolation::subordinate::DynamicId>,
     #[serde(default, flatten)]
     pub durability: crate::durability::Record,
     #[serde(default)]
     pub output_mode: Option<crate::streams::Mode>,
     #[serde(default)]
     pub preset_snapshot: Option<crate::presets::Snapshot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guard: Vec<crate::integrations::guard::Entry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub marks: Vec<crate::integrations::actions::Mark>,
     #[serde(default)]
     pub admission_snapshot: Option<crate::admission::Explanation>,
     #[serde(default)]
@@ -576,6 +650,11 @@ pub struct Env {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Request {
+    Services {
+        verb: String,
+        #[serde(default)]
+        name: Option<String>,
+    },
     PressureControl,
     Pressure {
         id: Option<u64>,
@@ -604,6 +683,8 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         min: Option<u32>,
         request: Box<Request>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        language: Option<String>,
     },
     CancelSelection {
         target: crate::cancellation::Target,
@@ -683,6 +764,39 @@ pub enum Request {
         id: u64,
     },
     Ping,
+    Authenticate {
+        user: String,
+    },
+    Session {
+        user: String,
+    },
+    SshSession {
+        user: String,
+        pid: i32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peer: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        local: Option<String>,
+    },
+    KeyEnroll,
+    Image {
+        words: Vec<String>,
+    },
+    SystemSlot {
+        words: Vec<String>,
+    },
+    ConfigConfirm,
+    Passwd {
+        user: String,
+    },
+    KeyList,
+    KeyRemove {
+        user: String,
+    },
+    Elevate {
+        spec: Box<Spec>,
+        env: Env,
+    },
     QueueAdd {
         name: String,
         change: QueueChange,
@@ -750,6 +864,8 @@ pub struct HostInfo {
     pub surrounding_limits: Option<crate::operations::limits::Surrounding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filesystem_quota: Option<crate::cli2::capability::Feature>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub integrations: Vec<crate::integrations::call::View>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<crate::netpolicy::Report>,
     pub protocol: u32,
@@ -841,6 +957,8 @@ pub enum Response {
     Attached {
         path: PathBuf,
         terminal_protocol: u32,
+        #[serde(default)]
+        history: bool,
     },
     Submitted {
         job: Job,
@@ -872,6 +990,9 @@ pub enum Response {
     Done {
         line: String,
     },
+    Secret {
+        prompt: String,
+    },
     Host {
         info: Box<HostInfo>,
     },
@@ -885,4 +1006,8 @@ pub enum Response {
     Extended {
         answer: Box<crate::cli2::Answer>,
     },
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }

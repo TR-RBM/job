@@ -18,6 +18,8 @@ mod admission;
 mod aggregate;
 mod answer;
 mod attempts;
+mod auth;
+mod broker;
 mod cancellation;
 mod cgroup;
 mod cli2;
@@ -31,24 +33,32 @@ mod daemon;
 mod display;
 mod doctor;
 mod durability;
+mod elevate;
 mod estimate;
 mod filter;
 mod freezer;
+mod grammar;
 mod hook;
 mod host;
 mod idset;
+mod images;
+mod integrations;
 mod io_policy;
 mod isolate;
 mod isolation;
 mod lifecycle;
 mod link;
 mod logfile;
+mod management;
+mod manifest;
+mod mcp;
 mod metrics;
 mod migration;
 mod model;
 mod netpolicy;
 mod netsecret;
 mod objects;
+mod ondemand;
 mod operations;
 mod pacing;
 mod paths;
@@ -60,22 +70,29 @@ mod process;
 mod process_policy;
 mod procs;
 mod query;
+mod reader;
 mod remote;
 mod removal;
 mod rename;
+mod report;
 mod resource_policy;
 mod resource_update;
 mod resources;
 mod schedule;
 mod security;
 mod service;
+mod services;
 mod shell;
 mod shim;
+mod slots;
+#[allow(dead_code)]
+mod statelog;
 mod store;
 mod streams;
 mod templates;
 mod terminal;
 mod units;
+mod users;
 mod wg;
 
 use std::path::PathBuf;
@@ -106,7 +123,7 @@ const USAGE: &str = "usage:
   job suspend ID [--timeout DURATION] [--json]   freeze a local cgroup workload
   job continue ID [--timeout DURATION] [--json]  confirm thawed cgroup state
   job queue|group suspend|continue --recursive PATH [--timeout DURATION] [--json]
-  job attach ID [--detach-key KEY|none]  join a shared terminal; detach: Ctrl-] then d unless set
+  job attach ID [--detach-key KEY|none] [--history]  join a shared terminal; detach: Ctrl-] then d unless set
   job wait ID [--timeout DURATION]    wait quietly and return its exit status
   job status ID                       the answer, or where the job stands
   job log ID [--attempt N] [errors | grep TEXT | lines A..B | tail N | full]
@@ -144,7 +161,7 @@ const USAGE: &str = "usage:
   job screenshot [M] [-o FILE]        a PNG of monitor M (default: the whole screen)
   job screenshot --job ID [-o FILE]   a PNG of the job's window, once it has redrawn all of it
   job screenshot --pid PID [-o FILE]  the same for a process and its children
-  job doctor [--json] [--system]      check this host and the service setup; see jobd(8)
+  job doctor [--json] [--system|--user]  check this host and the service setup; see jobd(8)
   job config check FILE               validate service configuration
   job config init --profile ordinary|legacy FILE  create a configuration
   job config show [--json]             inspect effective service policy and its source
@@ -189,6 +206,7 @@ struct Options {
     summary: bool,
     compatibility: bool,
     on_interrupt: Option<cli2::interrupt::Policy>,
+    elevated: bool,
     command: Vec<String>,
 }
 
@@ -203,6 +221,7 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
         summary: cli_contract::legacy()?,
         compatibility: cli_contract::legacy()?,
         on_interrupt: None,
+        elevated: false,
         command: Vec::new(),
     };
     let mut selected_shell = None;
@@ -245,8 +264,23 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
             i += 1;
             continue;
         }
+        if flag == "--preemptible" {
+            options.declared.preemptible = true;
+            i += 1;
+            continue;
+        }
+        if flag == "--lasting" {
+            options.declared.lasting = true;
+            i += 1;
+            continue;
+        }
         if flag == "--json" {
             options.json = true;
+            i += 1;
+            continue;
+        }
+        if flag == "--elevated" {
+            options.elevated = true;
             i += 1;
             continue;
         }
@@ -335,7 +369,7 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
             "--dir" => options.declared.dir = Some(place(value)?),
             "--on" => {
                 options.declared.on = Some(model::Remote {
-                    target: value.clone(),
+                    target: remote::target(value)?,
                     key: None,
                     options: Vec::new(),
                 })
@@ -348,6 +382,45 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
             "--net-secret-file" => options.declared.net_secret_file = Some(absolute(value)?),
             "--bandwidth" => options.declared.bandwidth = Some(units::parse_rate(value)?),
             "--monitor" => options.declared.monitor = Some(value.clone()),
+            "--bound-to" => {
+                options.declared.bound_to = Some(
+                    value
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|id| *id > 0)
+                        .ok_or_else(|| {
+                            format!("--bound-to takes the number of a Job, not {value}")
+                        })?,
+                )
+            }
+            "--retries" => {
+                options.declared.retries = Some(
+                    value
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|count| (1..=100).contains(count))
+                        .ok_or_else(|| {
+                            format!("--retries takes a number from 1 to 100, not {value}")
+                        })?,
+                )
+            }
+            "--after" => options
+                .declared
+                .after
+                .extend(model::dependencies(value, false)?),
+            "--after-any" => options
+                .declared
+                .after
+                .extend(model::dependencies(value, true)?),
+            "--as" if value == "dynamic" => {
+                options.declared.run_as = Some(isolation::subordinate::parse(value)?);
+            }
+            "--as" => options.declared.as_user = Some(value.clone()),
+            "--image" => options.declared.image = Some(images::digest_for(value)?),
+            "--fs" => options
+                .declared
+                .views
+                .push(images::run::View::parse(value, &absolute(".")?)?),
             "--mem" => options.declared.memory = Some(units::parse_bytes(value)?),
             "--pids" => options.declared.pids = Some(number(value)?),
             "--disk" | "--write-budget" => options.declared.disk = Some(units::parse_bytes(value)?),
@@ -357,6 +430,10 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
                 options.declared.allow_write.push(PathBuf::from(value));
             }
             "--time" => options.declared.wall_ms = Some(units::parse_duration_ms(value)?),
+            "--deadline" => {
+                options.declared.deadline_ms =
+                    Some(units::parse_deadline_ms(value, shim::now_ms())?)
+            }
             "--budget" if value == "none" => options.budget_ms = UNLIMITED_BUDGET_MS,
             "--budget" => options.budget_ms = units::parse_duration_ms(value)?,
             other => return Err(format!("unknown option {other}\n{USAGE}")),
@@ -399,19 +476,59 @@ fn socket() -> PathBuf {
     paths::client_socket().unwrap_or_else(|_| Store::default_root().join(paths::STATE_SOCKET))
 }
 
+fn system_command(rest: &[String]) -> Result<ExitCode, String> {
+    let words: Vec<&str> = rest.iter().map(String::as_str).collect();
+    match words.as_slice() {
+        [] | ["reboot" | "poweroff" | "halt", ..] => ondemand::system::command(rest),
+        ["slot", words @ ..] => {
+            let id = match call(Request::SystemSlot {
+                words: words.iter().map(|word| (*word).to_owned()).collect(),
+            })? {
+                Response::Done { line } => line,
+                Response::Error { message } => return Err(message),
+                other => return Err(format!("unexpected answer {other:?}")),
+            };
+            streams::cli::logs(&[id, "--follow".to_owned()])
+        }
+        ["logs", name, more @ ..] => {
+            let id = match call(Request::Services {
+                verb: "job".to_owned(),
+                name: Some((*name).to_owned()),
+            })? {
+                Response::Done { line } => line,
+                Response::Error { message } => return Err(message),
+                other => return Err(format!("unexpected answer {other:?}")),
+            };
+            let mut arguments = vec![id];
+            arguments.extend(more.iter().map(|word| (*word).to_owned()));
+            streams::cli::logs(&arguments)
+        }
+        [verb] | [verb, _] => {
+            match call(Request::Services {
+                verb: (*verb).to_owned(),
+                name: words.get(1).map(|name| (*name).to_owned()),
+            })? {
+                Response::Done { line } => {
+                    println!("{line}");
+                    Ok(ExitCode::SUCCESS)
+                }
+                Response::Error { message } => Err(message),
+                other => Err(format!("unexpected answer {other:?}")),
+            }
+        }
+        _ => Err(services::message(
+            "usage: job system list | status|start|stop|restart|enable|disable|reset|logs NAME | reboot|poweroff|halt [--dry-run]",
+        )),
+    }
+}
+
 fn call(request: Request) -> Result<Response, String> {
     if let Some(answer) = clientif::invocation::exchange(&request) {
         return answer;
     }
     commands::output::contacted();
     Store::validate_default_selection().map_err(|e| e.to_string())?;
-    let socket = socket();
-    client::call(&socket, &request).map_err(|e| {
-        format!(
-            "job: the daemon does not answer at {} ({e}); run the command directly, or start the daemon with `jobd`; `job doctor` checks the setup",
-            socket.display()
-        )
-    })
+    client::request(&socket(), &request)
 }
 
 fn finish(response: Response, json: bool) -> ExitCode {
@@ -443,6 +560,11 @@ fn finish(response: Response, json: bool) -> ExitCode {
                 println!("{}", serde_json::to_string_pretty(&job).unwrap_or_default());
             } else {
                 println!("{}", answer::pending(&job, shim::now_ms(), None));
+                if job.state.active() {
+                    for line in report::described(job.id) {
+                        println!("{line}");
+                    }
+                }
                 if let Some(line) = streams::quota::summary(&job) {
                     println!("{line}");
                 }
@@ -473,7 +595,8 @@ fn wait_for(id: u64, timeout_ms: u64, json: bool, summary: bool, compatibility: 
         }
         let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let remaining = timeout_ms.saturating_sub(elapsed);
-        match client::call(
+        let asked = std::time::Instant::now();
+        match client::request(
             &socket(),
             &Request::Wait {
                 id,
@@ -519,7 +642,7 @@ fn wait_for(id: u64, timeout_ms: u64, json: bool, summary: bool, compatibility: 
                 return cli_contract::wait_result(response, json, summary, compatibility);
             }
             Err(_) => {
-                let since = lost_since.get_or_insert_with(std::time::Instant::now);
+                let since = lost_since.get_or_insert(asked);
                 if since.elapsed().as_millis() >= u128::from(RECONNECT_WINDOW_MS)
                     || (!compatibility && elapsed >= timeout_ms)
                 {
@@ -578,6 +701,7 @@ fn submit(options: &Options) -> Result<model::Job, String> {
         return Err(format!("no command after --\n{USAGE}"));
     }
     let cwd = clientif::invocation::cwd().map_err(|e| format!("no working directory: {e}"))?;
+    cli_contract::shell_line(&options.command, &cwd)?;
     let spec = client::spec(
         &options.command,
         cwd,
@@ -585,11 +709,19 @@ fn submit(options: &Options) -> Result<model::Job, String> {
         options.declared.clone(),
         options.queue.clone(),
     );
-    match call(Request::Submit {
-        spec: Box::new(spec),
-        env: client::env(),
-        idempotency_key: options.idempotency_key.clone(),
-    })? {
+    let answer = if options.elevated {
+        auth::converse(&Request::Elevate {
+            spec: Box::new(spec),
+            env: client::env(),
+        })?
+    } else {
+        call(Request::Submit {
+            spec: Box::new(spec),
+            env: client::env(),
+            idempotency_key: options.idempotency_key.clone(),
+        })?
+    };
+    match answer {
         Response::Submitted { job } => {
             durability::cli::replay_note(&job);
             Ok(job)
@@ -963,7 +1095,7 @@ fn cancellation_command(args: &[String], kind: objects::Kind) -> Result<ExitCode
 fn main_result() -> Result<ExitCode, String> {
     if service::invoked_as_daemon(std::env::args_os().next().as_deref()) {
         let args: Vec<String> = std::env::args().skip(1).collect();
-        return service::run(&args);
+        return Ok(service::run(&args));
     }
     carry_out(&commands::arguments())
 }
@@ -1063,6 +1195,23 @@ fn carry_out(args: &[String]) -> Result<ExitCode, String> {
                 Response::Error { message } => Err(message),
                 other => Err(format!("unexpected answer {other:?}")),
             }
+        }
+        "release" if rest.iter().any(|word| word == "--guard") => {
+            let (rest, json) = cli2::usage::without_json(rest);
+            let at = rest.iter().position(|word| word == "--guard").unwrap_or(0);
+            let guard = rest
+                .get(at + 1)
+                .ok_or_else(|| lifecycle::message("usage: job release --guard NAME ID"))?;
+            let others: Vec<String> = rest
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| *index != at && *index != at + 1)
+                .map(|(_, word)| word.clone())
+                .collect();
+            if others.len() != 1 {
+                return Err(lifecycle::message("usage: job release --guard NAME ID"));
+            }
+            integrations::cli::override_hold(guard, parse_id(others.first())?, json)
         }
         "release" => {
             let (rest, json) = cli2::usage::without_json(rest);
@@ -1333,14 +1482,34 @@ fn carry_out(args: &[String]) -> Result<ExitCode, String> {
                 other => Err(format!("unexpected answer {other:?}")),
             }
         }
+        "service" => ondemand::stop::command(rest),
+        "system" => system_command(rest),
+        "auth" => auth::command(rest),
+        "login" => auth::login(rest),
+        "ssh-session" => auth::ssh_session(rest),
+        "hold" => auth::hold(rest),
+        "key" => auth::key_command(rest),
+        "passwd" => auth::passwd_command(rest),
+        "session" => services::session::command(rest),
+        "image" => images::command(rest),
         "state" => migration::command(rest)
             .map(|()| ExitCode::SUCCESS)
             .map_err(|e| e.to_string()),
         "signal" => signal_command(rest),
         "audit" => durability::cli::audit_command(rest),
         "events" => operations::cli::command(rest),
+        "config"
+            if matches!(
+                rest.first().map(String::as_str),
+                Some("candidate" | "diff" | "commit" | "discard" | "keep" | "cancel")
+            ) =>
+        {
+            management::history::command("config", rest)
+        }
         "config" => config_command(rest),
+        "change" => management::history::command("change", rest),
         "group" => object_command(objects::Kind::Group, rest),
+        "integration" => integrations::cli::command(rest),
         "run" => {
             let options = parse_options(rest)?;
             if options.declared.terminal.is_some() {
@@ -1362,7 +1531,7 @@ fn carry_out(args: &[String]) -> Result<ExitCode, String> {
             let submitted = submit(&options)?;
             let id = submitted.id;
             if options.declared.terminal.is_some() {
-                return terminal::attach(&socket(), id, None).map(ExitCode::from);
+                return terminal::attach(&socket(), id, None, false).map(ExitCode::from);
             }
             if options.declared.stdin {
                 cli2::stdin::pump(id);
@@ -1380,19 +1549,27 @@ fn carry_out(args: &[String]) -> Result<ExitCode, String> {
             ))
         }
         "attach" => {
-            let (id, detach_key) = match rest {
-                [id] => (id, None),
-                [id, option, key] | [option, key, id] if option == "--detach-key" => {
-                    (id, Some(key.as_str()))
-                }
-                _ => {
-                    return Err(terminal::message(
-                        "usage: job attach ID [--detach-key KEY|none]",
-                        &[],
-                    ));
-                }
+            let usage = || {
+                terminal::message(
+                    "usage: job attach ID [--detach-key KEY|none] [--history]",
+                    &[],
+                )
             };
-            terminal::attach(&socket(), parse_id(Some(id))?, detach_key).map(ExitCode::from)
+            let (mut id, mut detach_key, mut history) = (None, None, false);
+            let mut words = rest.iter();
+            while let Some(word) = words.next() {
+                match word.as_str() {
+                    "--history" if !history => history = true,
+                    "--detach-key" if detach_key.is_none() => {
+                        detach_key = Some(words.next().ok_or_else(usage)?.as_str());
+                    }
+                    _ if id.is_none() && !word.starts_with('-') => id = Some(word),
+                    _ => return Err(usage()),
+                }
+            }
+            let id = id.ok_or_else(usage)?;
+            terminal::attach(&socket(), parse_id(Some(id))?, detach_key, history)
+                .map(ExitCode::from)
         }
         "submit" => {
             let options = parse_options(rest)?;
@@ -1448,7 +1625,7 @@ fn carry_out(args: &[String]) -> Result<ExitCode, String> {
                 .map(|w| absolute(&w[1]))
                 .transpose()?;
             let remote = model::Remote {
-                target: target.clone(),
+                target: remote::target(target)?,
                 key,
                 options: rest
                     .windows(2)
@@ -1508,9 +1685,12 @@ fn carry_out(args: &[String]) -> Result<ExitCode, String> {
                 other => Ok(finish(other, false)),
             }
         }
-        "daemon" => service::run(rest),
+        "daemon" => Ok(service::run(rest)),
         "doctor" => doctor::command(rest),
         "metrics" => metrics::command(rest),
+        "mcp" => mcp::command(rest),
+        "report" => report::command(rest),
+        "mandate" => management::mandate::command(rest),
         "net" => netpolicy::command(rest),
         "shim" => {
             let value = |name: &str| rest.windows(2).find(|w| w[0] == name).map(|w| w[1].clone());
@@ -1522,12 +1702,53 @@ fn carry_out(args: &[String]) -> Result<ExitCode, String> {
                 root: PathBuf::from(root),
             };
             service::access::adopt(rest);
-            if !durability::launch::admitted(&store, id, value("--gate").as_deref()) {
+            shim::write_as_owner(
+                value("--supervisor-uid")
+                    .map(|text| {
+                        text.parse::<u32>()
+                            .map_err(|_| format!("shim: --supervisor-uid takes a uid, not {text}"))
+                    })
+                    .transpose()?,
+            );
+            let handed = match value("--record") {
+                Some(text) => {
+                    let fd = text
+                        .parse::<i32>()
+                        .map_err(|_| format!("shim: --record {text} is not a descriptor"))?;
+                    let read = durability::launch::handed_record(fd);
+                    unsafe { libc::close(fd) };
+                    let (job, env) = read.map_err(|error| format!("shim: --record: {error}"))?;
+                    if job.id != id {
+                        return Err(format!(
+                            "shim: the record is of Job {}, not of Job {id}",
+                            job.id
+                        ));
+                    }
+                    Some((job, env))
+                }
+                None => None,
+            };
+            let gate = value("--gate");
+            if !durability::launch::released(gate.as_deref()) {
                 return Ok(ExitCode::from(3));
             }
-            Ok(ExitCode::from(shim::run(&store, id, cgroup) as u8))
+            let loaded = match handed {
+                Some((mut job, env)) => {
+                    job.log = store.log_file(id);
+                    Some((job, env))
+                }
+                None => store.load_job(id).map(|job| (job, store.load_env(id))),
+            };
+            let Some((job, env)) = loaded else {
+                return Ok(ExitCode::from(if gate.is_some() { 3 } else { 2 }));
+            };
+            if gate.is_some() && !durability::launch::admitted(&store, &job) {
+                return Ok(ExitCode::from(3));
+            }
+            Ok(ExitCode::from(shim::run(&store, job, env, cgroup) as u8))
         }
         "hook" => {
+            ondemand::quiet();
             let mut input = String::new();
             let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut input);
             let asked = hook::parse(&input)?;
@@ -1630,8 +1851,56 @@ fn carry_out(args: &[String]) -> Result<ExitCode, String> {
             println!("\n{}", durability::cli::help());
             Ok(ExitCode::SUCCESS)
         }
-        other => Err(format!("unknown command `{other}`\n{USAGE}")),
+        other => match domain_line(other, rest) {
+            Some(result) => result,
+            None => Err(format!("unknown command `{other}`\n{USAGE}")),
+        },
     }
+}
+
+fn domain_line(first: &str, rest: &[String]) -> Option<Result<ExitCode, String>> {
+    let socket = paths::client_socket().ok()?;
+    let mut client = job_client::Client::connect(&socket, "x")
+        .ok()?
+        .in_language(Some(&reader::from_environment()));
+    let grammar = client.grammar("en").ok()?;
+    let words: Vec<String> = std::iter::once(first.to_owned())
+        .chain(rest.iter().cloned())
+        .collect();
+    let owned = grammar["domains"].as_array()?.iter().any(|domain| {
+        domain["areas"].as_array().is_some_and(|areas| {
+            areas.iter().filter_map(|area| area.as_str()).any(|area| {
+                let area: Vec<&str> = area.split(' ').collect();
+                words.len() >= area.len() && words[..area.len()] == area[..]
+            })
+        })
+    });
+    if !owned {
+        return None;
+    }
+    let borrowed: Vec<&str> = words.iter().map(String::as_str).collect();
+    Some(
+        client
+            .route_with(
+                &borrowed,
+                |line, error| {
+                    if error {
+                        eprintln!("{line}");
+                    } else {
+                        println!("{line}");
+                    }
+                },
+                |keyword| {
+                    let mut secret = auth::read_secret(&format!("{keyword}: ")).ok()?;
+                    if secret.last() == Some(&b'\n') {
+                        secret.pop();
+                    }
+                    Some(secret)
+                },
+            )
+            .map(|ended| ExitCode::from(u8::try_from(ended.exit_status).unwrap_or(125)))
+            .map_err(|error| error.to_string()),
+    )
 }
 
 fn queue_command(rest: &[String]) -> Result<ExitCode, String> {
@@ -1656,6 +1925,8 @@ fn queue_command(rest: &[String]) -> Result<ExitCode, String> {
         && (rest.get(1).is_some_and(|v| v.starts_with("--"))
             || rest.iter().any(|v| {
                 v == "--max-running"
+                    || v == "--max-running-per-user"
+                    || v == "--max-waiting-per-user"
                     || v == "--label"
                     || v == "--pressure"
                     || v == "--job-execution-profile"
@@ -1887,7 +2158,7 @@ fn queue_change(flags: &[&str]) -> Result<QueueChange, String> {
             "--dir" => change.settings.dir = Some(place(value)?),
             "--on" => {
                 change.settings.on = Some(model::Remote {
-                    target: value.to_string(),
+                    target: remote::target(value)?,
                     key: None,
                     options: Vec::new(),
                 })
@@ -1936,7 +2207,9 @@ fn parse_cores(value: &str) -> Result<u64, String> {
 
 fn show_queues(name: Option<&str>) -> Result<ExitCode, String> {
     match call(Request::Queue)? {
-        Response::Queue { view } => {
+        Response::Queue { mut view } => {
+            view.jobs
+                .retain(|entry| !crate::management::carried(&entry.job));
             if let Some(name) = name
                 && !view.queues.iter().any(|q| q.name == name)
             {
@@ -1979,6 +2252,10 @@ fn render_host(info: &model::HostInfo) -> String {
             }
         ),
     ];
+    if let Some(service) = &info.service {
+        lines.extend(service::render(service));
+    }
+    lines.extend(integrations::cli::host_lines(&info.integrations));
     for device in info.io_devices.iter().filter(|device| device.whole_disk) {
         lines.push(io_policy::describe(device));
     }
@@ -2101,6 +2378,10 @@ fn render_queue(view: &model::QueueView, only: Option<&str>) -> String {
 }
 
 fn main() -> ExitCode {
+    if service::invoked_as_daemon(std::env::args_os().next().as_deref()) {
+        service::status::end_on_panic();
+    }
+    broker::adopt();
     match commands::output::run(main_result) {
         Ok(code) => code,
         Err(message) => {
@@ -2251,11 +2532,7 @@ fn resource_update_command(
     }
 }
 
-fn object_command(kind: objects::Kind, rest: &[String]) -> Result<ExitCode, String> {
-    commands::check_object(kind, rest)?;
-    if rest.first().is_some_and(|s| s == "update") {
-        return resource_update_command(&rest[1..], Some(kind));
-    }
+pub fn object_operation_of(rest: &[String]) -> Result<(objects::Operation, bool), String> {
     use objects::Operation;
     use std::collections::BTreeMap;
     let verb = rest.first().map(String::as_str).unwrap_or("list");
@@ -2352,6 +2629,8 @@ fn object_command(kind: objects::Kind, rest: &[String]) -> Result<ExitCode, Stri
             } else {
                 let key = match word.as_str() {
                     "--max-running" | "--parallel" => "max_running",
+                    "--max-running-per-user" => "max_running_per_user",
+                    "--max-waiting-per-user" => "max_waiting_per_user",
                     "--cores" => "cores_milli",
                     "--mem" => "memory",
                     "--dir" => "dir",
@@ -2360,14 +2639,16 @@ fn object_command(kind: objects::Kind, rest: &[String]) -> Result<ExitCode, Stri
                     other => return Err(format!("unknown setting {other}")),
                 };
                 let parsed = match key {
-                    "max_running" if value == "unlimited" || value == "all" => {
+                    "max_running" | "max_running_per_user" | "max_waiting_per_user"
+                        if value == "unlimited" || value == "all" =>
+                    {
                         serde_json::Value::from("unlimited")
                     }
-                    "max_running" => serde_json::Value::from(
-                        value
-                            .parse::<u64>()
-                            .map_err(|_| "max-running needs a positive integer")?,
-                    ),
+                    "max_running" | "max_running_per_user" | "max_waiting_per_user" => {
+                        serde_json::Value::from(value.parse::<u64>().map_err(|_| {
+                            format!("{} needs a positive integer", key.replace('_', "-"))
+                        })?)
+                    }
                     "cores_milli" => serde_json::Value::from(parse_cores(value)?),
                     "memory" => serde_json::Value::from(units::parse_bytes(value)?),
                     "dir" => serde_json::to_value(place(value)?).map_err(|e| e.to_string())?,
@@ -2459,6 +2740,17 @@ fn object_command(kind: objects::Kind, rest: &[String]) -> Result<ExitCode, Stri
         "remove" | "rm" => Operation::Remove { path: path()? },
         _ => return Err(format!("unknown object operation {verb}")),
     };
+    Ok((operation, json))
+}
+
+fn object_command(kind: objects::Kind, rest: &[String]) -> Result<ExitCode, String> {
+    commands::check_object(kind, rest)?;
+    if rest.first().is_some_and(|s| s == "update") {
+        return resource_update_command(&rest[1..], Some(kind));
+    }
+    use objects::Operation;
+    let (operation, json) = object_operation_of(rest)?;
+    let showing = matches!(operation, Operation::Show { .. });
     match call(Request::Object { kind, operation })? {
         Response::Objects {
             schema_version,
@@ -2474,6 +2766,15 @@ fn object_command(kind: objects::Kind, rest: &[String]) -> Result<ExitCode, Stri
                 );
             } else {
                 for object in objects {
+                    if showing {
+                        for line in objects::described(&object.object, &object.path) {
+                            println!("{line}");
+                        }
+                        for line in object.depth.iter().flat_map(operations::depth::render) {
+                            println!("{line}");
+                        }
+                        continue;
+                    }
                     println!(
                         "{}\t{}\t{:?}\t{}",
                         object.object.id,
@@ -2494,10 +2795,20 @@ fn object_command(kind: objects::Kind, rest: &[String]) -> Result<ExitCode, Stri
 
 fn config_command(rest: &[String]) -> Result<ExitCode, String> {
     let words = rest.iter().map(String::as_str).collect::<Vec<_>>();
+    if matches!(words.first(), Some(&"sign" | &"verify" | &"confirm")) {
+        return manifest::command(&words).map(|()| ExitCode::SUCCESS);
+    }
     match words.as_slice() {
         ["check", path] => {
-            config::Config::parse(&std::fs::read_to_string(path).map_err(|e| e.to_string())?)
-                .map_err(|e| e.to_string())?;
+            let checked =
+                config::Config::parse(&std::fs::read_to_string(path).map_err(|e| e.to_string())?)
+                    .map_err(|e| e.to_string())?;
+            if checked.service.on_demand()
+                && let Some(refusal) = service::level::refusals(&checked).into_iter().next()
+            {
+                eprintln!("job: {refusal}");
+                return Ok(ExitCode::from(2));
+            }
             println!(
                 "{}",
                 config::message(
@@ -2521,6 +2832,15 @@ fn config_command(rest: &[String]) -> Result<ExitCode, String> {
                     &[("path", (*path).to_owned())]
                 )
             );
+        }
+        ["reload"]
+            if matches!(ondemand::reach(), ondemand::Reach::OnDemand(_))
+                && client::call(&socket(), &Request::Ping).is_err() =>
+        {
+            return Err(ondemand::message(
+                "the service is not running; it reads the configuration when it starts",
+                &[],
+            ));
         }
         ["show"] | ["show", "--json"] | ["reload"] => {
             match call(Request::Config {

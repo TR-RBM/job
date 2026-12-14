@@ -1,10 +1,12 @@
 use std::collections::BTreeMap;
 
+use serde_json::Value;
+
 use crate::model::{Job, State};
 use crate::objects::Graph;
 use crate::resources::Vector;
 
-use super::{Ledger, backfill, fifo_predecessor, message};
+use super::{Ledger, backfill, message};
 
 #[derive(Clone, Debug)]
 struct Slot {
@@ -13,6 +15,7 @@ struct Slot {
     need: Vector,
     devices: Vec<String>,
     ancestors: Vec<u64>,
+    owner: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -35,25 +38,6 @@ fn add_time(at: u64, duration: Option<u64>) -> Option<u64> {
     duration.and_then(|duration| at.checked_add(duration))
 }
 
-fn room(capacity: Vector, active: &[&Slot], need: Vector) -> bool {
-    let used = active.iter().fold(
-        [
-            need.cores_milli as u128,
-            need.memory as u128,
-            need.pids as u128,
-        ],
-        |mut sum, slot| {
-            sum[0] = sum[0].saturating_add(slot.need.cores_milli as u128);
-            sum[1] = sum[1].saturating_add(slot.need.memory as u128);
-            sum[2] = sum[2].saturating_add(slot.need.pids as u128);
-            sum
-        },
-    );
-    used[0] <= capacity.cores_milli as u128
-        && used[1] <= capacity.memory as u128
-        && used[2] <= capacity.pids as u128
-}
-
 fn competes(graph: &Graph, earlier: &Slot, later: &Slot) -> bool {
     (earlier.need.cores_milli > 0 && later.need.cores_milli > 0)
         || (earlier.need.memory > 0 && later.need.memory > 0)
@@ -64,73 +48,239 @@ fn competes(graph: &Graph, earlier: &Slot, later: &Slot) -> bool {
             .any(|device| later.devices.contains(device))
         || earlier.ancestors.iter().any(|id| {
             later.ancestors.contains(id)
-                && graph.nodes[id]
+                && (graph.nodes[id]
                     .config
                     .get("max_running")
                     .is_some_and(|value| value.as_u64().is_some())
+                    || (earlier.owner == later.owner
+                        && graph.nodes[id]
+                            .config
+                            .get("max_running_per_user")
+                            .is_some_and(|value| value.as_u64().is_some())))
         })
 }
 
-fn fits(graph: &Graph, capacity: Vector, slots: &[Slot], candidate: &Slot) -> bool {
-    let overlaps = |slot: &&Slot| {
-        candidate.end.is_none_or(|end| slot.start < end)
-            && slot.end.is_none_or(|end| end > candidate.start)
-    };
-    let relevant: Vec<_> = slots.iter().filter(overlaps).collect();
-    if relevant.iter().any(|slot| {
-        slot.devices
-            .iter()
-            .any(|device| candidate.devices.contains(device))
-    }) {
-        return false;
+struct Limits {
+    max_running: Option<u64>,
+    per_user: Option<u64>,
+    budget: [u128; 3],
+}
+
+fn limits(graph: &Graph, id: u64) -> Limits {
+    let config = &graph.nodes[&id].config;
+    let value = |key: &str| config.get(key).and_then(|v| v.as_u64());
+    Limits {
+        max_running: value("max_running"),
+        per_user: value("max_running_per_user"),
+        budget: [
+            u128::from(value("cores_milli").unwrap_or(u64::MAX)),
+            u128::from(value("memory").unwrap_or(u64::MAX)),
+            u128::from(u64::MAX),
+        ],
     }
-    let mut points = vec![candidate.start];
+}
+
+fn amounts(need: Vector) -> [u128; 3] {
+    [
+        u128::from(need.cores_milli),
+        u128::from(need.memory),
+        u128::from(need.pids),
+    ]
+}
+
+fn within(used: &[u128; 3], need: &[u128; 3], cap: &[u128; 3]) -> bool {
+    used.iter()
+        .zip(need)
+        .zip(cap)
+        .all(|((used, need), cap)| used + need <= *cap)
+}
+
+#[derive(Clone, Default)]
+struct Usage {
+    running: u64,
+    owned: u64,
+    used: [u128; 3],
+}
+
+impl Usage {
+    fn change(&mut self, slot: &Slot, owned: bool, add: bool) {
+        let amounts = amounts(slot.need);
+        for (used, amount) in self.used.iter_mut().zip(amounts) {
+            *used = if add { *used + amount } else { *used - amount };
+        }
+        let step = |count: &mut u64| *count = if add { *count + 1 } else { *count - 1 };
+        step(&mut self.running);
+        if owned {
+            step(&mut self.owned);
+        }
+    }
+}
+
+fn earliest(
+    graph: &Graph,
+    capacity: Vector,
+    slots: &[Slot],
+    candidate: &Slot,
+    duration: Option<u64>,
+    now: u64,
+    open_now: bool,
+) -> Option<u64> {
+    let scopes: Vec<Limits> = candidate
+        .ancestors
+        .iter()
+        .map(|&id| limits(graph, id))
+        .collect();
+    let need = amounts(candidate.need);
+    let host = amounts(capacity);
+    let mut starts: Vec<u64> = slots
+        .iter()
+        .filter_map(|slot| slot.end)
+        .filter(|&at| at > now)
+        .collect();
+    starts.push(now);
+    starts.sort_unstable();
+    starts.dedup();
+    let lasting = |slot: &Slot| slot.end.is_none_or(|end| end > slot.start);
+    let mut points = starts.clone();
     points.extend(
-        relevant
+        slots
             .iter()
-            .map(|slot| slot.start)
-            .filter(|&time| time > candidate.start),
+            .filter(|slot| lasting(slot) && slot.start > now)
+            .map(|slot| slot.start),
     );
-    for time in points {
-        let active: Vec<_> = relevant
-            .iter()
-            .copied()
-            .filter(|slot| slot.start <= time && slot.end.is_none_or(|end| end > time))
-            .collect();
-        if !room(capacity, &active, candidate.need) {
+    points.sort_unstable();
+    points.dedup();
+    let mut events: Vec<(u64, bool, usize)> = Vec::with_capacity(slots.len() * 2);
+    for (index, slot) in slots.iter().enumerate().filter(|(_, slot)| lasting(slot)) {
+        events.push((slot.start, true, index));
+        if let Some(end) = slot.end {
+            events.push((end, false, index));
+        }
+    }
+    events.sort_unstable();
+    let shared: Vec<Vec<usize>> = slots
+        .iter()
+        .map(|slot| {
+            (0..candidate.ancestors.len())
+                .filter(|&i| slot.ancestors.contains(&candidate.ancestors[i]))
+                .collect()
+        })
+        .collect();
+    let fits = |total: &Usage, scoped: &[Usage]| {
+        within(&total.used, &need, &host)
+            && scopes.iter().zip(scoped).all(|(limits, usage)| {
+                !limits.max_running.is_some_and(|cap| usage.running >= cap)
+                    && !limits.per_user.is_some_and(|cap| usage.owned >= cap)
+                    && within(&usage.used, &need, &limits.budget)
+            })
+    };
+    let mut total = Usage::default();
+    let mut scoped = vec![Usage::default(); scopes.len()];
+    let mut begun_before = Vec::with_capacity(points.len());
+    let mut fitting = Vec::with_capacity(points.len());
+    let mut next = 0;
+    for &point in &points {
+        for starts_here in [false, true] {
+            while let Some(&(time, add, index)) = events.get(next)
+                && (time < point || (time == point && (starts_here || !add)))
+            {
+                let slot = &slots[index];
+                let owned = slot.owner == candidate.owner;
+                total.change(slot, owned, add);
+                for &scope in &shared[index] {
+                    scoped[scope].change(slot, owned, add);
+                }
+                next += 1;
+            }
+            let fits_here = fits(&total, &scoped);
+            if starts_here {
+                fitting.push(fits_here);
+            } else {
+                begun_before.push(fits_here);
+            }
+        }
+    }
+    let mut first_unfitting = vec![None; points.len() + 1];
+    for index in (0..points.len()).rev() {
+        first_unfitting[index] = if fitting[index] {
+            first_unfitting[index + 1]
+        } else {
+            Some(points[index])
+        };
+    }
+    let devices: Vec<&Slot> = slots
+        .iter()
+        .filter(|slot| {
+            slot.devices
+                .iter()
+                .any(|device| candidate.devices.contains(device))
+        })
+        .collect();
+    starts.into_iter().find(|&start| {
+        if start == now && !open_now {
             return false;
         }
-        for id in &candidate.ancestors {
-            let config = &graph.nodes[id].config;
-            let scoped: Vec<_> = active
-                .iter()
-                .copied()
-                .filter(|slot| slot.ancestors.contains(id))
-                .collect();
-            if config
-                .get("max_running")
-                .and_then(|v| v.as_u64())
-                .is_some_and(|cap| scoped.len() as u64 >= cap)
-            {
-                return false;
-            }
-            let cap = Vector {
-                cores_milli: config
-                    .get("cores_milli")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(u64::MAX),
-                memory: config
-                    .get("memory")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(u64::MAX),
-                pids: u64::MAX,
-            };
-            if !room(cap, &scoped, candidate.need) {
-                return false;
+        let end = add_time(start, duration);
+        let index = points.partition_point(|&point| point < start);
+        let room = if end == Some(start) {
+            begun_before[index]
+        } else {
+            first_unfitting[index].is_none_or(|bad| end.is_some_and(|end| bad >= end))
+        };
+        room && !devices.iter().any(|slot| {
+            end.is_none_or(|end| slot.start < end) && slot.end.is_none_or(|end| end > start)
+        })
+    })
+}
+
+fn fifo_predecessors(graph: &Graph, queued: &[&Job]) -> BTreeMap<u64, (u64, String)> {
+    let strict = |id: &u64| graph.nodes[id].config.get("strict_fifo") == Some(&Value::Bool(true));
+    let mut earliest: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
+    for job in queued {
+        let Some(queue) = job.queue_id else { continue };
+        for id in graph.ancestors(queue).into_iter().filter(strict) {
+            let key = (job.waiting_since(), job.id);
+            let first = earliest.entry(id).or_insert(key);
+            if key < *first {
+                *first = key;
             }
         }
     }
-    true
+    let mut predecessors = BTreeMap::new();
+    for job in queued {
+        let Some(queue) = job.queue_id else { continue };
+        let found = graph
+            .ancestors(queue)
+            .into_iter()
+            .filter(strict)
+            .find_map(|id| {
+                let (_, first) = earliest[&id];
+                (first != job.id).then(|| (first, graph.path(id)))
+            });
+        if let Some(found) = found {
+            predecessors.insert(job.id, found);
+        }
+    }
+    predecessors
+}
+
+fn exceeds(need: Vector, pool: Vector) -> Option<String> {
+    let over: Vec<String> = [
+        ("cores_milli", need.cores_milli, pool.cores_milli),
+        ("memory", need.memory, pool.memory),
+        ("pids", need.pids, pool.pids),
+    ]
+    .into_iter()
+    .filter(|(_, need, cap)| need > cap)
+    .map(|(key, need, cap)| format!("{key} {need} > {cap}"))
+    .collect();
+    (!over.is_empty()).then(|| {
+        format!(
+            "{}: {}",
+            message("the request exceeds the pool"),
+            over.join(", ")
+        )
+    })
 }
 
 pub fn plan(
@@ -161,7 +311,11 @@ pub fn plan(
                 end,
                 need: job.reservation.vector,
                 devices: job.reservation.devices.clone(),
-                ancestors: graph.ancestors(job.queue_id.unwrap()),
+                ancestors: job
+                    .queue_id
+                    .map(|queue| graph.ancestors(queue))
+                    .unwrap_or_default(),
+                owner: job.owner,
             }
         })
         .collect();
@@ -169,11 +323,20 @@ pub fn plan(
         .values()
         .filter(|job| job.state == State::Queued)
         .collect();
+    let predecessors = fifo_predecessors(graph, &queued);
     let mut decisions = Vec::new();
     let mut barriers = Vec::<(u64, Slot)>::new();
     let mut eligible = Vec::new();
     for job in queued {
-        if let Some((id, path)) = fifo_predecessor(graph, jobs, job) {
+        if job.queue_id.is_none() {
+            decisions.push(Decision {
+                id: job.id,
+                start: None,
+                reason: Some(message("a Job has no Queue")),
+            });
+            continue;
+        }
+        if let Some((id, path)) = predecessors.get(&job.id) {
             decisions.push(Decision {
                 id: job.id,
                 start: None,
@@ -206,16 +369,26 @@ pub fn plan(
         }
     };
     for job in ordered {
-        let candidate = |start| Slot {
-            start,
-            end: add_time(start, duration(job)),
+        if let Some(reason) = exceeds(job.reservation.vector, capacity) {
+            decisions.push(Decision {
+                id: job.id,
+                start: None,
+                reason: Some(reason),
+            });
+            continue;
+        }
+        let queue = job.queue_id.unwrap_or_default();
+        let length = duration(job);
+        let immediate = Slot {
+            start: now,
+            end: add_time(now, length),
             need: job.reservation.vector,
             devices: job.reservation.devices.clone(),
-            ancestors: graph.ancestors(job.queue_id.unwrap()),
+            ancestors: graph.ancestors(queue),
+            owner: job.owner,
         };
         let protect = super::ordered(graph, job) || job.policy.legacy();
-        let no_backfill = !backfill(graph, job.queue_id.unwrap(), job.policy.legacy());
-        let immediate = candidate(now);
+        let no_backfill = !backfill(graph, queue, job.policy.legacy());
         if let Some(id) = barriers
             .iter()
             .find(|(_, earlier)| competes(graph, earlier, &immediate))
@@ -231,21 +404,8 @@ pub fn plan(
             });
             continue;
         }
-        let mut times: Vec<_> = slots
-            .iter()
-            .filter_map(|slot| slot.end)
-            .filter(|&at| at > now)
-            .collect();
-        times.push(now);
-        times.sort_unstable();
-        times.dedup();
-        let at = times.into_iter().find(|&at| {
-            fits(graph, capacity, &slots, &candidate(at))
-                && (at != now || gates.get(&job.id).is_none_or(Result::is_ok))
-        });
-        if protect && at != Some(now) && no_backfill {
-            barriers.push((job.id, immediate));
-        }
+        let open_now = gates.get(&job.id).is_none_or(Result::is_ok);
+        let at = earliest(graph, capacity, &slots, &immediate, length, now, open_now);
         let reason = if at == Some(now) {
             None
         } else {
@@ -259,12 +419,18 @@ pub fn plan(
                     ),
             )
         };
-        let mut protected = candidate(at.unwrap_or(now));
-        if at.is_none() {
-            protected.end = None;
-        }
         if protect || at == Some(now) {
+            let mut protected = immediate.clone();
+            if let Some(start) = at {
+                protected.start = start;
+                protected.end = add_time(start, length);
+            } else {
+                protected.end = None;
+            }
             slots.push(protected);
+        }
+        if protect && at != Some(now) && no_backfill {
+            barriers.push((job.id, immediate));
         }
         decisions.push(Decision {
             id: job.id,
@@ -274,3 +440,6 @@ pub fn plan(
     }
     decisions
 }
+
+#[cfg(test)]
+mod tests;

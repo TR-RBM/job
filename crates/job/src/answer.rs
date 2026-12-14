@@ -13,7 +13,12 @@ pub fn header(job: &Job) -> String {
         .or(job.started_ms)
         .map(|s| s.saturating_sub(job.waiting_since()))
         .unwrap_or(0);
-    let ran = match (job.started_ms, job.finished_ms) {
+    let ended = job
+        .result
+        .as_ref()
+        .and_then(|result| result.command_ended_ms)
+        .or(job.finished_ms);
+    let ran = match (job.started_ms, ended) {
         (Some(s), Some(f)) => f.saturating_sub(s),
         _ => 0,
     };
@@ -98,41 +103,45 @@ pub fn header(job: &Job) -> String {
 }
 
 pub fn pending(job: &Job, now: u64, position: Option<usize>) -> String {
-    let what = match job.state {
-        State::Held => format!("[job] {}: {}", job.id, crate::lifecycle::message("held")),
-        State::Starting => format!(
-            "[job] {}: {}",
-            job.id,
-            crate::lifecycle::message("starting")
-        ),
-        State::Stopping => format!(
-            "[job] {}: {}",
-            job.id,
-            crate::lifecycle::message("stopping")
-        ),
-        State::Suspended => format!(
-            "[job] {}: {}",
-            job.id,
-            crate::lifecycle::message("suspended")
-        ),
-        State::Queued => {
-            let place = position
-                .map(|p| format!(", position {p}"))
-                .unwrap_or_default();
-            format!(
-                "[job] job {} is queued{place} for {}",
+    let what =
+        match job.state {
+            State::Held => format!("[job] {}: {}", job.id, crate::lifecycle::message("held")),
+            State::Starting => format!(
+                "[job] {}: {}",
                 job.id,
-                format_duration_ms(now.saturating_sub(job.waiting_since()))
-            )
-        }
-        _ => format!(
-            "[job] job {} is still running, for {}",
-            job.id,
-            format_duration_ms(
-                now.saturating_sub(job.started_ms.or(job.durability.admitted_ms).unwrap_or(now))
-            )
-        ),
-    };
+                crate::lifecycle::message("starting")
+            ),
+            State::Stopping => format!(
+                "[job] {}: {}",
+                job.id,
+                crate::lifecycle::message("stopping")
+            ),
+            State::Suspended => format!(
+                "[job] {}: {}",
+                job.id,
+                crate::lifecycle::message("suspended")
+            ),
+            State::Queued => {
+                let place = position
+                    .map(|p| format!(", position {p}"))
+                    .unwrap_or_default();
+                format!(
+                    "[job] job {} is queued{place} for {}",
+                    job.id,
+                    format_duration_ms(now.saturating_sub(job.waiting_since()))
+                )
+            }
+            _ => match &job.durability.command_ended {
+                Some(ended) => format!("[job] job {}: {}", job.id, finishing(ended)),
+                None => format!(
+                    "[job] job {} is still running, for {}",
+                    job.id,
+                    format_duration_ms(now.saturating_sub(
+                        job.started_ms.or(job.durability.admitted_ms).unwrap_or(now)
+                    ))
+                ),
+            },
+        };
     let mut reason = match (&job.state, &job.waited_for) {
         (State::Queued, Some(reason)) => format!(", waiting for {reason}"),
         _ => String::new(),
@@ -149,6 +158,20 @@ pub fn pending(job: &Job, now: u64, position: Option<usize>) -> String {
         "{what}{reason}. Wait for it in the background with: job wait {}",
         job.id
     )
+}
+
+fn finishing(ended: &crate::durability::exit::Exit) -> String {
+    match (ended.exit_code, ended.signal) {
+        (Some(code), _) => crate::streams::text(
+            "command ended (exit {code}), finishing its output recording",
+            &[("code", code.to_string())],
+        ),
+        (None, Some(signal)) => crate::streams::text(
+            "command ended (signal {signal}), finishing its output recording",
+            &[("signal", signal.to_string())],
+        ),
+        (None, None) => crate::streams::message("command ended, finishing its output recording"),
+    }
 }
 
 pub fn render(job: &Job, known: &HashSet<String>) -> String {

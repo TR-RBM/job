@@ -16,12 +16,17 @@ make -s install DESTDIR="$dest" PREFIX=/usr JOB_BIN="$tmp/stub" || fail "make in
 done) > "$tmp/found"
 diff -u tools/install-manifest "$tmp/found" || fail "installed files differ from tools/install-manifest"
 [ "$(readlink "$dest/usr/bin/jobd")" = job ] || fail "jobd is not a relative link to job"
-for unit in "$dest/usr/lib/systemd/system/jobd.service" "$dest/usr/lib/systemd/user/jobd.service" "$dest/usr/share/doc/job/runit/run"; do
+for unit in "$dest/usr/lib/systemd/system/jobd.service" "$dest/usr/lib/systemd/user/jobd.service" \
+    "$dest/usr/lib/systemd/user/jobd-on-demand.service" "$dest/usr/lib/systemd/user/jobd-on-demand.socket" \
+    "$dest/usr/share/doc/job/runit/run"; do
     if grep -q '@[A-Za-z_]*@' "$unit"; then fail "$unit has an unreplaced placeholder"; fi
 done
-grep -q '^ExecStart=/usr/bin/jobd --system$' "$dest/usr/lib/systemd/system/jobd.service" || fail "the system unit does not start /usr/bin/jobd --system"
-grep -q '^ExecStart=/usr/bin/jobd$' "$dest/usr/lib/systemd/user/jobd.service" || fail "the user unit does not start /usr/bin/jobd"
-if grep -q 'JOB_CGROUP_ROOT' "$dest/usr/lib/systemd/system/jobd.service" "$dest/usr/lib/systemd/user/jobd.service"; then
+grep -q '^ExecStart=/usr/bin/jobd --system --level system$' "$dest/usr/lib/systemd/system/jobd.service" || fail "the system unit does not start /usr/bin/jobd --system --level system"
+grep -q '^ExecStart=/usr/bin/jobd --level user$' "$dest/usr/lib/systemd/user/jobd.service" || fail "the user unit does not start /usr/bin/jobd --level user"
+grep -q '^ExecStart=/usr/bin/jobd --on-demand$' "$dest/usr/lib/systemd/user/jobd-on-demand.service" || fail "the on-demand unit does not start /usr/bin/jobd --on-demand"
+grep -q '^ListenStream=%t/job/job.sock$' "$dest/usr/lib/systemd/user/jobd-on-demand.socket" || fail "the on-demand socket unit does not listen at %t/job/job.sock"
+if grep -q 'JOB_CGROUP_ROOT' "$dest/usr/lib/systemd/system/jobd.service" "$dest/usr/lib/systemd/user/jobd.service" \
+    "$dest/usr/lib/systemd/user/jobd-on-demand.service"; then
     fail "a unit sets JOB_CGROUP_ROOT"
 fi
 sh -n "$dest/usr/share/doc/job/runit/run" || fail "the runit example is not valid shell"

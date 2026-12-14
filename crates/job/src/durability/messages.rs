@@ -25,23 +25,24 @@ const CATALOGUE: &[(&str, &str)] = &[
     ),
     (
         "cannot record the confirmed launch; the command was not started",
-        "der bestätigte Start lässt sich nicht festhalten; das Kommando wurde nicht gestartet",
+        "der bestätigte Start lässt sich nicht festhalten; der Befehl wurde nicht gestartet",
     ),
     (
         "the launch could not be confirmed; the command never started",
-        "der Start ließ sich nicht bestätigen; das Kommando ist nie gestartet",
+        "der Start ließ sich nicht bestätigen; der Befehl ist nie gestartet",
     ),
     (
         "its supervisor ended before it confirmed the launch",
         "sein Supervisor endete, bevor er den Start bestätigt hat",
     ),
+    ("it said", "er schrieb"),
     (
         "cannot record the exit status",
-        "der Exit-Status lässt sich nicht festhalten",
+        "der Rückgabewert lässt sich nicht festhalten",
     ),
     (
         "its supervisor ended after the command exited and before cleanup completed; leftover processes, usage and the end of the output were not recorded",
-        "sein Supervisor endete, nachdem das Kommando fertig war und bevor das Aufräumen abgeschlossen war; übrige Prozesse, Verbrauch und das Ende der Ausgabe wurden nicht festgehalten",
+        "sein Supervisor endete, nachdem der Befehl fertig war und bevor das Aufräumen abgeschlossen war; übrige Prozesse, Verbrauch und das Ende der Ausgabe wurden nicht festgehalten",
     ),
     (
         "cannot write the result",
@@ -52,8 +53,12 @@ const CATALOGUE: &[(&str, &str)] = &[
         "der abschließende Datensatz lässt sich nicht schreiben",
     ),
     (
-        "audit keep_files and rotate_bytes must be at least 1",
-        "audit keep_files und rotate_bytes müssen mindestens 1 sein",
+        "audit rotate_bytes must be at least 1; keep_files 0 keeps every file",
+        "audit rotate_bytes muss mindestens 1 sein; keep_files 0 behält jede Datei",
+    ),
+    (
+        "audit heartbeat_s must be 0, which writes no heartbeat, or at least 10",
+        "audit heartbeat_s muss 0 sein, dann wird kein Lebenszeichen geschrieben, oder mindestens 10",
     ),
     ("invalid audit journal", "ungültiges Audit-Journal"),
     (
@@ -61,8 +66,8 @@ const CATALOGUE: &[(&str, &str)] = &[
         "der Audit-Eintrag lässt sich nicht schreiben",
     ),
     (
-        "usage: job audit [--target ID|PATH] [--action NAME] [--since MS] [--json]",
-        "Aufruf: job audit [--target ID|PATH] [--action NAME] [--since MS] [--json]",
+        "usage: job audit [--target ID|PATH] [--action NAME] [--since MS] [--json] | job audit --verify [--journal DIR] [--head SEQ:HEX]... [--key HEAD:KEY]...",
+        "Aufruf: job audit [--target ID|PATH] [--action NAME] [--since MS] [--json] | job audit --verify [--journal DIR] [--head SEQ:HEX]... [--key HEAD:KEY]...",
     ),
     (
         "audit lines that could not be read, such as a line cut short by a crash",
@@ -114,6 +119,10 @@ const CATALOGUE: &[(&str, &str)] = &[
         "dieser Dienst kennt die Anfrage {name} nicht; er spricht das Anfrageprotokoll {min} bis {max} (Version {version}), und die Anfrage kam als Protokoll {protocol}",
     ),
     (
+        "this service does not know the field {fields} of request {name} and would ignore it; it speaks request protocol {min} to {max} (version {version}) and the request came as protocol {protocol}; update the service",
+        "dieser Dienst kennt das Feld {fields} der Anfrage {name} nicht und würde es übergehen; er spricht das Anfrageprotokoll {min} bis {max} (Version {version}), und die Anfrage kam als Protokoll {protocol}; aktualisiere den Dienst",
+    ),
+    (
         "this service cannot read request {name} ({error}); it speaks request protocol {min} to {max} (version {version}) and the request came as protocol {protocol}",
         "dieser Dienst kann die Anfrage {name} nicht lesen ({error}); er spricht das Anfrageprotokoll {min} bis {max} (Version {version}), und die Anfrage kam als Protokoll {protocol}",
     ),
@@ -123,12 +132,7 @@ const CATALOGUE: &[(&str, &str)] = &[
     ),
 ];
 pub fn message(key: &str) -> String {
-    let locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
-        .iter()
-        .filter_map(|name| std::env::var(name).ok())
-        .find(|v| !v.is_empty())
-        .unwrap_or_default();
-    if locale.starts_with("de") {
+    if crate::reader::german() {
         CATALOGUE
             .iter()
             .find(|(en, _)| *en == key)

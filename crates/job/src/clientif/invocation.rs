@@ -57,7 +57,13 @@ pub fn run<T>(
 ) -> (Option<T>, Option<Invocation>) {
     CURRENT.with(|current| *current.borrow_mut() = Some(invocation));
     let entered = Entered;
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(action)).ok();
+    let result = crate::service::status::recovering(|| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::durability::failpoint::panics("command-panic");
+            action()
+        }))
+    })
+    .ok();
     let invocation = CURRENT.with(|current| current.borrow_mut().take());
     drop(entered);
     (result, invocation)

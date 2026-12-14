@@ -44,7 +44,7 @@ pub fn list(command: &Command, args: &[String]) -> Result<ExitCode, String> {
         || format == Format::Tsv
         || !labels.is_empty()
         || ids.is_some()
-        || ["--state", "--limit"]
+        || ["--state", "--limit", "--order"]
             .iter()
             .any(|option| given(command, args, option))
     {
@@ -63,6 +63,7 @@ pub fn list(command: &Command, args: &[String]) -> Result<ExitCode, String> {
                 limit: crate::cli2::listing::limit(value(command, args, "--limit"))?,
                 brief: format != Format::Json,
                 ids: ids.clone(),
+                order: crate::cli2::listing::order(value(command, args, "--order"))?,
             })
         })()
         .inspect_err(|_| super::output::usage())?;
@@ -80,6 +81,8 @@ pub fn list(command: &Command, args: &[String]) -> Result<ExitCode, String> {
             other => return Ok(crate::finish(other, false)),
         },
     };
+    view.jobs
+        .retain(|entry| !crate::management::carried(&entry.job));
     if let Some(queue) = queue {
         if !view.queues.iter().any(|known| known.name == queue) {
             return Err(text("there is no Queue `{word}`", command, queue));

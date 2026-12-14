@@ -8,7 +8,7 @@
 
 **job is an open source execution and scheduling application for Linux.** Run commands, organize work into queues and groups, and control when and how processes execute. Use job from a terminal, a script, or an automated system.
 
-A command given to job becomes a Job: a service starts it, keeps it running independently of the terminal it came from, and records what it printed and how it ended. You can leave and come back, wait for it from a script, read its output while it is written, and hold, change, retry or cancel it.
+A command given to job becomes a Job: a service starts it, keeps it running independently of the terminal it came from, and records what it printed and how it ended. You can leave and come back, wait for it from a script, read its output while it is written, and hold, change, retry or cancel it. job keeps the connection between the command, the processes it started and the record of what they did, also after you leave and while the service restarts.
 
 Beyond running it, you decide for one Job, or for a whole Queue or Group of them:
 
@@ -23,9 +23,28 @@ Each of these is asked for, by an option on the Job or a setting on its Queue or
 
 This release runs work on one host and on explicitly named hosts over SSH. It does not place work across a cluster and has no calendar scheduling.
 
-## How it is built
+**State of `main`.** This branch is the development state between releases and may hold errors; the last release is [v0.1.0](https://github.com/TR-RBM/job/releases/latest). Running and managing programs as a service is the tested core. Other parts show where job is heading and are experimental and largely untested: `job mcp` and mandates for language models, the management channel with its portal and domains, root file system images, the system's A/B images, and a machine run with job as process 1 (`job-init`, `job-broker`, `job-auth`, `pam-job`). They stay off until configured, and `make install` and the packages install none of the machine programs.
 
-A service, `jobd`, starts each command under its own supervisor process and keeps its records on disk; a Job that is running goes on when the service is restarted, and is picked up again. The `job` command talks to that service over a Unix socket and answers as text, as JSON or as tab-separated lines, so a script or another program uses the same command a person does. One user can run a service for themselves, or one service can be shared by a Unix group whose members trust each other.
+The sections below say how job works, show a short example and list what you can do. The [map of the documentation](docs/README.md) leads on from there, and a program or a model starts with the [page for programs](docs/for-programs.md).
+
+## How it works
+
+job is two programs. The service `jobd` starts each command under a supervisor process of its own and keeps the records of all Jobs on disk. A running Job goes on while the service restarts, and the service takes it up again. The command `job` talks to the service over a Unix socket and answers as text, as JSON or as tab-separated lines, so a script uses the same command as a person. A service belongs to one user, or to the members of a Unix group, who then control each other's Jobs.
+
+```mermaid
+flowchart LR
+    person["person or script"] -->|job run, job submit, ...| cli["job"]
+    program["program that follows the service"] -->|client interface| socket
+    cli -->|request| socket(["Unix socket"])
+    socket --> jobd["jobd"]
+    jobd -->|records| state[("state directory")]
+    jobd -->|starts| supervisor["supervisor of Job 42"]
+    supervisor -->|runs| command["command"]
+    supervisor -->|output and outcome| state
+    command -.->|limited by| cgroup["cgroup of Job 42"]
+```
+
+The supervisor, not the service, holds the command: a Job keeps running while `jobd` restarts.
 
 ## A short example
 
@@ -74,7 +93,7 @@ root
 
 Every Job belongs to one Queue and every Queue and Group to one parent Group. The root Group and the `default` Queue exist without setup. A new Queue has no settings of its own and changes organization only. A Group here is not a Unix group, a process group or a kernel cgroup.
 
-A Job is in one of ten states: `held`, `queued`, `starting`, `running`, `suspended`, `stopping`, `succeeded`, `failed`, `cancelled` or `lost`.
+A Job is in one of ten states, from `held` and `queued` through `running` to an outcome such as `succeeded` or `failed`; [concepts](docs/concepts.md#states) shows every state and what moves a Job from one to the next. An ended Job stays in its outcome; `job retry` runs it again as a new attempt under the same number.
 
 ## What you can do, and where it is described
 
@@ -94,6 +113,7 @@ Each line names a task, shows how it looks, and links to the page that explains 
 | Act on many Jobs at once | `job cancel 1-10`, `job release 1,4,7-9`, `job cancel --dry-run 1-10` | [Commands, shells and waiting](docs/cli-execution.md) |
 | Delete records that are no longer needed | `job remove 1-10` | [Removing execution records](docs/record-removal.md) |
 | Run on another host over SSH | `job run --on user@host -- make` | [User guide](docs/user-guide.md) |
+| Say from inside a Job how far it has come, or that it waits for an answer | `job report --done 3 --total 10 --unit files`, `job report --question "Replace?" --choice yes --choice no` | [User guide](docs/user-guide.md#report-from-inside-a-job) |
 
 ### Finding out what happens and why
 
@@ -116,6 +136,7 @@ Each line names a task, shows how it looks, and links to the page that explains 
 | Limit how many Jobs run at once | `job queue set development/builds --max-running 4` | [User guide](docs/user-guide.md) |
 | Move a waiting Job to another Queue | `job move 42 --queue development/tests` | [Commands, shells and waiting](docs/cli-execution.md) |
 | Order waiting work by priority, aging, strict order or fair share | `job submit --priority 100 -- make` | [Admission ordering](docs/scheduling.md) |
+| Let Jobs that use the same disk run one after another | `job submit --device fs:1a2b -- rsync -a src/ /mnt/backup/` | [Admission ordering](docs/scheduling.md#holds) |
 | Name a set of settings once and reuse it | `job submit --execution-profile build@2 -- make` | [Execution profiles and scheduling classes](docs/execution-profiles.md) |
 
 ### Resources
@@ -153,6 +174,7 @@ What these controls protect against, and what they do not, is in the [security m
 | Know what survives a crash or a restart | | [Reliability](docs/reliability.md) |
 | Know how fast it is and what bounds it | | [Performance](docs/performance.md) |
 | Feed Prometheus or node_exporter | `job metrics`, `[metrics] listen` in the configuration | [Metrics](docs/metrics.md) |
+| Count what each Job sends and receives over the network | `job-netcount attach /sys/fs/cgroup/job "$(id -u USER)"`, as root, with USER the user the service runs as | [Administration and installation](docs/administration.md#network-traffic-per-job-optional) |
 | Submit safely from a script that may repeat itself | `job submit --idempotency-key build-1234 -- make` | [Reliability](docs/reliability.md) |
 | Use job from another program | a diagnostic summary, a command policy file, a hook | [Automation](docs/integrations.md) |
 | Write a program that shows and steers the service while it runs | one connection: a snapshot, then every change as it happens, listings, output, and job's commands as words | [Client interface](docs/client-interface.md) |
@@ -170,7 +192,7 @@ Every [release](https://github.com/TR-RBM/job/releases/latest) carries these fil
 | Arch Linux, Artix | `job-<version>-1-x86_64.pkg.tar.zst` | `sudo pacman -U job-*.pkg.tar.zst` |
 | Any Linux | `job-v<version>-<arch>-linux.tar.gz` | unpack, then `sudo make install` in the unpacked folder |
 
-The binaries are linked statically against musl and run on any distribution. musl reads users and groups from `/etc/passwd` and `/etc/group` only, so a socket group that exists only in a directory service such as LDAP or SSSD is named by its number in `job.conf`, or job is built from source. The packages install under `/usr`, the archive under `/usr/local` or `PREFIX`, with the same files as an installation from source; `make uninstall` in the unpacked folder removes them.
+The binaries are linked statically against musl and need no libraries of the distribution. The packages install under `/usr`, the archive under `/usr/local` or `PREFIX`, with the same files as an installation from source; `make uninstall` in the unpacked folder removes them.
 
 From source, with stable Rust 1.98 or later and `make`:
 
@@ -185,33 +207,11 @@ job doctor
 
 `job doctor` checks the host and the service setup and says what to do for each finding. It works without a running service.
 
-What the host needs: Linux on x86-64 or ARM64 with the unified cgroup hierarchy. Enforced limits, suspension and I/O control need a cgroup delegated to the service; without one the service runs and says that limits are watched, not enforced. The systemd units are shipped but were not yet run under systemd; the [administration guide](docs/administration.md) has a checklist for the first use.
+What the host needs: Linux on x86-64 or ARM64 with the unified cgroup hierarchy. Enforced limits, suspension and I/O control need a cgroup delegated to the service; without one the service runs and says that limits are watched, not enforced. The [administration guide](docs/administration.md) shows how to delegate one, with systemd or runit.
 
 ## Documentation
 
-Guides:
-
-- [User guide](docs/user-guide.md): the path through the product, with links to the topic pages.
-- [Administration and installation](docs/administration.md) and [state migration and restoration](docs/migration.md).
-- [Operating the service](docs/operations.md), [reliability](docs/reliability.md) and [performance](docs/performance.md).
-- [Security model](docs/security.md) and [capability matrix](docs/capabilities.md).
-- [Release notes](docs/release-notes.md).
-
-Topic pages:
-
-- [Commands, shells and waiting](docs/cli-execution.md)
-- [Output recording and live clients](docs/output-recording.md)
-- [Cancel Jobs and collections](docs/cancellation.md) and [removing execution records](docs/record-removal.md)
-- [Admission ordering](docs/scheduling.md) and [execution profiles and scheduling classes](docs/execution-profiles.md)
-- [Resource requests and controls](docs/resources.md)
-- [Pressure observation and admission](docs/pressure.md) and [comparing pressure policies](docs/pressure-benchmark.md)
-- [CPU placement, NUMA and process limits](docs/process-controls.md)
-- [no_new_privs, capabilities and seccomp](docs/security-controls.md)
-- [Namespaces, read-only root and private tmp](docs/isolation.md)
-- [Networks, their boundaries and proxy credentials](docs/networking.md)
-- [Automation](docs/integrations.md)
-- [Metrics in the Prometheus text format](docs/metrics.md)
-- [Client interface: the service's protocol for interface programs](docs/client-interface.md)
+The [map of the documentation](docs/README.md) orders every page by the question a reader has on the way: arrive, use, understand, look up, then operate a service or connect a program. [Concepts](docs/concepts.md) defines each term once, and the [user guide](docs/user-guide.md) leads through the pages in order. The [release notes](docs/release-notes.md) say what changed.
 
 Reference:
 

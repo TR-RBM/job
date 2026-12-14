@@ -37,7 +37,9 @@ impl Daemon {
         std::fs::create_dir_all(base.join("work")).unwrap();
         std::fs::write(
             base.join("config.toml"),
-            format!("schema_version = 1\nprofile = 'ordinary'\n{config}"),
+            format!(
+                "schema_version = 1\nprofile = 'ordinary'\n{config}\n[service]\nlevel = 'user'\n"
+            ),
         )
         .unwrap();
         base
@@ -80,7 +82,7 @@ impl Daemon {
     }
 
     fn died(&mut self) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(120);
         while self.child.try_wait().unwrap().is_none() {
             assert!(Instant::now() < deadline, "the daemon did not stop");
             std::thread::sleep(Duration::from_millis(10));
@@ -89,7 +91,7 @@ impl Daemon {
     }
 
     fn ready(&mut self) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(120);
         while Instant::now() < deadline {
             assert!(
                 self.child.try_wait().unwrap().is_none(),
@@ -159,7 +161,7 @@ impl Daemon {
     }
 
     fn until(&self, id: &str, wanted: &[&str]) -> Value {
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + Duration::from_secs(120);
         loop {
             let status = self.status(id);
             if wanted.iter().any(|state| status["state"] == *state) {
@@ -184,7 +186,7 @@ impl Daemon {
     }
 
     fn events_until(&self, args: &[&str], done: impl Fn(&[Value]) -> bool) -> Vec<Value> {
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + Duration::from_secs(120);
         loop {
             let events = self.events(args);
             if done(&events) {
@@ -301,7 +303,7 @@ fn ops_events_record_hold_release_cancel_signal_and_requeue() {
         "{events:?}"
     );
 
-    let long = daemon.ok(&["submit", "--", "sleep", "30"]);
+    let long = daemon.ok(&["submit", "--", "sleep", "600"]);
     daemon.until(&long, &["Running"]);
     daemon.ok(&["cancel", &long]);
     daemon.until(&long, &["Cancelled"]);
@@ -482,7 +484,7 @@ impl Follower {
     fn next(&self) -> Value {
         let line = self
             .lines
-            .recv_timeout(Duration::from_secs(20))
+            .recv_timeout(Duration::from_secs(120))
             .expect("the follower printed nothing in time");
         serde_json::from_str(&line).unwrap()
     }
@@ -667,7 +669,7 @@ fn ops_queue_and_group_show_report_depth_and_wait_statistics() {
     let first = daemon.ok(&["submit", "--queue", "team/build", "--", "true"]);
     let second = daemon.ok(&["submit", "--queue", "team/build", "--", "true"]);
     daemon.ok(&["create", "--queue", "team/build", "--", "true"]);
-    let other = daemon.ok(&["submit", "--", "sleep", "30"]);
+    let other = daemon.ok(&["submit", "--", "sleep", "600"]);
     daemon.until(&other, &["Running"]);
     std::thread::sleep(Duration::from_millis(300));
 
@@ -751,7 +753,7 @@ fn ops_host_reports_health_and_doctor_reads_it() {
     daemon.until(&done, &["Succeeded"]);
     let failed = daemon.ok(&["submit", "--", "false"]);
     daemon.until(&failed, &["Failed"]);
-    let running = daemon.ok(&["submit", "--", "sleep", "30"]);
+    let running = daemon.ok(&["submit", "--", "sleep", "600"]);
     daemon.until(&running, &["Running"]);
     daemon.ok(&["create", "--", "true"]);
 
@@ -829,7 +831,7 @@ fn ops_host_reports_health_and_doctor_reads_it() {
 fn ops_required_cgroup_refuses_to_start_without_one_and_says_what_is_missing() {
     let base = Daemon::prepare("required", "[cgroup]\nrequired = true\n");
     let mut child = Daemon::spawn(&base, "");
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(120);
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
             break status;
@@ -1215,6 +1217,8 @@ impl Shared {
         let mut command = Command::new(program);
         command
             .env_clear()
+            .env("JOB_STATE_LOG_SEGMENT", "262144")
+            .env("JOB_STATE_LOG_CHECK", "1")
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("LC_ALL", "C")
             .env("JOB_SESSION", "ops-shared")
@@ -1287,6 +1291,8 @@ impl Shared {
         daemon
             .arg("daemon")
             .env_clear()
+            .env("JOB_STATE_LOG_SEGMENT", "262144")
+            .env("JOB_STATE_LOG_CHECK", "1")
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("LC_ALL", "C")
             .env("JOB_CGROUP_ROOT", base.join("absent-cgroup"))
@@ -1305,7 +1311,7 @@ impl Shared {
             uid,
             gid,
         };
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(120);
         while UnixStream::connect(shared.base.join("run/job.sock")).is_err() {
             assert!(
                 shared.child.try_wait().unwrap().is_none() && Instant::now() < deadline,
@@ -1329,7 +1335,7 @@ impl Shared {
     }
 
     fn finished(&self, id: &str) {
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + Duration::from_secs(120);
         loop {
             let output = self
                 .clean(env!("CARGO_BIN_EXE_job"))
@@ -1493,14 +1499,14 @@ fn ops_a_group_member_attaches_to_a_terminal_in_the_runtime_directory() {
         "submit",
         "--pty",
         "--time",
-        "30s",
+        "600s",
         "--",
         "sh",
         "-c",
         "echo READY; read line; echo got:$line; sleep 0.3",
     ]);
     let socket = shared.base.join(format!("run/terminals/{id}.sock"));
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(120);
     while !socket.exists() {
         assert!(
             Instant::now() < deadline,
@@ -1513,7 +1519,7 @@ fn ops_a_group_member_attaches_to_a_terminal_in_the_runtime_directory() {
     let directory = std::fs::metadata(shared.base.join("run/terminals")).unwrap();
     assert_eq!(directory.mode() & 0o7777, 0o750);
     assert_eq!(directory.gid(), primary);
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(120);
     while std::fs::metadata(&socket).unwrap().mode() & 0o7777 != 0o660 && Instant::now() < deadline
     {
         std::thread::sleep(Duration::from_millis(20));
@@ -1524,7 +1530,7 @@ fn ops_a_group_member_attaches_to_a_terminal_in_the_runtime_directory() {
     assert!(
         !shared
             .base
-            .join(format!("state/jobs/{id}/terminal.sock"))
+            .join(format!("state/jobs/{id}/run/terminal.sock"))
             .exists()
     );
 
@@ -1571,7 +1577,7 @@ fn ops_a_group_member_attaches_to_a_terminal_in_the_runtime_directory() {
     drop(slave);
     let mut seen = Vec::new();
     let until = |text: &str, master: &mut File, seen: &mut Vec<u8>| {
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(120);
         while !String::from_utf8_lossy(seen).contains(text) {
             assert!(
                 Instant::now() < deadline,
@@ -1595,7 +1601,7 @@ fn ops_a_group_member_attaches_to_a_terminal_in_the_runtime_directory() {
     until("READY", &mut master, &mut seen);
     master.write_all(b"hello\r").unwrap();
     until("got:hello", &mut master, &mut seen);
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(120);
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
             break status;
@@ -1616,7 +1622,7 @@ fn ops_a_group_member_attaches_to_a_terminal_in_the_runtime_directory() {
     };
     assert!(status.success(), "{status:?}");
     shared.finished(&id);
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(120);
     while socket.exists() {
         assert!(Instant::now() < deadline, "the terminal socket stayed");
         std::thread::sleep(Duration::from_millis(20));

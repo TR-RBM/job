@@ -1,9 +1,5 @@
 # Removing execution records
 
-Removal is explicit, and cancellation is a separate operation. A running process is not killed because its record was selected for deletion. Held and queued work must also be cancelled before removal.
-
-Use `job queue cancel --recursive PATH` or `job group cancel --recursive PATH` to stop current work separately; see [cancellation](cancellation.md). Minimal cancellation audit records survive Job record removal, alongside removal receipts. They retain identities, states, actor, time and errors, without command, environment or output.
-
 ```sh
 job remove 42 --dry-run --json
 job remove 42 --json
@@ -12,32 +8,60 @@ job queue remove builds --recursive
 job group remove projects --recursive --dry-run --json
 ```
 
-## Selection
+`job remove` deletes the records of Jobs that have ended, and only on its own command. It stops nothing: a process keeps running when its record is chosen for removal, and a held or queued Job has to be cancelled first, with `job cancel` or `job queue cancel --recursive PATH` ([cancellation](cancellation.md)). What a cancellation recorded stays after the Jobs are removed: the Jobs and attempts, their states, the caller, the time and errors, without command, environment or output.
 
-An ordinary container removal requires no child objects and no current Job records. Recursive removal selects the mixed subtree and all Jobs currently assigned to its Queues. It does not select a Job in another Queue merely because an older attempt used the target. Root and default Queue are structural and cannot be removed.
+## What is removed
 
-The preview includes stable object IDs and paths, Job IDs, current attempt numbers and outcomes, helper names, readiness and blocking reasons. A successful dry-run command means the preview was produced; inspect `ready`. The CLI submits the same selection for mutation. A retry, move or new submission that changes that selection causes refusal. Close the relevant container first when a stable selection is needed while other clients submit work.
+- A Queue or Group without `--recursive` can be removed only when it holds no other Queue or Group and no Job record.
+- With `--recursive` the service takes everything below the path: its Queues and Groups and every Job they hold now. A Job in another Queue is not taken because an earlier attempt of it ran in this one.
+- The root Group and the `default` Queue cannot be removed.
 
-All selected Jobs must be terminal. Every attempt is checked for known live supervisors and populated recorded workload cgroups. Any lost attempt requires `--allow-lost`, including a lost historical attempt followed by a successful retry. This flag acknowledges potentially untracked work; it never overrides known live work and does not stop escaped processes.
+`--dry-run` shows what would be removed: the IDs and paths of the Queues and Groups, the Job IDs with their current attempts and outcomes, the network helpers, and for each item whether it can be removed now and if not, why. Exit status 0 of a dry run means only that the list was made; look at `ready`. The removal itself then takes the same list. A retry, a move or a new submission that changes the list in between makes the service refuse. While other clients submit work, close the Queue or Group first to keep the list as it is.
 
-## Data retained and removed
+Every Job of the list must have ended. For each attempt the service checks that no supervisor of it is still known to run and that its cgroup holds no process. An attempt that ended `lost` needs `--allow-lost`, also when a later retry of it succeeded: a lost attempt may have left processes the service no longer knows. `--allow-lost` says that you accept this. It never removes a Job whose processes the service knows to run, and it stops no process that escaped.
 
-Removal deletes each selected Job's complete state directory, including archived attempts, logs and saved environments. It deletes derived output-template files and estimator samples carrying that Job ID. New estimator samples carry Job and attempt identity. Unattributed legacy samples, including their command keys and measurements, remain because their provenance cannot be established safely; the preview reports `unattributed_history_samples_retained` for the store.
+## What is deleted and what stays
 
-Files produced in the workload's working directory are outside this operation. Minimal receipts remain in `removals/job-ID.json` or `removals/object-ID.json`, naming the service Unix actor, requested timestamp and selected identities, attempt numbers, outcomes and object paths. Receipts contain no submitted command, environment or log output. They also prevent removed IDs from being reused. Historical Queue/Group identity snapshots remain in the object graph for surviving references; those snapshots retain their historical settings. Removing a container cleans up its recorded idle network helpers using their verified process identities.
+The service deletes the whole directory of each removed Job, with its archived attempts, output and saved environments, and the output-template files and estimator samples that carry the Job's ID. Estimator samples written before they carried an ID stay, with their command keys and figures, because nothing tells which Job wrote them; the dry run reports them as `unattributed_history_samples_retained`.
 
-This is logical record deletion, not secure erasure. Existing backups and already open file descriptors are unaffected.
+What stays:
 
-## Failure and recovery
+- Files the Job wrote in its working directory: removal does not touch them.
+- A receipt in `removals/job-ID.json` or `removals/object-ID.json`: the Unix user ID of the caller, the time, the removed IDs, attempts, outcomes and paths, without command, environment or output. The receipts also keep removed IDs from being used again.
+- The names and settings that removed Queues and Groups had, where other records still refer to them.
 
-Preflight and intent-write failures leave records untouched. Once a private removal journal is durably published, the operation is committed to completion. The service retires selected directories outside the authoritative Jobs namespace, updates the graph and attributed history, removes derived templates and payloads, and publishes a minimal receipt. Cleanup is idempotent; the same expected selection returns its existing receipt after completion.
+Removing a Queue or Group also ends the network helpers it kept, after checking that each process is still the one it started.
 
-A confirmation wait lasts up to five seconds. Exit 75 before commitment means a supervisor is still exiting and no deletion was started. Exit 75 with `committed: true` and `cleanup_pending: true` means the journal was accepted but cleanup has not completed. Correct the reported filesystem or helper problem; the running daemon retries automatically, and a restarted daemon replays the journal before accepting work. Conflicting administrative mutations are refused while cleanup is blocked. Existing execution is still monitored, and inspection, signalling, cancellation and freezer control remain available.
+Removal deletes records; it does not erase them securely. Backups and files that a process already has open keep their contents.
 
-Offline validation, backup and migration refuse an unfinished removal journal. Complete it with the owning service before maintenance. Do not manually delete the journal or retired directories to hide an error. The journal is what lets the service reconcile an interrupted operation without resurrecting records or overwriting unrelated object changes.
+## When something fails
 
-Parent directories and removal data are checked for symlinks and unsupported objects. State-directory corruption causes an explicit refusal. A loss of power and a full run under a service manager were not exercised.
+If a check fails, or the service cannot write its intent, no record is touched. Once the service has written its removal journal to disk, it carries the removal to the end:
+
+1. It moves the directories of the removed Jobs out of `jobs/`, and then removes them from the state log in one step.
+2. It updates the tree of Queues and Groups and the history of the Jobs.
+3. It deletes the output templates and the files of the Jobs.
+4. It writes the receipt.
+
+```mermaid
+flowchart LR
+    check["checks"] -->|fail| untouched["nothing deleted"]
+    check -->|pass| journal["journal written"]
+    journal --> move["1 move directories,<br>remove from state log"]
+    move --> tree["2 update tree and history"]
+    tree --> files["3 delete templates and files"]
+    files --> receipt["4 write receipt"]
+    journal -.->|crash, restart| move
+```
+
+Each step may run again without harm, and the same request after the end returns the same receipt.
+
+The service waits up to five seconds for a supervisor to confirm that it has ended. Exit status 75 before step 1 means a supervisor is still ending and nothing was deleted. Exit 75 with `committed: true` and `cleanup_pending: true` means the journal is written and the steps are not all done. Fix the problem in the file system or with a helper that the answer names; the running service tries again by itself, and a service that restarts finishes the journal before it accepts work. Until then it refuses changes that conflict with the removal. It still watches running Jobs, and inspecting, signalling, cancelling and suspending work as before.
+
+Validation, backup and migration of the state refuse while a removal journal is unfinished; let the service that owns it finish first. Do not delete the journal or the moved directories by hand to make an error go away: the journal is what lets the service finish an interrupted removal without bringing records back or overwriting changes made to other Queues and Groups.
+
+The service checks the directories it removes from and its removal data for symbolic links and unexpected files, and refuses when the state directory is damaged. A loss of power during a removal, and a removal under a service manager, were not tested.
 
 ## A set of Jobs
 
-`job remove 1-10` removes every completed Job of the set in one transaction with one receipt, named after the lowest removed ID. A Job that has not ended, or a lost one without `--allow-lost`, is reported for its ID and stays; the others are removed. `--dry-run` shows what would be removed. The grammar and the answer are in [sets of Jobs](cli-execution.md#sets-of-jobs).
+`job remove 1-10` removes every ended Job of the set in one transaction with one receipt, named after the lowest removed ID. A Job that has not ended, or a lost one without `--allow-lost`, is reported by its ID and stays; the others are removed. `--dry-run` shows what would be removed. The grammar and the answer are in [sets of Jobs](cli-execution.md#sets-of-jobs).

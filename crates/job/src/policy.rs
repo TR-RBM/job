@@ -3,11 +3,13 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::policy_file::message;
 use crate::shell::{self, program, unwrap_command};
 
-pub const RULE_NAMES: [&str; 10] = [
+pub const RULE_NAMES: [&str; 11] = [
     "rm-recursive-force",
     "rm-protected",
+    "rm-system",
     "empty-variable",
     "find-root",
     "kill-by-pattern",
@@ -37,6 +39,10 @@ pub struct Push {
 pub struct Policy {
     #[serde(default)]
     pub protected_paths: Vec<String>,
+    #[serde(default)]
+    pub system_dirs: Vec<PathBuf>,
+    #[serde(default)]
+    pub system_dirs_except: Vec<PathBuf>,
     #[serde(default)]
     pub work_root: Option<PathBuf>,
     #[serde(default)]
@@ -95,9 +101,13 @@ impl Policy {
         let text = self.rules.get(rule)?;
         Some(Denial {
             rule: rule.to_string(),
-            reason: format!(
-                "job: denied by rule {rule}: {}. Instead: {}.",
-                text.forbids, text.instead
+            reason: message(
+                "job: denied by rule {rule}: {forbids}. Instead: {instead}.",
+                &[
+                    ("rule", rule.to_string()),
+                    ("forbids", text.forbids.clone()),
+                    ("instead", text.instead.clone()),
+                ],
             ),
         })
     }
@@ -111,6 +121,25 @@ impl Policy {
         self.protected_paths
             .iter()
             .any(|p| p == trimmed || p == target)
+    }
+
+    fn in_system_dir(&self, operand: &str, cwd: &Path) -> bool {
+        let path = resolve(operand, cwd);
+        let within = |dir: &PathBuf, wildcard: bool| {
+            let mut parts = path.components();
+            dir.components().all(|expected| {
+                parts.next().is_some_and(|part| {
+                    part == expected
+                        || (wildcard
+                            && part
+                                .as_os_str()
+                                .to_str()
+                                .is_some_and(|text| text.contains(['*', '?', '['])))
+                })
+            })
+        };
+        self.system_dirs.iter().any(|dir| within(dir, true))
+            && !self.system_dirs_except.iter().any(|dir| within(dir, false))
     }
 
     fn inside_other_worktree(&self, path: &Path, caller: &Caller) -> bool {
@@ -150,12 +179,7 @@ impl Policy {
         for command in &commands {
             if program(&command.words) == "cd" {
                 if let Some(target) = command.words.get(1) {
-                    here.cwd = match target.strip_prefix('~') {
-                        Some(rest) => std::env::var_os("HOME")
-                            .map_or_else(|| PathBuf::from("/"), PathBuf::from)
-                            .join(rest.trim_start_matches('/')),
-                        None => normalize(&here.cwd.join(target)),
-                    };
+                    here.cwd = resolve(target, &here.cwd);
                 }
                 continue;
             }
@@ -195,6 +219,11 @@ impl Policy {
                 if recursive
                     && operands.iter().any(|o| self.is_protected(o))
                     && let Some(denial) = self.deny("rm-protected")
+                {
+                    return Some(denial);
+                }
+                if operands.iter().any(|o| self.in_system_dir(o, &caller.cwd))
+                    && let Some(denial) = self.deny("rm-system")
                 {
                     return Some(denial);
                 }
@@ -407,6 +436,19 @@ fn holds_unguarded_variable(word: &str) -> bool {
     false
 }
 
+fn resolve(target: &str, cwd: &Path) -> PathBuf {
+    let home = || std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from);
+    let below_home = ["~", "$HOME", "${HOME}"].iter().find_map(|prefix| {
+        target
+            .strip_prefix(prefix)
+            .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+    });
+    match below_home {
+        Some(rest) => normalize(&home().join(rest.trim_start_matches('/'))),
+        None => normalize(&cwd.join(target)),
+    }
+}
+
 fn normalize(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
@@ -498,6 +540,54 @@ mod tests {
         ] {
             assert_eq!(rule(text).as_deref(), Some("rm-protected"), "{text}");
         }
+    }
+
+    #[test]
+    fn rm_at_or_below_a_system_directory_is_denied_with_any_flags() {
+        for text in [
+            "rm -i -f /dev/null",
+            "rm /etc/passwd",
+            "rm -f /usr/local/bin/x",
+            "rm /var/log/x",
+            "rm /dev/../etc/x",
+            "rm /home/agent/../../etc/x",
+            "rm /etc",
+            "rm -- /run/x",
+            "env rm /etc/x",
+            "cd /etc && rm passwd",
+            "rm /*",
+        ] {
+            assert_eq!(rule(text).as_deref(), Some("rm-system"), "{text}");
+        }
+    }
+
+    #[test]
+    fn rm_outside_the_system_directories_or_in_an_exception_is_allowed() {
+        for text in [
+            "rm /var/tmp/x",
+            "rm -f /var/tmp",
+            "rm ./dev/null",
+            "rm dev/null",
+            "rm /home/agent/work/x",
+            "rm /tmp/x",
+            "rm /devices/x",
+            "rm /var/tmp/../tmp/x",
+        ] {
+            assert_eq!(rule(text), None, "{text}");
+        }
+        assert_eq!(rule("rm /var/tmp/../log/x").as_deref(), Some("rm-system"));
+    }
+
+    #[test]
+    fn sudo_rm_in_a_system_directory_is_denied_also_for_a_sudo_caller() {
+        assert_eq!(rule("sudo rm /etc/x").as_deref(), Some("sudo"));
+        assert_eq!(
+            fixture()
+                .check("sudo rm /etc/x", &caller("lead", "/home/agent"))
+                .map(|d| d.rule)
+                .as_deref(),
+            Some("rm-system")
+        );
     }
 
     #[test]

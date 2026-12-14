@@ -1,7 +1,7 @@
 const CATALOGUE: &[(&str, &str)] = &[
     (
         "Optional Group fair share: --fair-share cpu-request-time|memory-request-time|off. Child Queue/Group weight: --share-weight N (1..10000). Accounts retained reservations over elapsed time; no kernel weight changes.",
-        "Optionales Fair Share für Groups: --fair-share cpu-request-time|memory-request-time|off. Gewicht der untergeordneten Queue/Group: --share-weight N (1..10000). Rechnet gehaltene Reservierungen über die verstrichene Zeit ab; keine Änderung von Kernel-Gewichten.",
+        "Optionales Fair Share für Gruppen: --fair-share cpu-request-time|memory-request-time|off. Gewicht der untergeordneten Queue/Group: --share-weight N (1..10000). Rechnet gehaltene Reservierungen über die verstrichene Zeit ab; keine Änderung von Kernel-Gewichten.",
     ),
     ("fair share", "Fair Share"),
     ("share weight", "Anteilsgewicht"),
@@ -30,7 +30,7 @@ const CATALOGUE: &[(&str, &str)] = &[
     ),
     (
         "fair-share scopes require a Group",
-        "Fair-Share-Bereiche erfordern eine Group",
+        "Fair-Share-Bereiche erfordern eine Gruppe",
     ),
     (
         "fair-share basis changes require an inactive subtree",
@@ -57,7 +57,7 @@ const CATALOGUE: &[(&str, &str)] = &[
     ("launch policy", "Richtlinie beim Start"),
     (
         "Optional admission policy: --priority N (-1000..1000). Collection settings: --priority-min N, --priority-max N, --aging DURATION, --strict-fifo true|false, --backfill off|conservative.",
-        "Optionale Zulassungsrichtlinie: --priority N (-1000..1000). Queue-/Group-Einstellungen: --priority-min N, --priority-max N, --aging DAUER, --strict-fifo true|false, --backfill off|conservative.",
+        "Optionale Zulassungsrichtlinie: --priority N (-1000..1000). Queue-/Gruppen-Einstellungen: --priority-min N, --priority-max N, --aging DAUER, --strict-fifo true|false, --backfill off|conservative.",
     ),
     (
         "priority must be an integer from -1000 through 1000",
@@ -129,12 +129,7 @@ pub fn help() -> String {
 }
 
 pub fn message(key: &str) -> String {
-    let locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
-        .iter()
-        .filter_map(|k| std::env::var(k).ok())
-        .find(|v| !v.is_empty())
-        .unwrap_or_default();
-    if locale.starts_with("de") {
+    if crate::reader::german() {
         CATALOGUE
             .iter()
             .find(|(english, _)| *english == key)

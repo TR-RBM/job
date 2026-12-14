@@ -41,17 +41,17 @@ const CATALOGUE: &[(&str, &str)] = &[
     ("usage: job release ID", "Aufruf: job release ID"),
     (
         "only held or queued Jobs can be edited",
-        "du kannst nur gehaltene oder wartende Jobs bearbeiten",
+        "du kannst nur zurückgehaltene oder wartende Jobs bearbeiten",
     ),
     (
         "only held Jobs can be released",
-        "du kannst nur gehaltene Jobs freigeben",
+        "du kannst nur zurückgehaltene Jobs freigeben",
     ),
     (
         "unexpected file in an editable Job",
         "unerwartete Datei in einem bearbeitbaren Job",
     ),
-    ("held", "gehalten"),
+    ("held", "zurückgehalten"),
     ("starting", "wird gestartet"),
     ("stopping", "wird beendet"),
     ("suspended", "angehalten"),
@@ -62,12 +62,7 @@ const CATALOGUE: &[(&str, &str)] = &[
 ];
 
 pub fn message(english: &str) -> String {
-    let locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
-        .iter()
-        .filter_map(|key| std::env::var(key).ok())
-        .find(|value| !value.is_empty())
-        .unwrap_or_default();
-    if locale.starts_with("de") {
+    if crate::reader::german() {
         CATALOGUE
             .iter()
             .find(|(key, _)| *key == english)

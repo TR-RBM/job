@@ -1,4 +1,4 @@
-use super::{Arity, Check, Command, Group, Operand, Opt, Section, Value};
+use super::{Arity, Check, Command, Group, Io, Jobs, Operand, Opt, Section, Value};
 
 pub const HELP_OPTION: &str = "--help";
 pub const FORMAT_OPTION: &str = "--format";
@@ -89,15 +89,20 @@ const NET: Value = Value::Network;
 const STREAMS: Value = Value::Words(&[&["all", "stdout", "stderr", "combined", "diagnostic"]]);
 const FORMATS: Value = Value::Words(&[super::output::FORMATS]);
 const TABLES: Value = Value::Words(&[super::output::TABULAR]);
-const STATES: Value = Value::Words(&[crate::cli2::listing::STATES]);
+const STATES: Value = Value::List {
+    kind: "states",
+    alone: &[],
+    items: crate::cli2::listing::STATES,
+};
 const PROFILES: Value = Value::Words(&[&["ordinary", "legacy"]]);
 const PRESSURES: Value = Value::Words(&[&["cpu", "memory", "io"]]);
 const BOOLEAN: Value = Value::Words(&[&["true", "false"]]);
+const USE_ORDERS: Value = Value::Words(&[&crate::clientif::figures::WORDS]);
 const BACKFILL: Value = Value::Words(&[&["off", "conservative"]]);
 const FAIR: Value = Value::Words(&[&["off", "cpu-request-time", "memory-request-time"]]);
 const CONFIRM: Value = Value::Words(&[&["yes", "inherit"]]);
-const INHERIT: Value = Value::Words(&[&["inherit"]]);
-const UNLIMITED: Value = Value::Words(&[&["unlimited"]]);
+const INHERIT: Value = Value::Either(&["inherit"]);
+const UNLIMITED: Value = Value::Either(&["unlimited"]);
 const NUMA: Value = Value::Words(&[&[
     "inherit",
     "default",
@@ -122,9 +127,22 @@ const RLIMIT: Value = Value::Words(&[&[
     "sigpending=",
     "stack=",
 ]]);
-const CAPABILITIES: Value = Value::Words(&[&["all", "inherit"], crate::security::CAPABILITIES]);
-const SYSCALLS: Value = Value::Words(&[&["inherit"], crate::security::SYSCALLS]);
-const NAMESPACES: Value = Value::Words(&[&["inherit"], crate::isolation::KINDS]);
+const CAPABILITIES: Value = Value::List {
+    kind: "capabilities",
+    alone: &["all", "inherit"],
+    items: crate::security::CAPABILITIES,
+};
+const SYSCALLS: Value = Value::List {
+    kind: "syscalls",
+    alone: &["inherit"],
+    items: crate::security::SYSCALLS,
+};
+const NAMESPACES: Value = Value::List {
+    kind: "namespaces",
+    alone: &["inherit"],
+    items: crate::isolation::KINDS,
+};
+pub const LISTS: &[Value] = &[STATES, CAPABILITIES, SYSCALLS, NAMESPACES];
 const ROOT: Value = Value::Words(&[&["read-only", "inherit"]]);
 const DETACH: Value = Value::Words(&[&["none", "ctrl-]", "ctrl-a", "ctrl-b", "ctrl-g", "ctrl-t"]]);
 const SHELLS: Value = Value::Words(&[&["bash", "fish", "zsh"]]);
@@ -150,9 +168,9 @@ controls!(LIMITS, JOB_LIMITS;
     ("memory-max", "SIZE|unlimited", UNLIMITED, "hard memory limit"),
     ("memory-swap-max", "SIZE|unlimited", UNLIMITED, "swap limit"),
     ("pids-max", "N|unlimited", UNLIMITED, "limit on the number of processes and threads"),
-    ("io-max", "MAJOR:MINOR,KEY=VALUE...", Value::Free, "I/O rate limits of one block device"),
-    ("io-weight", "MAJOR:MINOR=WEIGHT", Value::Free, "I/O weight on one block device"),
-    ("io-bfq-weight", "MAJOR:MINOR=WEIGHT", Value::Free, "BFQ weight on one block device"),
+    ("io-max", "MAJOR:MINOR,KEY=VALUE...", Value::IoDevice(Io::Max), "I/O rate limits of one block device"),
+    ("io-weight", "MAJOR:MINOR=WEIGHT", Value::IoDevice(Io::Weight), "I/O weight on one block device"),
+    ("io-bfq-weight", "MAJOR:MINOR=WEIGHT", Value::IoDevice(Io::BfqWeight), "BFQ weight on one block device"),
 );
 
 controls!(LAUNCH, JOB_LAUNCH;
@@ -171,8 +189,14 @@ controls!(LAUNCH, JOB_LAUNCH;
 );
 
 const JSON: Opt = flag("--json", "print the result as JSON");
-const DRY_RUN: Opt = flag("--dry-run", "show what would happen and change nothing");
-const RECURSIVE: Opt = flag("--recursive", "include everything below the path");
+const DRY_RUN: Opt = short(
+    flag("--dry-run", "show what would happen and change nothing"),
+    "-n",
+);
+const RECURSIVE: Opt = short(
+    flag("--recursive", "include everything below the path"),
+    "-r",
+);
 const ALLOW_LOST: Opt = flag(
     "--allow-lost",
     "accept Jobs whose execution state is unknown",
@@ -190,7 +214,12 @@ const QUEUE_OPTION: Opt = short(
 
 const SYSTEM: Opt = flag("--system", "use the system service, as JOB_SYSTEM=1 does");
 
-pub const GLOBAL: Group = group("Global options", &[SYSTEM]);
+const USER_SERVICE: Opt = flag(
+    "--user",
+    "use your own service, not the system service; the opposite of --system",
+);
+
+pub const GLOBAL: Group = group("Global options", &[SYSTEM, USER_SERVICE]);
 
 pub const HELP: Group = group(
     "Options",
@@ -220,14 +249,14 @@ pub const FORMAT_TSV: Group = group(
 const LABEL_FILTER: Opt = many(
     "--label",
     "KEY=VALUE",
-    Value::Free,
+    Value::Label,
     "only entries that carry this label; repeat to require several",
 );
 
 const LABEL: Opt = many(
     "--label",
     "KEY=VALUE",
-    Value::Free,
+    Value::Label,
     "a label for classification; it never affects scheduling or policy",
 );
 
@@ -246,7 +275,7 @@ const SUBMIT: Group = group(
         one(
             "--session",
             "NAME",
-            Value::Free,
+            Value::Session,
             "the label of the calling session",
         ),
         one(
@@ -268,7 +297,7 @@ const SUBMIT: Group = group(
         one(
             "--budget",
             "DURATION|none",
-            Value::Words(&[&["none"]]),
+            Value::Either(&["none"]),
             "how long run waits before it returns 75",
         ),
         one(
@@ -286,13 +315,13 @@ const SUBMIT: Group = group(
         one(
             "--execution-profile",
             "NAME@REV|none",
-            Value::Preset,
+            Value::Profile,
             "a versioned execution profile",
         ),
         one(
             "--class",
             "NAME@REV|none",
-            Value::Preset,
+            Value::Class,
             "a versioned scheduling class",
         ),
     ],
@@ -329,8 +358,8 @@ const RESERVE: Group = group(
         many(
             "--device",
             "NAME",
-            Value::Free,
-            "an exclusive device to hold",
+            Value::Device,
+            "a hold no other running Job may share, such as a disk; made on first use",
         ),
     ],
 );
@@ -359,13 +388,61 @@ const PLACE: Group = group(
         one(
             "--monitor",
             "M",
-            Value::Free,
+            Value::Monitor,
             "the monitor its windows belong on",
+        ),
+        one(
+            "--deadline",
+            "+DURATION|TIME",
+            Value::Free,
+            "stop it at this time, such as +2h or 2026-10-14T03:00:00Z, and do not start it after",
+        ),
+        one(
+            "--bound-to",
+            "ID",
+            Value::Free,
+            "cancel it when that Job ends, such as the login session in $JOB_ID",
+        ),
+        one(
+            "--retries",
+            "N",
+            Value::Free,
+            "start it again, up to N more times, when an attempt fails; not when it is cancelled",
+        ),
+        many(
+            "--after",
+            "ID[,ID...]",
+            Value::Free,
+            "start only after these Jobs succeeded; if one fails, this one fails without starting",
+        ),
+        many(
+            "--after-any",
+            "ID[,ID...]",
+            Value::Free,
+            "start only after these Jobs ended, however they ended",
+        ),
+        one(
+            "--as",
+            "dynamic|NAME",
+            Value::Free,
+            "run under a uid of its own that owns none of your files, or as the account NAME (root and wheel, system service)",
+        ),
+        one(
+            "--image",
+            "IMAGE",
+            Value::Image,
+            "run inside an image's root file system; what it changes is kept apart",
+        ),
+        many(
+            "--fs",
+            "HOST:INSIDE[:ro|rw]",
+            Value::Free,
+            "with --image: show a host path at INSIDE, read-only unless :rw",
         ),
         one(
             "--on",
             "USER@HOST",
-            Value::Free,
+            Value::Host,
             "run on the job service of another host over ssh",
         ),
         one(
@@ -393,6 +470,14 @@ const PLACE: Group = group(
             "copy PATH back from the other host after the end",
         ),
         flag("--confine", "let the Job write only in its own tree"),
+        flag(
+            "--preemptible",
+            "let a waiting Job of the same Queue with a higher priority stop it; it is then retried",
+        ),
+        flag(
+            "--lasting",
+            "keep the Job running until its last process ends, not only its command, as a program that forks or a launcher needs",
+        ),
         many(
             "--allow-write",
             "PATH",
@@ -407,6 +492,10 @@ const INTERRUPT: Value = Value::Words(&[&["forward", "detach", "cancel"]]);
 const ATTACHED: Group = group(
     "Options",
     &[
+        flag(
+            "--elevated",
+            "run the command as root, after the PIN of your key in the TPM or your password, as /etc/job/rules.toml says",
+        ),
         flag(
             "--stdin",
             "pass the standard input of this command to the Job and close it at its end",
@@ -467,9 +556,21 @@ const SETTINGS: &[Group] = &[
                 "how many of its Jobs run at once",
             ),
             one(
+                "--max-running-per-user",
+                "N|unlimited",
+                UNLIMITED,
+                "how many of one user's Jobs run at once",
+            ),
+            one(
+                "--max-waiting-per-user",
+                "N|unlimited",
+                UNLIMITED,
+                "how many of one user's Jobs may wait; more are refused",
+            ),
+            one(
                 "--parallel",
                 "N|all",
-                Value::Words(&[&["all"]]),
+                Value::Either(&["all"]),
                 "earlier spelling of --max-running",
             ),
             one(
@@ -570,13 +671,13 @@ const SETTINGS: &[Group] = &[
             one(
                 "--job-execution-profile",
                 "NAME@REV|none",
-                Value::Preset,
+                Value::Profile,
                 "a versioned execution profile",
             ),
             one(
                 "--job-class",
                 "NAME@REV|none",
-                Value::Preset,
+                Value::Class,
                 "a versioned scheduling class",
             ),
         ],
@@ -593,7 +694,7 @@ const EARLIER: Group = Group {
         one(
             "--parallel",
             "N|all",
-            Value::Words(&[&["all"]]),
+            Value::Either(&["all"]),
             "earlier spelling of --max-running",
         ),
         one(
@@ -641,7 +742,7 @@ const EARLIER: Group = Group {
         one(
             "--on",
             "USER@HOST",
-            Value::Free,
+            Value::Host,
             "run on the job service of another host over ssh",
         ),
         one(
@@ -659,7 +760,7 @@ const EARLIER: Group = Group {
         one(
             "--monitor",
             "M",
-            Value::Free,
+            Value::Monitor,
             "the monitor its windows belong on",
         ),
         one(
@@ -716,24 +817,40 @@ const TERMINAL: &[(&str, &str)] = &[
 
 const SILENT: &[(&str, &str)] = &[("0", "always, with no output on any error")];
 
-const ID: Operand = required("ID", Value::JobId, "the number of a Job");
-const ANY_ID: Operand = required("ID", Value::AnyJobId, "the number of a Job");
+const SERVICE: Operand = required(
+    "NAME",
+    Value::Service,
+    "a service declared in /etc/job/services",
+);
+
+const USER: Operand = required("USER", Value::User, "a user name in /etc/passwd");
+const KEY_USER: Operand = required("USER", Value::Key, "a user name in /etc/passwd");
+const IMAGE_SOURCE: Operand = required(
+    "SOURCE",
+    Value::File,
+    "a directory or a tar file (.tar, .tar.gz, .tar.xz) holding a root file system",
+);
+const IMAGE: Operand = required(
+    "IMAGE",
+    Value::Image,
+    "an image name, or at least twelve hex digits of its digest",
+);
+
+const fn job(jobs: Jobs) -> Operand {
+    required("ID", Value::JobId(jobs), "the number of a Job")
+}
+const ANY_ID: Operand = job(Jobs::Any);
 const SET_HELP: &str = "one Job, an inclusive range such as 1-10, or a comma list such as 1,4,7-9";
 const SET_META: &str = "ID[-ID][,ID...]";
-const ID_SET: Operand = Operand {
-    name: SET_META,
-    value: Value::JobIdSet,
-    required: true,
-    repeat: true,
-    help: SET_HELP,
-};
-const ENDED_SET: Operand = Operand {
-    name: SET_META,
-    value: Value::EndedJobIdSet,
-    required: true,
-    repeat: true,
-    help: SET_HELP,
-};
+const fn set(jobs: Jobs) -> Operand {
+    Operand {
+        name: SET_META,
+        value: Value::JobIdSet(jobs),
+        required: true,
+        repeat: true,
+        help: SET_HELP,
+    }
+}
 const SETS: &str = "With one ID the answer is what it always was. With a range, a list or several operands the service resolves the set in one request and answers one line per Job, or one summary line when more than 20 Jobs behaved the same; --json prints schema_version, kind and one result per ID. IDs inside a range that do not exist are skipped; a missing ID named on its own is reported. A set names at most 10000 IDs.";
 const SET_EXITS: &[(&str, &str)] = &[
     ("0", "success"),
@@ -750,6 +867,7 @@ const SET_EXITS: &[(&str, &str)] = &[
 
 const BASE: Command = Command {
     path: &[],
+    short: None,
     section: Section::Execution,
     summary: "",
     groups: &[],
@@ -805,7 +923,7 @@ pub static COMMANDS: &[Command] = &[
         path: &["edit"],
         summary: "replace the command and environment of held or queued work",
         groups: RESOURCES,
-        operands: &[ID],
+        operands: &[job(Jobs::Waiting)],
         trailing_command: true,
         kind: Some("edit"),
         notes: &[LITERAL],
@@ -814,8 +932,20 @@ pub static COMMANDS: &[Command] = &[
     Command {
         path: &["release"],
         summary: "release held work for scheduling",
-        groups: &[group("Options", &[DRY_RUN, JSON])],
-        operands: &[ID_SET],
+        groups: &[group(
+            "Options",
+            &[
+                DRY_RUN,
+                one(
+                    "--guard",
+                    "NAME",
+                    Value::Free,
+                    "override the hold one guard set on this Job; audited",
+                ),
+                JSON,
+            ],
+        )],
+        operands: &[set(Jobs::Held)],
         exits: SET_EXITS,
         kind: Some("release"),
         notes: &[SETS],
@@ -838,7 +968,7 @@ pub static COMMANDS: &[Command] = &[
                 JSON,
             ],
         )],
-        operands: &[ENDED_SET],
+        operands: &[set(Jobs::Ended)],
         exits: SET_EXITS,
         kind: Some("retry"),
         notes: &[SETS],
@@ -858,7 +988,7 @@ pub static COMMANDS: &[Command] = &[
                 JSON,
             ],
         )],
-        operands: &[ID_SET],
+        operands: &[set(Jobs::Unended)],
         end_of_options: true,
         exits: OUTCOME,
         kind: Some("wait"),
@@ -877,14 +1007,14 @@ pub static COMMANDS: &[Command] = &[
                 one(
                     "--session",
                     "NAME",
-                    Value::Free,
+                    Value::Session,
                     "the label of the calling session",
                 ),
                 DRY_RUN,
                 JSON,
             ],
         )],
-        operands: &[ID_SET],
+        operands: &[set(Jobs::Unended)],
         exits: CONTROL,
         kind: Some("cancel"),
         notes: &[SETS],
@@ -894,7 +1024,7 @@ pub static COMMANDS: &[Command] = &[
         path: &["suspend"],
         summary: "freeze the processes of a running Job",
         groups: &[group("Options", &[TIMEOUT, DRY_RUN, JSON])],
-        operands: &[ID_SET],
+        operands: &[set(Jobs::Running)],
         exits: CONTROL,
         kind: Some("suspend"),
         notes: &[SETS],
@@ -904,7 +1034,7 @@ pub static COMMANDS: &[Command] = &[
         path: &["continue"],
         summary: "let a suspended Job run again",
         groups: &[group("Options", &[TIMEOUT, DRY_RUN, JSON])],
-        operands: &[ID_SET],
+        operands: &[set(Jobs::Suspended)],
         exits: CONTROL,
         kind: Some("continue"),
         notes: &[SETS],
@@ -929,7 +1059,7 @@ pub static COMMANDS: &[Command] = &[
                 JSON,
             ],
         )],
-        operands: &[ID_SET],
+        operands: &[set(Jobs::Active)],
         notes: &[SETS],
         exits: SET_EXITS,
         kind: Some("signal"),
@@ -939,7 +1069,7 @@ pub static COMMANDS: &[Command] = &[
         path: &["update"],
         summary: "change resource controls of a running Job",
         groups: UPDATE,
-        operands: &[ID],
+        operands: &[job(Jobs::Updatable)],
         exits: CONTROL,
         kind: Some("update"),
         notes: &[
@@ -956,7 +1086,7 @@ pub static COMMANDS: &[Command] = &[
         )],
         operands: &[required(
             "OPERATION",
-            Value::Free,
+            Value::Operation,
             "the operation ID printed by update",
         )],
         exits: CONTROL,
@@ -965,6 +1095,7 @@ pub static COMMANDS: &[Command] = &[
     },
     Command {
         path: &["reprioritize"],
+        short: Some("prio"),
         summary: "change the admission priority of a waiting Job",
         groups: &[group(
             "Options",
@@ -979,7 +1110,7 @@ pub static COMMANDS: &[Command] = &[
                 JSON,
             ],
         )],
-        operands: &[ID_SET],
+        operands: &[set(Jobs::Waiting)],
         notes: &[SETS],
         exits: SET_EXITS,
         kind: Some("reprioritize"),
@@ -989,7 +1120,7 @@ pub static COMMANDS: &[Command] = &[
         path: &["move"],
         summary: "move a held or queued Job into another Queue",
         groups: &[group("Options", &[QUEUE_OPTION, DRY_RUN, JSON])],
-        operands: &[ID_SET],
+        operands: &[set(Jobs::Waiting)],
         exits: SET_EXITS,
         kind: Some("move"),
         notes: &[
@@ -1002,7 +1133,7 @@ pub static COMMANDS: &[Command] = &[
         path: &["remove"],
         summary: "remove the record of a completed Job",
         groups: &[group("Options", &[DRY_RUN, ALLOW_LOST, JSON])],
-        operands: &[ENDED_SET],
+        operands: &[set(Jobs::Ended)],
         exits: CONTROL,
         kind: Some("remove"),
         notes: &[SETS],
@@ -1014,14 +1145,20 @@ pub static COMMANDS: &[Command] = &[
         summary: "join the shared terminal of a Job started with --pty",
         groups: &[group(
             "Options",
-            &[one(
-                "--detach-key",
-                "KEY|none",
-                DETACH,
-                "the key that, followed by d, leaves the terminal",
-            )],
+            &[
+                one(
+                    "--detach-key",
+                    "KEY|none",
+                    DETACH,
+                    "the key that, followed by d, leaves the terminal",
+                ),
+                flag(
+                    "--history",
+                    "show the lines that scrolled away and keep new ones in this terminal's own scrollback",
+                ),
+            ],
         )],
-        operands: &[ID],
+        operands: &[job(Jobs::Terminal)],
         exits: TERMINAL,
         notes: &[
             "Detach with the detach key, Ctrl-] unless set otherwise, then d; the Job goes on.",
@@ -1030,12 +1167,13 @@ pub static COMMANDS: &[Command] = &[
     },
     Command {
         path: &["list"],
+        short: Some("ls"),
         section: Section::Inspection,
         summary: "list Jobs; held, queued and running ones unless asked otherwise",
         groups: &[group(
             "Options",
             &[
-                flag("--all", "include completed Jobs"),
+                short(flag("--all", "include completed Jobs"), "-a"),
                 one(
                     "--state",
                     "STATE[,STATE...]",
@@ -1048,12 +1186,18 @@ pub static COMMANDS: &[Command] = &[
                     Value::Free,
                     "list at most N Jobs, the most recent ones; 200 when absent",
                 ),
+                one(
+                    "--order",
+                    "memory|cpu",
+                    USE_ORDERS,
+                    "list running Jobs by memory in use or by CPU in use, largest first, and the rest after them by ID",
+                ),
                 LABEL_FILTER,
                 QUEUE_OPTION,
                 one(
                     "--id",
                     SET_META,
-                    Value::JobIdSet,
+                    Value::JobIdSet(Jobs::Any),
                     "only these Jobs, in every state unless --state says otherwise",
                 ),
                 JSON,
@@ -1061,8 +1205,9 @@ pub static COMMANDS: &[Command] = &[
         )],
         kind: Some("list"),
         notes: &[
-            "With --all, --state, --label, --limit, --id or --format tsv the listing is a table with one line per Job.",
+            "With --all, --state, --label, --limit, --id, --order or --format tsv the listing is a table with one line per Job.",
             "The tsv columns are id, attempt, state, queue, session, priority, submitted_ms, started_ms, finished_ms, exit_status, labels and command; labels and command are JSON.",
+            "With --order the figures are read when the listing is asked: memory from the Job's cgroup, or the resident memory of its processes without one; CPU over a quarter of a second. --limit then keeps the first N Jobs with a figure and fills the rest with the most recent others, and the tsv columns end with the figure, read_at_ms and source.",
         ],
         ..BASE
     },
@@ -1094,7 +1239,7 @@ pub static COMMANDS: &[Command] = &[
         operands: &[
             required(
                 "ID|PATH",
-                Value::JobId,
+                Value::JobOrPath(Jobs::Unended),
                 "the number of a Job, or the path of a Queue or Group",
             ),
             optional(
@@ -1126,7 +1271,7 @@ pub static COMMANDS: &[Command] = &[
                 one(
                     "--attempt",
                     "N",
-                    Value::Free,
+                    Value::Attempt,
                     "the attempt instead of the current one",
                 ),
                 flag("--raw", "print bytes unchanged, terminal controls included"),
@@ -1161,7 +1306,7 @@ pub static COMMANDS: &[Command] = &[
             &[one(
                 "--attempt",
                 "N",
-                Value::Free,
+                Value::Attempt,
                 "the attempt instead of the current one",
             )],
         )],
@@ -1190,7 +1335,11 @@ pub static COMMANDS: &[Command] = &[
         section: Section::Inspection,
         summary: "show resource pressure of the host or of one Job",
         groups: &[group("Options", &[JSON])],
-        operands: &[optional("ID", Value::JobId, "the number of a Job")],
+        operands: &[optional(
+            "ID",
+            Value::JobId(Jobs::Active),
+            "the number of a Job",
+        )],
         kind: Some("pressure"),
         notes: &["Pressure describes affected work, not the cause of contention."],
         ..BASE
@@ -1249,7 +1398,7 @@ pub static COMMANDS: &[Command] = &[
                 one(
                     "--on",
                     "USER@HOST",
-                    Value::Free,
+                    Value::Host,
                     "ask the job service of another host over ssh",
                 ),
                 one(
@@ -1294,7 +1443,7 @@ pub static COMMANDS: &[Command] = &[
                 one(
                     "--job",
                     "ID",
-                    Value::JobId,
+                    Value::JobId(Jobs::Active),
                     "capture the window of this Job",
                 ),
                 one(
@@ -1308,7 +1457,7 @@ pub static COMMANDS: &[Command] = &[
         )],
         operands: &[optional(
             "MONITOR",
-            Value::Free,
+            Value::Monitor,
             "a monitor by name, left, right, primary or number",
         )],
         ..BASE
@@ -1321,6 +1470,7 @@ pub static COMMANDS: &[Command] = &[
     },
     Command {
         path: &["net", "list"],
+        short: Some("ls"),
         section: Section::Inspection,
         summary: "list the configured network namespaces and profiles",
         groups: &[group("Options", &[JSON])],
@@ -1333,7 +1483,7 @@ pub static COMMANDS: &[Command] = &[
         groups: &[group("Options", &[JSON])],
         operands: &[required(
             "NAME",
-            Value::Free,
+            Value::NetworkName,
             "a name from the service configuration, or ns:NAME or profile:NAME",
         )],
         ..BASE
@@ -1345,10 +1495,156 @@ pub static COMMANDS: &[Command] = &[
         ..BASE
     },
     Command {
+        path: &["config", "candidate"],
+        section: Section::Administration,
+        summary: "list the changes staged in this management session's candidate",
+        ..BASE
+    },
+    Command {
+        path: &["config", "diff"],
+        section: Section::Administration,
+        summary: "show what the candidate would change, setting by setting",
+        ..BASE
+    },
+    Command {
+        path: &["config", "commit"],
+        section: Section::Administration,
+        summary: "apply the candidate as one change of the history",
+        groups: &[group(
+            "Options",
+            &[
+                one(
+                    "--comment",
+                    "TEXT",
+                    Value::Free,
+                    "why, kept with the change",
+                ),
+                one(
+                    "--confirmed",
+                    "MINUTES",
+                    Value::Free,
+                    "roll the change back by itself unless config confirm follows within MINUTES",
+                ),
+                many(
+                    "--accept",
+                    "WORD",
+                    Value::Free,
+                    "accept a consequence the check named, such as insecure, trust or weaker; once per word",
+                ),
+            ],
+        )],
+        ..BASE
+    },
+    Command {
+        path: &["config", "discard"],
+        section: Section::Administration,
+        summary: "drop the candidate's staged changes",
+        ..BASE
+    },
+    Command {
+        path: &["config", "keep"],
+        section: Section::Administration,
+        summary: "keep the changes this session committed with --confirmed",
+        ..BASE
+    },
+    Command {
+        path: &["config", "cancel"],
+        section: Section::Administration,
+        summary: "roll back now the changes this session committed with --confirmed",
+        ..BASE
+    },
+    Command {
+        path: &["change", "list"],
+        section: Section::Administration,
+        summary: "list the committed changes, newest first",
+        ..BASE
+    },
+    Command {
+        path: &["change", "show"],
+        section: Section::Administration,
+        summary: "show one change: who, why, its lines and its diff",
+        operands: &[required("ID", Value::Change, "the number of a change")],
+        ..BASE
+    },
+    Command {
+        path: &["change", "undo"],
+        section: Section::Administration,
+        summary: "revert a change as a new change, which can be undone in turn, unless a later one touched the same objects",
+        operands: &[required("ID", Value::Change, "the number of a change")],
+        groups: &[group(
+            "Options",
+            &[
+                one(
+                    "--confirmed",
+                    "MINUTES",
+                    Value::Free,
+                    "roll the undo back by itself unless config confirm follows within MINUTES",
+                ),
+                many(
+                    "--accept",
+                    "WORD",
+                    Value::Free,
+                    "pass the consequence the check names with WORD, as config commit does",
+                ),
+            ],
+        )],
+        ..BASE
+    },
+    Command {
         path: &["config", "check"],
         section: Section::Administration,
         summary: "validate a configuration file",
         operands: &[required("FILE", Value::File, "a configuration file")],
+        ..BASE
+    },
+    Command {
+        path: &["config", "sign"],
+        section: Section::Administration,
+        summary: "sign the service declarations and rules.toml under /etc/job, so that a system with the manifest key uses no other",
+        groups: &[group(
+            "Options",
+            &[
+                one(
+                    "--key",
+                    "FILE",
+                    Value::File,
+                    "a PKCS#8 P-256 private key in PEM",
+                ),
+                one(
+                    "--sequence",
+                    "N",
+                    Value::Free,
+                    "the manifest's number, higher than the last one",
+                ),
+                one(
+                    "--root",
+                    "DIR",
+                    Value::Dir,
+                    "the tree to sign instead of /, such as an image being built",
+                ),
+            ],
+        )],
+        ..BASE
+    },
+    Command {
+        path: &["config", "confirm"],
+        section: Section::Administration,
+        summary: "make the TPM keep the sequence of the signed configuration manifest, so that an older one is refused; run after a new system is confirmed",
+        ..BASE
+    },
+    Command {
+        path: &["config", "verify"],
+        section: Section::Administration,
+        summary: "check the signed configuration manifest and every file it covers",
+        groups: &[group(
+            "Options",
+            &[one(
+                "--root",
+                "DIR",
+                Value::Dir,
+                "the tree to sign instead of /, such as an image being built",
+            )],
+        )],
         ..BASE
     },
     Command {
@@ -1379,6 +1675,22 @@ pub static COMMANDS: &[Command] = &[
         path: &["config", "reload"],
         section: Section::Administration,
         summary: "reload the same profile while the service is drained",
+        ..BASE
+    },
+    Command {
+        path: &["service"],
+        section: Section::Administration,
+        summary: "stop the service on purpose",
+        check: Check::None,
+        ..BASE
+    },
+    Command {
+        path: &["service", "stop"],
+        section: Section::Administration,
+        summary: "stop the service on purpose; running Jobs go on, unwatched until a client starts the service again",
+        notes: &[
+            "The service answers what it has read, removes service.json and ends; a supervisor does not restart a service that was stopped this way.",
+        ],
         ..BASE
     },
     Command {
@@ -1467,6 +1779,29 @@ pub static COMMANDS: &[Command] = &[
         ..BASE
     },
     Command {
+        path: &["state", "dump"],
+        section: Section::Administration,
+        summary: "write the Job records of the state log as files into a new directory",
+        groups: &[group(
+            "Options",
+            &[
+                one(
+                    "--source",
+                    "PATH",
+                    Value::Dir,
+                    "the state directory to read",
+                ),
+                one(
+                    "--destination",
+                    "PATH",
+                    Value::Dir,
+                    "the new directory to write",
+                ),
+            ],
+        )],
+        ..BASE
+    },
+    Command {
         path: &["state", "restore"],
         section: Section::Administration,
         summary: "restore a backup into a new directory",
@@ -1493,9 +1828,130 @@ pub static COMMANDS: &[Command] = &[
         path: &["doctor"],
         section: Section::Administration,
         summary: "check the installation and say what is missing",
-        groups: &[group("Options", &[JSON, SYSTEM])],
+        groups: &[group("Options", &[JSON, SYSTEM, USER_SERVICE])],
         kind: Some("doctor"),
         notes: &["Exit status 1 means that a check failed; the report is printed either way."],
+        ..BASE
+    },
+    Command {
+        path: &["mandate", "list"],
+        summary: "list the mandates agents administer under",
+        ..MANDATE_BASE
+    },
+    Command {
+        path: &["mandate", "show"],
+        summary: "show one mandate and whether it is current",
+        operands: &[MANDATE_ID],
+        ..MANDATE_BASE
+    },
+    Command {
+        path: &["mandate", "create"],
+        summary: "let an agent session administer as you, within a scope",
+        groups: &[group(
+            "Options",
+            &[
+                one(
+                    "--session",
+                    "ID",
+                    Value::JobId(Jobs::Any),
+                    "the running session Job of the agent",
+                ),
+                one(
+                    "--scope",
+                    "AREAS",
+                    Value::Free,
+                    "all, or the areas it covers, separated by commas",
+                ),
+                one(
+                    "--actions",
+                    "ACTIONS",
+                    Value::Free,
+                    "all, or the actions it covers; all when left out",
+                ),
+                one(
+                    "--until",
+                    "DURATION",
+                    Value::Free,
+                    "end it after this long; it ends with the session in any case",
+                ),
+                one(
+                    "--confirm",
+                    "ACTIONS",
+                    Value::Free,
+                    "actions that wait for your confirmation in the management portal; none when left out",
+                ),
+                JSON,
+            ],
+        )],
+        notes: &[
+            "A mandate ends when it is deleted, when its time is up, or when its session Job ends. Within it the agent works without asking.",
+        ],
+        ..MANDATE_BASE
+    },
+    Command {
+        path: &["mandate", "delete"],
+        summary: "revoke a mandate at once",
+        operands: &[MANDATE_ID],
+        ..MANDATE_BASE
+    },
+    Command {
+        path: &["report"],
+        section: Section::Interaction,
+        summary: "report the progress of this Job, or that it waits for an answer",
+        groups: &[group(
+            "Options",
+            &[
+                one("--done", "N", Value::Free, "how much is done"),
+                one("--total", "N", Value::Free, "how much there is in all"),
+                one(
+                    "--unit",
+                    "WORD",
+                    Value::Free,
+                    "what is counted, such as files or bytes",
+                ),
+                one(
+                    "--text",
+                    "LINE",
+                    Value::Free,
+                    "one line on what happens now",
+                ),
+                flag("--clear-progress", "take the progress away"),
+                one(
+                    "--question",
+                    "LINE",
+                    Value::Free,
+                    "the question the Job waits for an answer to",
+                ),
+                many(
+                    "--choice",
+                    "LINE",
+                    Value::Free,
+                    "a possible answer; repeat for each",
+                ),
+                flag(
+                    "--clear-question",
+                    "say that the Job no longer waits for an answer",
+                ),
+                flag(
+                    "--paused",
+                    "say that the program paused its work and goes on when told",
+                ),
+                flag("--resumed", "say that the program goes on with its work"),
+                JSON,
+            ],
+        )],
+        notes: &[
+            "Run inside a running Job; the service finds the Job from the calling process and changes only that Job. The report shows in job status and to every client of the service. --paused says only what the program did; the Job keeps running and is not suspended. The answer itself does not travel through the service.",
+        ],
+        ..BASE
+    },
+    Command {
+        path: &["mcp"],
+        section: Section::Interaction,
+        summary: "serve the reading commands as tools to a language model over standard input and output",
+        notes: &[
+            "The model's program starts it as an MCP server over stdio; each tool is one reading line of the grammar, answered with what the command prints and its exit status.",
+        ],
         ..BASE
     },
     Command {
@@ -1508,7 +1964,7 @@ pub static COMMANDS: &[Command] = &[
                 one(
                     "--target",
                     "ID|PATH",
-                    Value::Free,
+                    Value::JobOrPath(Jobs::Any),
                     "only records about this Job, Queue or Group",
                 ),
                 one(
@@ -1524,6 +1980,28 @@ pub static COMMANDS: &[Command] = &[
                     "only records from this Unix time in milliseconds on",
                 ),
                 JSON,
+                flag(
+                    "--verify",
+                    "check that every record continues the one before it, instead of listing them",
+                ),
+                one(
+                    "--journal",
+                    "DIR",
+                    Value::Dir,
+                    "with --verify: a copy of a journal directory, such as one fetched from another machine, instead of this service's",
+                ),
+                many(
+                    "--head",
+                    "SEQ:HEX",
+                    Value::Free,
+                    "with --verify: the head after record SEQ, kept elsewhere, which the journal must still have",
+                ),
+                many(
+                    "--key",
+                    "HEAD:KEY",
+                    Value::Free,
+                    "with --verify: a key the service printed at its start, which the records after HEAD must carry the tags of",
+                ),
             ],
         )],
         kind: Some("audit"),
@@ -1543,11 +2021,16 @@ pub static COMMANDS: &[Command] = &[
                     flag("--follow", "keep printing new records until interrupted"),
                     "-f",
                 ),
-                one("--job", "ID", Value::JobId, "only records about this Job"),
+                one(
+                    "--job",
+                    "ID",
+                    Value::JobId(Jobs::Any),
+                    "only records about this Job",
+                ),
                 one(
                     "--queue",
                     "PATH",
-                    Value::QueuePath,
+                    Value::ObjectPath,
                     "only records about this Queue or Group and what lies below it",
                 ),
                 one(
@@ -1578,13 +2061,275 @@ pub static COMMANDS: &[Command] = &[
         ..BASE
     },
     Command {
+        path: &["system"],
+        section: Section::Administration,
+        summary: "the machine's services and its end, when job-init is process 1",
+        check: Check::None,
+        ..BASE
+    },
+    Command {
+        path: &["system", "list"],
+        section: Section::Administration,
+        summary: "every declared service with its state, Job, main process and how long it has been in that state",
+        ..BASE
+    },
+    Command {
+        path: &["system", "status"],
+        section: Section::Administration,
+        operands: &[SERVICE],
+        summary: "one service: its declaration, user and capabilities, Job, starts and last end",
+        ..BASE
+    },
+    Command {
+        path: &["system", "start"],
+        section: Section::Administration,
+        operands: &[SERVICE],
+        summary: "start a service now, once what it requires is ready",
+        ..BASE
+    },
+    Command {
+        path: &["system", "stop"],
+        section: Section::Administration,
+        operands: &[SERVICE],
+        summary: "stop a service's Job and keep it stopped until it is started again",
+        ..BASE
+    },
+    Command {
+        path: &["system", "restart"],
+        section: Section::Administration,
+        operands: &[SERVICE],
+        summary: "stop a service's Job and start a new one",
+        ..BASE
+    },
+    Command {
+        path: &["system", "enable"],
+        section: Section::Administration,
+        operands: &[SERVICE],
+        summary: "start a service at every boot",
+        ..BASE
+    },
+    Command {
+        path: &["system", "disable"],
+        section: Section::Administration,
+        operands: &[SERVICE],
+        summary: "no longer start a service at boot; a running one goes on",
+        ..BASE
+    },
+    Command {
+        path: &["system", "reset"],
+        section: Section::Administration,
+        operands: &[SERVICE],
+        summary: "clear a service's start limit and restart delay",
+        ..BASE
+    },
+    Command {
+        path: &["system", "logs"],
+        section: Section::Administration,
+        operands: &[SERVICE],
+        summary: "the output of a service's current Job",
+        ..BASE
+    },
+    Command {
+        path: &["auth"],
+        section: Section::Administration,
+        operands: &[USER],
+        summary: "verify a user's password without handing it to the service; exit 0 when it is right",
+        ..BASE
+    },
+    Command {
+        path: &["login"],
+        section: Section::Administration,
+        summary: "ask on this terminal for a user and a password and run that user's session as a Job; the program of a login service",
+        ..BASE
+    },
+    Command {
+        path: &["image", "import"],
+        section: Section::Organization,
+        operands: &[IMAGE_SOURCE],
+        summary: "make an image from a root file system: one EROFS file, named by its fs-verity digest",
+        groups: &[group(
+            "Options",
+            &[
+                one(
+                    "--name",
+                    "NAME",
+                    Value::Free,
+                    "a name that points at the image",
+                ),
+                flag(
+                    "--kernel-verity",
+                    "have the kernel check every block it reads; on btrfs this turns the file system's verity feature on for good",
+                ),
+            ],
+        )],
+        ..BASE
+    },
+    Command {
+        path: &["image", "commit"],
+        section: Section::Organization,
+        operands: &[ANY_ID],
+        summary: "make a new image from an ended Job's image and what the Job changed in it",
+        groups: &[group(
+            "Options",
+            &[
+                one(
+                    "--name",
+                    "NAME",
+                    Value::Free,
+                    "a name that points at the image",
+                ),
+                flag(
+                    "--kernel-verity",
+                    "have the kernel check every block it reads; on btrfs this turns the file system's verity feature on for good",
+                ),
+            ],
+        )],
+        ..BASE
+    },
+    Command {
+        path: &["image", "build"],
+        section: Section::Organization,
+        summary: "build an image from a recipe: each fetch and run step is a Job in the image so far, committed and cached by its base and its words",
+        groups: &[group(
+            "Options",
+            &[
+                one(
+                    "-f",
+                    "RECIPE",
+                    Value::File,
+                    "the recipe, a TOML file with from, fetch and run",
+                ),
+                one(
+                    "--name",
+                    "NAME",
+                    Value::Free,
+                    "a name that points at the image",
+                ),
+            ],
+        )],
+        ..BASE
+    },
+    Command {
+        path: &["image", "sign"],
+        section: Section::Organization,
+        operands: &[IMAGE],
+        summary: "sign an image with a P-256 key; where trusted keys are installed, a Job starts only in an image one of them signed",
+        groups: &[group(
+            "Options",
+            &[one(
+                "--key",
+                "FILE",
+                Value::File,
+                "a PKCS#8 P-256 private key in PEM",
+            )],
+        )],
+        ..BASE
+    },
+    Command {
+        path: &["image", "list"],
+        section: Section::Organization,
+        summary: "the images of your service with their digests and names",
+        ..BASE
+    },
+    Command {
+        path: &["image", "show"],
+        section: Section::Organization,
+        operands: &[IMAGE],
+        summary: "one image, after checking that its file still has its digest",
+        ..BASE
+    },
+    Command {
+        path: &["image", "remove"],
+        section: Section::Organization,
+        operands: &[IMAGE],
+        summary: "delete an image and the names that point at it",
+        ..BASE
+    },
+    Command {
+        path: &["key", "enroll"],
+        section: Section::Administration,
+        summary: "make a signing key inside the TPM, guarded by a PIN, for job run --elevated; asks for your password first",
+        ..BASE
+    },
+    Command {
+        path: &["session", "start"],
+        section: Section::Administration,
+        summary: "start the services declared in ~/.config/job/session/*.toml as Jobs bound to this login session ($JOB_ID)",
+        groups: &[group(
+            "Options",
+            &[one(
+                "--bound-to",
+                "ID",
+                Value::Free,
+                "the Job they end with, instead of $JOB_ID",
+            )],
+        )],
+        ..BASE
+    },
+    Command {
+        path: &["passwd"],
+        section: Section::Administration,
+        operands: &[optional(
+            "USER",
+            Value::User,
+            "a user name in /etc/passwd; your own when left out",
+        )],
+        summary: "change a password: the current one, then the new one twice; job-auth checks and hashes it and job-broker writes /etc/shadow",
+        ..BASE
+    },
+    Command {
+        path: &["key", "list"],
+        section: Section::Administration,
+        summary: "the users with an enrolled key",
+        ..BASE
+    },
+    Command {
+        path: &["key", "remove"],
+        section: Section::Administration,
+        operands: &[KEY_USER],
+        summary: "forget a user's enrolled key",
+        ..BASE
+    },
+    Command {
+        path: &["system", "reboot"],
+        section: Section::Administration,
+        summary: "restart the machine: running Jobs get their grace, then every process is stopped and the file systems unmounted",
+        groups: &[group("Options", &[DRY_RUN])],
+        ..BASE
+    },
+    Command {
+        path: &["system", "poweroff"],
+        section: Section::Administration,
+        summary: "power the machine off: running Jobs get their grace, then every process is stopped and the file systems unmounted",
+        groups: &[group("Options", &[DRY_RUN])],
+        ..BASE
+    },
+    Command {
+        path: &["system", "slot"],
+        section: Section::Administration,
+        operands: &[repeated(
+            "WORD",
+            Value::Free,
+            "show, image NAME create from partition a|b, image NAME configure add|remove package P, image NAME build, image NAME install inactive, image NAME activate confirm MINUTES, image NAME confirm, image NAME delete, image NAME show, partition a|b use",
+        )],
+        summary: "the system's partitions and the images built for them, run as root by the service",
+        ..BASE
+    },
+    Command {
+        path: &["system", "halt"],
+        section: Section::Administration,
+        summary: "stop the machine without powering it off: running Jobs get their grace, then every process is stopped and the file systems unmounted",
+        groups: &[group("Options", &[DRY_RUN])],
+        ..BASE
+    },
+    Command {
         path: &["help"],
         section: Section::Administration,
         summary: "show help for job or for one command",
         groups: &[group(
             "Options",
             &[
-                flag("--all", "print the long text of every part"),
+                short(flag("--all", "print the long text of every part"), "-a"),
                 flag("--syntax", "print the syntax reference as Markdown"),
             ],
         )],
@@ -1679,6 +2424,7 @@ macro_rules! objects {
             },
             Command {
                 path: &[$kind, "list"],
+                short: Some("ls"),
                 summary: "list the objects of this kind",
                 groups: &[group("Options", &[LABEL_FILTER, JSON])],
                 notes: &[
@@ -1848,6 +2594,7 @@ objects!(
     QUEUE_SET,
     Command {
         path: &["queue"],
+        short: Some("q"),
         summary: "organize Queues; without a subcommand, show every Queue and its Jobs",
         operands: &[optional("NAME", Value::QueuePath, "the name of a Queue")],
         check: Check::None,
@@ -1913,6 +2660,7 @@ objects!(
     SETTINGS,
     Command {
         path: &["group"],
+        short: Some("g"),
         summary: "organize Groups of Groups and Queues",
         ..OBJECT
     },
@@ -1953,6 +2701,7 @@ pub static PRESETS: &[Command] = &[
     },
     Command {
         path: &["profile", "list"],
+        short: Some("ls"),
         section: Section::Organization,
         summary: "list every execution profile revision",
         groups: &[group("Options", &[JSON])],
@@ -1964,7 +2713,7 @@ pub static PRESETS: &[Command] = &[
         section: Section::Organization,
         summary: "show one execution profile revision",
         groups: &[group("Options", &[JSON])],
-        operands: &[required("NAME@REV", Value::Preset, "a preset revision")],
+        operands: &[required("NAME@REV", Value::Profile, "a preset revision")],
         kind: Some("profile_show"),
         ..BASE
     },
@@ -1978,6 +2727,7 @@ pub static PRESETS: &[Command] = &[
     },
     Command {
         path: &["class", "list"],
+        short: Some("ls"),
         section: Section::Organization,
         summary: "list every scheduling class revision",
         groups: &[group("Options", &[JSON])],
@@ -1989,8 +2739,184 @@ pub static PRESETS: &[Command] = &[
         section: Section::Organization,
         summary: "show one scheduling class revision",
         groups: &[group("Options", &[JSON])],
-        operands: &[required("NAME@REV", Value::Preset, "a preset revision")],
+        operands: &[required("NAME@REV", Value::Class, "a preset revision")],
         kind: Some("class_show"),
         ..BASE
+    },
+];
+
+const MANDATE_BASE: Command = Command {
+    section: Section::Administration,
+    check: Check::Parser,
+    groups: &[group("Options", &[JSON])],
+    ..BASE
+};
+const MANDATE_ID: Operand = required("ID", Value::Mandate, "the number of a mandate");
+
+const INTEGRATION_BASE: Command = Command {
+    section: Section::Administration,
+    check: Check::Parser,
+    groups: &[group("Options", &[JSON])],
+    ..BASE
+};
+const INTEGRATION_NAME: Operand =
+    required("NAME", Value::Integration, "the name of the integration");
+const CREDENTIAL_FILE: Opt = one(
+    "--credential-file",
+    "PATH",
+    Value::File,
+    "the file the credential is written to, an absolute path",
+);
+const CREDENTIAL_OWNER: Opt = one(
+    "--owner",
+    "USER",
+    Value::Free,
+    "give the credential file to this user; only root can",
+);
+const CREDENTIAL_MODE: Opt = one(
+    "--mode",
+    "MODE",
+    Value::Free,
+    "the mode of the credential file, 400 or 600; 400 unless given",
+);
+
+pub static INTEGRATION: &[Command] = &[
+    Command {
+        path: &["integration"],
+        summary: "register programs that watch Jobs, and the rights they hold",
+        ..INTEGRATION_BASE
+    },
+    Command {
+        path: &["integration", "list"],
+        short: Some("ls"),
+        summary: "list the registered integrations",
+        ..INTEGRATION_BASE
+    },
+    Command {
+        path: &["integration", "show"],
+        summary: "show one integration with its bindings",
+        operands: &[INTEGRATION_NAME],
+        ..INTEGRATION_BASE
+    },
+    Command {
+        path: &["integration", "create"],
+        summary: "register an integration that runs as its own user",
+        groups: &[group(
+            "Options",
+            &[
+                flag("--external", "it is started by its own service manager"),
+                one("--user", "USER", Value::Free, "the Unix user it runs as"),
+                CREDENTIAL_FILE,
+                CREDENTIAL_OWNER,
+                CREDENTIAL_MODE,
+                JSON,
+            ],
+        )],
+        operands: &[INTEGRATION_NAME],
+        ..INTEGRATION_BASE
+    },
+    Command {
+        path: &["integration", "credential"],
+        summary: "replace an integration's credential",
+        groups: &[group(
+            "Options",
+            &[
+                flag("--rotate", "draw a new credential and write it to the file"),
+                CREDENTIAL_FILE,
+                CREDENTIAL_OWNER,
+                CREDENTIAL_MODE,
+                JSON,
+            ],
+        )],
+        operands: &[INTEGRATION_NAME],
+        ..INTEGRATION_BASE
+    },
+    Command {
+        path: &["integration", "enable"],
+        summary: "admit an integration's connections again",
+        operands: &[INTEGRATION_NAME],
+        ..INTEGRATION_BASE
+    },
+    Command {
+        path: &["integration", "disable"],
+        summary: "close an integration's connections and refuse new ones",
+        operands: &[INTEGRATION_NAME],
+        ..INTEGRATION_BASE
+    },
+    Command {
+        path: &["integration", "remove"],
+        short: None,
+        summary: "remove an integration that has no bindings",
+        operands: &[INTEGRATION_NAME],
+        ..INTEGRATION_BASE
+    },
+    Command {
+        path: &["integration", "bind"],
+        summary: "give an integration named rights on a Queue or Group",
+        groups: &[group(
+            "Options",
+            &[
+                one(
+                    "--scope",
+                    "SCOPE",
+                    Value::Free,
+                    "group:PATH, queue:PATH or root",
+                ),
+                many(
+                    "--read",
+                    "RIGHTS",
+                    Value::Free,
+                    "read rights, separated by commas: lifecycle, spec, metrics, processes",
+                ),
+                many(
+                    "--act",
+                    "RIGHTS",
+                    Value::Free,
+                    "action rights, separated by commas",
+                ),
+                one(
+                    "--preset",
+                    "NAME",
+                    Value::Words(&[&["observer", "guard", "controller"]]),
+                    "a named set of rights, stored expanded",
+                ),
+                one(
+                    "--guard",
+                    "POINT",
+                    Value::Words(&[&["pre-start"]]),
+                    "ask the integration before a Job in scope starts",
+                ),
+                one(
+                    "--timeout",
+                    "DURATION",
+                    Value::Free,
+                    "how long a guard is given to answer, 1s to 1h; no default",
+                ),
+                one(
+                    "--on-failure",
+                    "RULE",
+                    Value::Words(&[&["hold", "allow-degraded", "refuse"]]),
+                    "what a guard's silence means; no default",
+                ),
+                one(
+                    "--outstanding",
+                    "N",
+                    Value::Free,
+                    "unanswered requests at most, 16 unless given, at most 256",
+                ),
+                JSON,
+            ],
+        )],
+        operands: &[INTEGRATION_NAME],
+        ..INTEGRATION_BASE
+    },
+    Command {
+        path: &["integration", "unbind"],
+        summary: "remove one binding of an integration",
+        operands: &[
+            INTEGRATION_NAME,
+            required("BINDING", Value::Free, "the binding, such as scan/1"),
+        ],
+        ..INTEGRATION_BASE
     },
 ];

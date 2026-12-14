@@ -38,7 +38,7 @@ Exit status of `job run` and `job wait`: the command's own on a normal exit; 128
 | `daemon.rs` | the service's request handlers, admission loop, launch, recovery and the emergency stop of the legacy profile |
 | `shim.rs` | the supervisor: starts the command, records output and the result, serves the terminal |
 | `model.rs` | the protocol and the persisted types |
-| `store.rs` | the state directory: Job records, links, history, the lock |
+| `store.rs` | the state directory: Job records, links, history, the lock, and the next Job ID kept in memory |
 | `schedule.rs`, `estimate.rs` | reservation-based admission and the estimator of the legacy profile |
 | `client.rs`, `query.rs`, `answer.rs` | the socket client, log queries and the text of an answer |
 | `filter.rs`, `templates.rs`, `logfile.rs` | the diagnostic summary and the combined head and tail log |

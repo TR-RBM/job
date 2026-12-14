@@ -2,7 +2,7 @@ use std::io;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub const NAMES: [&str; 20] = [
+pub const NAMES: [&str; 42] = [
     "launch-confirm-delay",
     "audit-partial-write",
     "audit-before-end",
@@ -17,12 +17,34 @@ pub const NAMES: [&str; 20] = [
     "shim-after-exit-record",
     "shim-before-result",
     "shim-result-save",
-    "cancel-batch-after-stage",
     "cancel-batch-after-publish",
     "cancel-batch-sync",
-    "cancel-batch-rename",
-    "cancel-batch-mid-rename",
+    "cancel-batch-before-settle",
     "starter-panic",
+    "ticker-panic",
+    "request-panic",
+    "request-pause",
+    "command-panic",
+    "stop-after-drain",
+    "capture-late",
+    "recorder-finish-delay",
+    "after-service-record",
+    "spawn-before-listen",
+    "await-launch",
+    "idle-before-unlink",
+    "idle-after-unlink",
+    "idle-after-drain",
+    "recovery-hold",
+    "state-hold",
+    "request-crash",
+    "removal-after-move",
+    "removal-after-templates",
+    "state-records",
+    "submit-after-environment",
+    "record-refused",
+    "after-state-records",
+    "launch-before-sync",
+    "end-after-archive",
 ];
 
 struct Point {
@@ -68,6 +90,10 @@ fn armed(name: &str) -> bool {
     })
 }
 
+pub fn configured(name: &str) -> bool {
+    points().iter().any(|point| point.name == name)
+}
+
 pub fn check() -> Result<(), String> {
     match points()
         .iter()
@@ -80,6 +106,31 @@ pub fn check() -> Result<(), String> {
         )),
         None => Ok(()),
     }
+}
+
+pub fn hold(name: &str, place: &std::path::Path) {
+    if !armed(name) {
+        return;
+    }
+    let release = place.join(format!("failpoint-{name}"));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while !release.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+pub fn refuses_record(root: &std::path::Path, id: u64) -> io::Result<()> {
+    if configured("record-refused") && root.join("failpoint-refused").join(id.to_string()).exists()
+    {
+        return Err(io::Error::other(format!(
+            "failpoint record-refused: the record of Job {id} is refused"
+        )));
+    }
+    Ok(())
+}
+
+pub fn hit(name: &str) -> bool {
+    armed(name)
 }
 
 pub fn failpoint(name: &str) {
@@ -112,7 +163,11 @@ pub fn panics(name: &str) {
 }
 
 pub fn pause(name: &str) {
+    delay(name, std::time::Duration::from_millis(1500));
+}
+
+pub fn delay(name: &str, duration: std::time::Duration) {
     if armed(name) {
-        std::thread::sleep(std::time::Duration::from_millis(1500));
+        std::thread::sleep(duration);
     }
 }

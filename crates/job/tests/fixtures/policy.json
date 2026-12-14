@@ -1,5 +1,7 @@
 {
   "protected_paths": ["/", "/*", "~", "$HOME", "${HOME}", "/home", "/home/agent", "/home/agent/*", "/home/agent/repos", "/home/agent/work", "/usr", "/etc", "/var", "/boot", "/sys", "/proc", "/dev"],
+  "system_dirs": ["/dev", "/etc", "/usr", "/boot", "/sys", "/proc", "/bin", "/sbin", "/lib", "/lib64", "/opt", "/srv", "/var", "/run"],
+  "system_dirs_except": ["/var/tmp"],
   "work_root": "/home/agent/work",
   "repos_root": "/home/agent/repos",
   "sudo_callers": ["lead"],
@@ -12,6 +14,10 @@
     "rm-protected": {
       "forbids": "a recursive rm of the root, a home, a shared tree or a system directory",
       "instead": "name the one file or directory you mean by its full path"
+    },
+    "rm-system": {
+      "forbids": "rm of anything at or below a system directory (/dev, /etc, /usr, /boot, /sys, /proc, /bin, /sbin, /lib, /lib64, /opt, /srv, /var except /var/tmp, /run), with or without -r, -f or -i",
+      "instead": "remove a file in your own work directory or in /tmp by its full path; ask the person who administers the host for a change to the system"
     },
     "empty-variable": {
       "forbids": "a destructive command (rm, mv, cp -r, chmod -R, chown -R, find -delete, truncate, shred, dd of=) whose path holds a variable or substitution, which may be empty or unexpanded",

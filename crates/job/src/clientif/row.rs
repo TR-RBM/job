@@ -19,6 +19,7 @@ pub struct Row {
     pub queue: Option<String>,
     pub queue_id: Option<u64>,
     pub actor_uid: Option<u32>,
+    pub owner_uid: Option<u32>,
     pub actor_pid: Option<i32>,
     pub session: String,
     pub labels: BTreeMap<String, String>,
@@ -50,6 +51,7 @@ pub struct Row {
     pub on: Option<String>,
     pub cgroup: Option<String>,
     pub confirmed: Value,
+    pub report: Value,
 }
 
 fn cut(argv: &[String]) -> (Vec<String>, bool) {
@@ -117,6 +119,7 @@ impl Row {
             queue: job.spec.queue.clone(),
             queue_id: job.queue_id,
             actor_uid: job.durability.actor_uid,
+            owner_uid: job.owner,
             actor_pid: job.durability.actor_pid,
             session: job.spec.session.clone(),
             labels: job.spec.declared.labels.clone(),
@@ -169,6 +172,7 @@ impl Row {
                 .as_ref()
                 .map(|path| path.display().to_string()),
             confirmed,
+            report: super::report::of(job.id),
         }
     }
 
@@ -181,6 +185,7 @@ impl Row {
             queue: self.queue.as_deref(),
             queue_id: self.queue_id,
             actor_uid: self.actor_uid,
+            owner_uid: self.owner_uid,
             actor_pid: self.actor_pid,
             session: &self.session,
             labels: &self.labels,
@@ -218,6 +223,7 @@ impl Row {
             on: self.on.as_deref(),
             cgroup: self.cgroup.as_deref(),
             confirmed: &self.confirmed,
+            report: &self.report,
         }
     }
 
@@ -283,6 +289,7 @@ struct Wire<'a> {
     queue: Option<&'a str>,
     queue_id: Option<u64>,
     actor_uid: Option<u32>,
+    owner_uid: Option<u32>,
     actor_pid: Option<i32>,
     session: &'a str,
     labels: &'a BTreeMap<String, String>,
@@ -313,4 +320,6 @@ struct Wire<'a> {
     on: Option<&'a str>,
     cgroup: Option<&'a str>,
     confirmed: &'a Value,
+    #[serde(skip_serializing_if = "Value::is_null")]
+    report: &'a Value,
 }

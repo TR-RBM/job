@@ -17,7 +17,7 @@ const CATALOGUE: &[(&str, &str)] = &[
     ),
     (
         "Collection updates require an existing domain; requests and launch specifications stay unchanged.",
-        "Queue-/Group-Änderungen erfordern einen vorhandenen Bereich; Reservierungen und Startvorgaben bleiben unverändert.",
+        "Queue-/Gruppen-Änderungen erfordern einen vorhandenen Bereich; Reservierungen und Startvorgaben bleiben unverändert.",
     ),
     (
         "Exit 75 means pending; query the operation ID instead of submitting again.",
@@ -93,12 +93,7 @@ pub fn help() -> String {
 }
 
 pub fn message(key: &str) -> String {
-    let locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
-        .iter()
-        .filter_map(|key| std::env::var(key).ok())
-        .find(|s| !s.is_empty())
-        .unwrap_or_default();
-    if locale.starts_with("de")
+    if crate::reader::german()
         && let Some((_, translated)) = CATALOGUE.iter().find(|(english, _)| *english == key)
     {
         return (*translated).to_owned();

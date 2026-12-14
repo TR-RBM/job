@@ -73,8 +73,13 @@ pub fn scopes(graph: &Graph, queue: u64) -> Vec<(u64, u64, Resource)> {
         .collect()
 }
 
+fn no_queue() -> String {
+    message("a Job has no Queue")
+}
+
 pub fn validate_job(graph: &Graph, job: &Job) -> Result<(), String> {
-    for (scope, _, resource) in scopes(graph, job.queue_id.unwrap()) {
+    let queue = job.queue_id.ok_or_else(no_queue)?;
+    for (scope, _, resource) in scopes(graph, queue) {
         if resource.rate(job) == 0 {
             return Err(format!(
                 "{}: {} ({})",
@@ -89,6 +94,18 @@ pub fn validate_job(graph: &Graph, job: &Job) -> Result<(), String> {
 
 fn scope_key(id: u64, resource: Resource) -> String {
     format!("{id}:{}", resource.name())
+}
+
+type Key = (std::cmp::Reverse<i128>, u64, u64, u64);
+type Path = Vec<(u64, u64, Resource)>;
+
+fn key(graph: &Graph, ledger: &Ledger, job: &Job) -> Key {
+    (
+        std::cmp::Reverse(ledger.score(graph, job)),
+        job.spec.declared.deadline_ms.unwrap_or(u64::MAX),
+        job.waiting_since(),
+        job.id,
+    )
 }
 
 fn weight(graph: &Graph, id: u64) -> u64 {
@@ -212,18 +229,24 @@ impl Accounting {
             }
         }
         let mut participants: BTreeMap<String, BTreeMap<u64, u128>> = BTreeMap::new();
+        let mut queues: BTreeMap<u64, (bool, Path)> = BTreeMap::new();
         for job in jobs.values() {
             let Some(queue) = job.queue_id else { continue };
+            if !job.state.active() && job.state != State::Queued {
+                continue;
+            }
+            let (paused, path) = queues
+                .entry(queue)
+                .or_insert_with(|| (super::paused(graph, queue), scopes(graph, queue)));
             let participates = job.state.active()
-                || (job.state == State::Queued
-                    && graph.view(queue).paused_by.is_empty()
+                || (!*paused
                     && super::bounds(graph, queue, job.spec.declared.priority.unwrap_or(0))
                         .is_ok()
-                    && validate_job(graph, job).is_ok());
+                    && path.iter().all(|&(_, _, resource)| resource.rate(job) != 0));
             if !participates {
                 continue;
             }
-            for (id, child, resource) in scopes(graph, queue) {
+            for &(id, child, resource) in path.iter() {
                 let rate = participants
                     .entry(scope_key(id, resource))
                     .or_default()
@@ -280,6 +303,9 @@ impl Accounting {
                 branch.competing = competing;
                 branch.rate = Counter(rate.copied().unwrap_or(0));
             }
+            scope
+                .branches
+                .retain(|id, b| graph.nodes.contains_key(id) || b.competing || b.rate.0 != 0);
         }
         Ok(())
     }
@@ -297,8 +323,10 @@ impl Accounting {
             .and_then(|s| s.branches.get(&child))
             .cloned()
             .unwrap_or_else(|| Branch::new(weight(graph, child)));
-        if !branch.competing {
-            branch.service.0 = branch.service.0.max(stored.map_or(0, |s| s.watermark.0));
+        let watermark = stored.map_or(0, |s| s.watermark.0);
+        if !branch.competing && branch.service.0 < watermark {
+            branch.service.0 = watermark;
+            branch.remainder = 0;
         }
         let projected = branch
             .rate
@@ -313,88 +341,95 @@ impl Accounting {
         Ok(branch)
     }
 
-    fn choose<'a>(
+    fn pick<'a>(
         &self,
         graph: &Graph,
-        ledger: &Ledger,
-        pending: &[&'a Job],
+        children: &BTreeMap<u64, Vec<u64>>,
+        waiting: &BTreeMap<u64, Vec<(Key, &'a Job)>>,
         node: u64,
         provisional: &BTreeMap<(u64, u64), u128>,
-    ) -> Result<Option<&'a Job>, String> {
-        let priority = |job: &Job| {
-            (
-                std::cmp::Reverse(ledger.score(graph, job)),
-                job.waiting_since(),
-                job.id,
-            )
-        };
+    ) -> Result<Option<(Key, &'a Job)>, String> {
         if graph.nodes[&node].kind == Kind::Queue {
-            return Ok(pending
-                .iter()
-                .copied()
-                .filter(|j| j.queue_id == Some(node))
-                .min_by_key(|j| priority(j)));
+            return Ok(waiting.get(&node).and_then(|list| list.last()).copied());
         }
-        let fair = mode(graph, node).is_some();
-        let mut best: Option<(u64, &'a Job)> = None;
-        for child in graph.nodes.values().filter(|n| n.parent == Some(node)) {
-            let Some(job) = self.choose(graph, ledger, pending, child.id, provisional)? else {
-                continue;
-            };
-            let replace = match best {
-                None => true,
-                Some((other_id, other)) => {
-                    let order = if fair {
-                        self.ranked_branch(graph, node, child.id, provisional)?
-                            .compare(&self.ranked_branch(graph, node, other_id, provisional)?)
-                    } else {
-                        Ordering::Equal
-                    };
-                    order
-                        .then_with(|| priority(job).cmp(&priority(other)))
-                        .is_lt()
-                }
-            };
-            if replace {
-                best = Some((child.id, job));
+        let mut candidates = Vec::new();
+        for &child in children.get(&node).map_or(&[][..], Vec::as_slice) {
+            if let Some(candidate) = self.pick(graph, children, waiting, child, provisional)? {
+                candidates.push((child, candidate));
             }
         }
-        Ok(best.map(|(_, job)| job))
+        if candidates.len() < 2 || mode(graph, node).is_none() {
+            return Ok(candidates
+                .into_iter()
+                .map(|(_, candidate)| candidate)
+                .min_by_key(|(key, _)| *key));
+        }
+        let mut best: Option<(Branch, (Key, &'a Job))> = None;
+        for (child, candidate) in candidates {
+            let branch = self.ranked_branch(graph, node, child, provisional)?;
+            let better = best.as_ref().is_none_or(|(other, chosen)| {
+                branch
+                    .compare(other)
+                    .then_with(|| candidate.0.cmp(&chosen.0))
+                    .is_lt()
+            });
+            if better {
+                best = Some((branch, candidate));
+            }
+        }
+        Ok(best.map(|(_, candidate)| candidate))
     }
 
     pub fn order<'a>(
         &self,
         graph: &Graph,
         ledger: &Ledger,
-        mut pending: Vec<&'a Job>,
+        pending: Vec<&'a Job>,
     ) -> Result<Vec<&'a Job>, String> {
-        if !pending
-            .iter()
-            .any(|job| !scopes(graph, job.queue_id.unwrap()).is_empty())
-        {
-            pending.sort_by_key(|job| {
-                (
-                    std::cmp::Reverse(ledger.score(graph, job)),
-                    job.waiting_since(),
-                    job.id,
-                )
-            });
-            return Ok(pending);
+        let mut paths: BTreeMap<u64, Path> = BTreeMap::new();
+        let mut keyed = Vec::with_capacity(pending.len());
+        for job in pending {
+            let queue = job.queue_id.ok_or_else(no_queue)?;
+            paths.entry(queue).or_insert_with(|| scopes(graph, queue));
+            keyed.push((key(graph, ledger, job), job));
+        }
+        if paths.values().all(Vec::is_empty) {
+            keyed.sort_by_key(|(key, _)| *key);
+            return Ok(keyed.into_iter().map(|(_, job)| job).collect());
+        }
+        let total = keyed.len();
+        let mut waiting: BTreeMap<u64, Vec<(Key, &'a Job)>> = BTreeMap::new();
+        for (key, job) in keyed {
+            if let Some(queue) = job.queue_id {
+                waiting.entry(queue).or_default().push((key, job));
+            }
+        }
+        for list in waiting.values_mut() {
+            list.sort_by_key(|(key, _)| std::cmp::Reverse(*key));
+        }
+        let mut children: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+        for node in graph.nodes.values() {
+            if let Some(parent) = node.parent {
+                children.entry(parent).or_default().push(node.id);
+            }
         }
         let mut provisional = BTreeMap::<(u64, u64), u128>::new();
-        let mut ordered = Vec::new();
-        while !pending.is_empty() {
-            let job = self
-                .choose(graph, ledger, &pending, ROOT, &provisional)?
+        let mut ordered = Vec::with_capacity(total);
+        while ordered.len() < total {
+            let (_, job) = self
+                .pick(graph, &children, &waiting, ROOT, &provisional)?
                 .ok_or_else(|| message("invalid fair-share accounting"))?;
-            for (scope, child, resource) in scopes(graph, job.queue_id.unwrap()) {
+            let queue = job.queue_id.ok_or_else(no_queue)?;
+            if let Some(list) = waiting.get_mut(&queue) {
+                list.pop();
+            }
+            for &(scope, child, resource) in paths.get(&queue).map_or(&[][..], Vec::as_slice) {
                 let charge = (resource.rate(job) as u128)
                     .checked_mul(crate::daemon::TICK.as_millis())
                     .ok_or_else(overflow)?;
                 let value = provisional.entry((scope, child)).or_default();
                 *value = value.checked_add(charge).ok_or_else(overflow)?;
             }
-            pending.retain(|j| j.id != job.id);
             ordered.push(job);
         }
         Ok(ordered)

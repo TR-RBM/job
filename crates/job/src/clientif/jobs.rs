@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
@@ -5,11 +7,13 @@ use crate::daemon::Shared;
 use crate::daemon::client_service;
 
 use super::args::{self, Args};
+use super::figures::{self, Measure, Reading};
 use super::row::{Row, STATES};
 use super::{base64, index, message};
 
 const OP: &str = "jobs";
-const ORDERS: [&str; 4] = ["activity", "id", "started", "ended"];
+const ORDERS: [&str; 6] = ["activity", "id", "started", "ended", "memory", "cpu"];
+const ACTIVE: [&str; 4] = ["starting", "running", "suspended", "stopping"];
 const TEXT: usize = 256;
 const TOP: u64 = u64::MAX;
 
@@ -25,6 +29,7 @@ struct Filter {
     subtree: Option<String>,
     labels: Vec<(String, String)>,
     actor_uid: Option<u64>,
+    owner_uid: Option<u32>,
     session: Option<String>,
     text: Option<String>,
 }
@@ -38,6 +43,7 @@ enum Side {
 struct Place {
     side: Side,
     key: Key,
+    reading: Option<u64>,
 }
 
 enum Cursor {
@@ -51,8 +57,33 @@ pub struct Asked {
     limit: usize,
 }
 
-fn key(order: &str, row: &Row) -> Key {
+impl Asked {
+    pub fn owned_by(&mut self, viewer: Option<u32>) {
+        self.filter.owner_uid = viewer;
+    }
+
+    pub fn measure(&self) -> Option<Measure> {
+        Measure::named(self.order)
+    }
+}
+
+struct Taken {
+    number: Option<u64>,
+    reading: Arc<Reading>,
+}
+
+fn active(row: &Row) -> bool {
+    ACTIVE.contains(&row.state)
+}
+
+fn key(order: &str, row: &Row, taken: Option<&Taken>) -> Key {
     let late = |time: u64| TOP - time;
+    if let Some(taken) = taken {
+        return match taken.reading.figure(row.id, active(row)).value {
+            Ok(value) => [0, late(value), row.id, 0, 0],
+            Err(_) => [1, row.id, 0, 0, 0],
+        };
+    }
     match order {
         "id" => [row.id, 0, 0, 0, 0],
         "started" => match row.started_ms {
@@ -155,6 +186,7 @@ impl Filter {
                 &self.subtree,
                 &self.labels,
                 &self.actor_uid,
+                &self.owner_uid,
                 &self.session,
                 &self.text
             )
@@ -189,6 +221,9 @@ impl Filter {
         {
             return false;
         }
+        if self.owner_uid.is_some() && row.owner_uid != self.owner_uid {
+            return false;
+        }
         if let Some(uid) = self.actor_uid
             && row.actor_uid.map(u64::from) != Some(uid)
         {
@@ -210,9 +245,12 @@ impl Filter {
 
 fn sealed(order: &str, digest: &str, place: &Place) -> String {
     let key: Vec<String> = place.key.iter().map(u64::to_string).collect();
+    let reading = place
+        .reading
+        .map_or_else(String::new, |number| format!(":{number}"));
     base64::encoded(
         format!(
-            "v1:{order}:{}:{digest}:{}:{}",
+            "v1:{order}:{}:{digest}:{}:{}{reading}",
             crate::operations::health::start(),
             if place.side == Side::Before { "b" } else { "a" },
             key.join(".")
@@ -230,10 +268,20 @@ fn opened(text: &str, order: &str, digest: &str) -> Result<Cursor, String> {
     let bytes = base64::decoded(text).ok_or_else(unknown)?;
     let written = String::from_utf8(bytes).map_err(|_| unknown())?;
     let parts: Vec<&str> = written.split(':').collect();
-    let [version, bound, run, filter, side, key] = parts.as_slice() else {
-        return Err(unknown());
+    let (version, bound, run, filter, side, key, reading) = match parts.as_slice() {
+        [version, bound, run, filter, side, key] => (version, bound, run, filter, side, key, None),
+        [version, bound, run, filter, side, key, reading] => (
+            version,
+            bound,
+            run,
+            filter,
+            side,
+            key,
+            Some(reading.parse::<u64>().map_err(|_| unknown())?),
+        ),
+        _ => return Err(unknown()),
     };
-    if *version != "v1" {
+    if *version != "v1" || reading.is_some() != Measure::named(bound).is_some() {
         return Err(unknown());
     }
     let numbers: Vec<u64> = key
@@ -255,7 +303,7 @@ fn opened(text: &str, order: &str, digest: &str) -> Result<Cursor, String> {
     if run.parse::<u64>().ok() != Some(crate::operations::health::start()) {
         return Ok(Cursor::Expired);
     }
-    Ok(Cursor::At(Place { side, key }))
+    Ok(Cursor::At(Place { side, key, reading }))
 }
 
 pub fn asked(args: &Args, op: &str) -> Result<Asked, String> {
@@ -284,15 +332,19 @@ pub fn asked(args: &Args, op: &str) -> Result<Asked, String> {
 struct Matched<'a> {
     ordered: Vec<(Key, &'a Row)>,
     matching: Value,
+    taken: Option<Taken>,
 }
 
-fn matched<'a>(asked: &Asked, live: &'a [Row], index: &'a index::Index) -> Matched<'a> {
+fn matched<'a>(
+    asked: &Asked,
+    live: &'a [Row],
+    ended: impl Iterator<Item = &'a Row>,
+    outside: usize,
+    taken: Option<Taken>,
+) -> Matched<'a> {
     let mut counts = [0u64; STATES.len()];
     let mut ordered: Vec<(Key, &Row)> = Vec::new();
-    let ended = index
-        .ended()
-        .map(|row| row.as_ref())
-        .filter(|row| live.binary_search_by_key(&row.id, |row| row.id).is_err());
+    let ended = ended.filter(|row| live.binary_search_by_key(&row.id, |row| row.id).is_err());
     let mut joined = String::new();
     for row in live.iter().chain(ended) {
         if !asked.filter.matches(row, &mut joined) {
@@ -301,7 +353,7 @@ fn matched<'a>(asked: &Asked, live: &'a [Row], index: &'a index::Index) -> Match
         if let Some(at) = STATES.iter().position(|state| *state == row.state) {
             counts[at] += 1;
         }
-        ordered.push((key(asked.order, row), row));
+        ordered.push((key(asked.order, row, taken.as_ref()), row));
     }
     ordered.sort_unstable_by_key(|(key, _)| *key);
     let named: Map<String, Value> = STATES
@@ -314,9 +366,10 @@ fn matched<'a>(asked: &Asked, live: &'a [Row], index: &'a index::Index) -> Match
         matching: json!({
             "total": ordered.len(),
             "counts": named,
-            "ended_not_searched": index.outside(),
+            "ended_not_searched": outside,
         }),
         ordered,
+        taken,
     }
 }
 
@@ -360,7 +413,13 @@ pub fn gathered<T>(
 }
 
 pub fn first(asked: &Asked, live: &[Row], index: &index::Index) -> String {
-    let found = matched(asked, live, index);
+    let found = matched(
+        asked,
+        live,
+        index.ended().map(AsRef::as_ref),
+        index.outside(),
+        None,
+    );
     let page = paged(asked, &found, 0, asked.limit.min(found.ordered.len()));
     written(asked, &found, &page, None)
 }
@@ -377,7 +436,8 @@ struct Page {
 fn paged(asked: &Asked, found: &Matched<'_>, start: usize, end: usize) -> Page {
     let digest = asked.filter.digest();
     let rows = &found.ordered[start..end];
-    let place = |side: Side, key: Key| sealed(asked.order, &digest, &Place { side, key });
+    let reading = found.taken.as_ref().and_then(|taken| taken.number);
+    let place = |side: Side, key: Key| sealed(asked.order, &digest, &Place { side, key, reading });
     Page {
         start,
         end,
@@ -398,8 +458,13 @@ fn head(asked: &Asked, found: &Matched<'_>, seq: Option<u64>) -> String {
     let stamp = seq.map_or_else(String::new, |seq| {
         format!("\"seq\":{seq},\"now_ms\":{},", crate::shim::now_ms())
     });
+    let reading = match (asked.measure(), &found.taken) {
+        (None, _) => String::new(),
+        (Some(_), None) => ",\"reading\":null".to_owned(),
+        (Some(_), Some(taken)) => format!(",\"reading\":{}", taken.reading.summary()),
+    };
     format!(
-        "{{{stamp}\"order\":\"{}\",\"matching\":{}",
+        "{{{stamp}\"order\":\"{}\",\"matching\":{}{reading}",
         asked.order, found.matching
     )
 }
@@ -417,8 +482,24 @@ fn written(asked: &Asked, found: &Matched<'_>, page: &Page, seq: Option<u64>) ->
         }
         row.write(&mut line);
     }
+    line.push(']');
+    if let Some(measure) = asked.measure() {
+        let figures: Vec<Value> = match &found.taken {
+            Some(taken) => rows
+                .iter()
+                .map(|(_, row)| {
+                    taken
+                        .reading
+                        .figure(row.id, active(row))
+                        .written(row.id, measure)
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        line.push_str(&format!(",\"figures\":{}", Value::Array(figures)));
+    }
     line.push_str(&format!(
-        "],\"before\":{},\"after\":{}",
+        ",\"before\":{},\"after\":{}",
         json!(page.before),
         json!(page.after)
     ));
@@ -432,7 +513,47 @@ fn written(asked: &Asked, found: &Matched<'_>, page: &Page, seq: Option<u64>) ->
     line
 }
 
-pub fn answer(shared: &Shared, args: &Args) -> Result<String, String> {
+fn fresh(
+    asked: &Asked,
+    live: &[Row],
+    running: Vec<client_service::Subject>,
+    measure: Measure,
+    kept: bool,
+) -> Taken {
+    let mut joined = String::new();
+    let mut local = std::collections::BTreeSet::new();
+    let mut remote = Vec::new();
+    for row in live.iter().filter(|row| active(row)) {
+        if !asked.filter.matches(row, &mut joined) {
+            continue;
+        }
+        if row.on.is_some() {
+            remote.push(row.id);
+        } else {
+            local.insert(row.id);
+        }
+    }
+    let mut subjects: Vec<client_service::Subject> = running
+        .into_iter()
+        .filter(|subject| local.contains(&subject.id))
+        .collect();
+    subjects.sort_unstable_by_key(|subject| subject.id);
+    let reading = figures::read(measure, &subjects, &remote);
+    if kept {
+        let (number, reading) = figures::keep(reading);
+        Taken {
+            number: Some(number),
+            reading,
+        }
+    } else {
+        Taken {
+            number: None,
+            reading: Arc::new(reading),
+        }
+    }
+}
+
+pub fn answer(shared: &Shared, args: &Args, viewer: Option<u32>) -> Result<String, String> {
     let ids_only = args::flag(args, OP, "ids_only")?;
     let cursor = args::text(args, OP, "cursor")?;
     let at = args::number(args, OP, "at")?;
@@ -452,14 +573,65 @@ pub fn answer(shared: &Shared, args: &Args) -> Result<String, String> {
             "`direction` in the arguments of jobs goes with a cursor only; leave it out, or send the cursor of an earlier answer",
         ));
     }
-    let asked = asked(args, OP)?;
-    let cursor = cursor
+    let mut asked = asked(args, OP)?;
+    asked.filter.owner_uid = viewer;
+    let mut cursor = cursor
         .map(|text| opened(text, asked.order, &asked.filter.digest()))
         .transpose()?;
+    let mut fresh_measure = None;
+    let taken = match (asked.measure(), &cursor) {
+        (None, _) | (Some(_), Some(Cursor::Expired)) => None,
+        (Some(measure), Some(Cursor::At(place))) => {
+            let number = place.reading;
+            match number.and_then(|number| figures::kept(number, measure)) {
+                Some(reading) => Some(Taken { number, reading }),
+                None => {
+                    cursor = Some(Cursor::Expired);
+                    None
+                }
+            }
+        }
+        (Some(_), None) if asked.limit == 0 => None,
+        (Some(measure), None) => {
+            fresh_measure = Some(measure);
+            None
+        }
+    };
     let Gathered {
-        live, index, seq, ..
-    } = gathered(shared, |_, _| ());
-    let found = matched(&asked, &live, &index);
+        live,
+        index,
+        seq,
+        more: running,
+    } = gathered(shared, |seen, _| {
+        if fresh_measure.is_some() {
+            seen.running()
+        } else {
+            Vec::new()
+        }
+    });
+    let ended: Vec<Arc<Row>>;
+    let found = match fresh_measure {
+        Some(measure) => {
+            ended = index.ended().cloned().collect();
+            let outside = index.outside();
+            drop(index);
+            let taken = fresh(&asked, &live, running, measure, !ids_only);
+            matched(
+                &asked,
+                &live,
+                ended.iter().map(AsRef::as_ref),
+                outside,
+                Some(taken),
+            )
+        }
+        None => matched(
+            &asked,
+            &live,
+            index.ended().map(AsRef::as_ref),
+            index.outside(),
+            taken,
+        ),
+    };
     let total = found.ordered.len();
     if ids_only {
         let ids: Vec<u64> = found
@@ -515,4 +687,53 @@ pub fn answer(shared: &Shared, args: &Args) -> Result<String, String> {
         (None, None) => paged(&asked, &found, 0, asked.limit.min(total)),
     };
     Ok(written(&asked, &found, &page, Some(seq)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn owned(id: u64, owner: Option<u32>) -> Row {
+        let job: crate::model::Job = serde_json::from_value(json!({
+            "id": id, "attempt": 1, "policy": "ordinary", "owner": owner,
+            "state": "Queued", "submitted_ms": id, "released_ms": id,
+            "spec": {"argv": ["true"], "cwd": "/", "session": "test", "declared": {"devices": []}},
+            "key": "test", "backend": "Watch", "log": "/unused", "usage": crate::model::Usage::default(),
+            "reservation": {"vector": {"cores_milli": 0, "memory": 0, "pids": 0}, "disk": 0, "devices": [],
+                "cores_source": "Declared", "memory_source": "Unset", "disk_source": "Unset"}
+        }))
+        .unwrap();
+        Row::of(&job, 0, None, Value::Null)
+    }
+
+    #[test]
+    fn a_restricted_viewer_lists_only_their_own_jobs() {
+        let mut asked = asked(&Args::new(), OP).unwrap();
+        asked.filter.owner_uid = Some(1001);
+        let mut joined = String::new();
+        assert!(asked.filter.matches(&owned(1, Some(1001)), &mut joined));
+        assert!(!asked.filter.matches(&owned(2, Some(1000)), &mut joined));
+        assert!(!asked.filter.matches(&owned(3, None), &mut joined));
+    }
+
+    #[test]
+    fn an_unrestricted_viewer_lists_every_job() {
+        let asked = asked(&Args::new(), OP).unwrap();
+        let mut joined = String::new();
+        assert!(asked.filter.matches(&owned(1, Some(1001)), &mut joined));
+        assert!(asked.filter.matches(&owned(2, None), &mut joined));
+    }
+
+    #[test]
+    fn a_restricted_listing_has_its_own_cursor_digest() {
+        let open = asked(&Args::new(), OP).unwrap();
+        let mut restricted = asked(&Args::new(), OP).unwrap();
+        restricted.filter.owner_uid = Some(1001);
+        assert_ne!(open.filter.digest(), restricted.filter.digest());
+    }
+
+    #[test]
+    fn a_row_names_its_owner() {
+        assert_eq!(owned(1, Some(1001)).written()["owner_uid"], json!(1001));
+    }
 }

@@ -295,6 +295,16 @@ pub fn prepare(
                 .into_iter()
                 .filter(|job| job.queue_id.is_some_and(|queue| graph.within(queue, id)))
                 .collect::<Vec<_>>();
+            let bound = crate::integrations::Registry::load(store)?.scopes();
+            if members.iter().any(|member| bound.contains(member)) {
+                issues.push(Issue {
+                    job_id: None,
+                    pending: false,
+                    message: crate::integrations::message(
+                        "an integration is bound to this object; unbind it first",
+                    ),
+                });
+            }
             if !recursive && (members.len() > 1 || !jobs.is_empty()) {
                 issues.push(issue(
                     None,
@@ -512,7 +522,7 @@ pub fn commit(store: &Store, prepared: Prepared) -> io::Result<Receipt> {
     }
     sync(&store.root)?;
     write_json(&journal(store), &prepared.transaction)?;
-    recover(store)?;
+    apply(store, true)?;
     Ok(prepared.transaction.receipt)
 }
 
@@ -605,7 +615,15 @@ fn move_jobs(
             Err(error) => return Err(error),
         }
     }
-    Ok(())
+    let ids: Vec<u64> = transaction
+        .receipt
+        .selection
+        .jobs
+        .iter()
+        .map(|selected| selected.id)
+        .collect();
+    crate::statelog::service::removed(&ids)?;
+    crate::statelog::service::settle()
 }
 
 fn prune_history(store: &Store, ids: &BTreeSet<u64>) -> io::Result<()> {
@@ -681,6 +699,10 @@ fn remove_links(store: &Store, links: &[crate::link::Link]) -> io::Result<()> {
 }
 
 pub fn recover(store: &Store) -> io::Result<bool> {
+    apply(store, false)
+}
+
+fn apply(store: &Store, fresh: bool) -> io::Result<bool> {
     let path = journal(store);
     validate_parents(store, &path)?;
     let metadata = match fs::symlink_metadata(&path) {
@@ -702,9 +724,12 @@ pub fn recover(store: &Store) -> io::Result<bool> {
     sync(&store.root.join(".removed"))?;
     sync(&store.root)?;
     retire_jobs(store, &transaction, &trash)?;
+    crate::durability::failpoint("removal-after-move");
     for job in &transaction.receipt.selection.jobs {
         crate::clientif::index::removed(job.id);
     }
+    crate::operations::journal::forget(transaction.receipt.selection.jobs.iter().map(|job| job.id));
+    crate::streams::budget::removed(transaction.receipt.selection.jobs.iter().map(|job| job.id));
     crate::durability::idempotency::forget(
         store,
         &transaction
@@ -729,14 +754,19 @@ pub fn recover(store: &Store) -> io::Result<bool> {
             .map(|job| job.id)
             .collect(),
     )?;
+    let mut changed = BTreeSet::new();
     for template in &transaction.templates {
         let directory = store.root.join("templates").join(&template.hash);
         validate_parents(store, &directory.join("check"))?;
-        remove_file(&directory.join(format!("{}.txt", template.id)))?;
-        if directory.exists() {
-            sync(&directory)?;
+        let file = directory.join(format!("{}.txt", template.id));
+        let present = fs::symlink_metadata(&file).is_ok();
+        remove_file(&file)?;
+        if (present || !fresh) && directory.exists() {
+            changed.insert(directory);
         }
     }
+    crate::durability::failpoint("removal-after-templates");
+    crate::pacing::directories(&changed.into_iter().collect::<Vec<_>>())?;
     check_tree(&trash)?;
     let selected: BTreeSet<String> = transaction
         .receipt

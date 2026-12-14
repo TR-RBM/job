@@ -119,6 +119,14 @@ impl Context {
         }
     }
 
+    fn on_demand(&self) -> bool {
+        self.mode == paths::Mode::User
+            && self
+                .config
+                .as_ref()
+                .is_ok_and(|(config, source)| config.service.starts_on_demand(source.as_deref()))
+    }
+
     fn service(&self) -> Option<&crate::service::Info> {
         self.host.as_ref().and_then(|host| host.service.as_ref())
     }
@@ -507,6 +515,63 @@ fn pidfd() -> Check {
     }
 }
 
+fn integrations(context: &Context) -> Vec<Check> {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(host) = &context.host else {
+        return Vec::new();
+    };
+    if host.integrations.is_empty() {
+        return Vec::new();
+    }
+    let mut checks = vec![
+        if crate::daemon::integrations_connection::peer_pidfd_supported() {
+            ok(
+                "integrations_kernel",
+                plain("the kernel names the peer of a socket by a pidfd (SO_PEERPIDFD)"),
+            )
+        } else {
+            fail(
+                "integrations_kernel",
+                plain("the kernel cannot name the peer of a socket by a pidfd (SO_PEERPIDFD)"),
+                plain("external integrations need Linux 6.5 or later"),
+            )
+        },
+    ];
+    let others: Vec<&str> = host
+        .integrations
+        .iter()
+        .filter(|integration| integration.bounded_by_identity)
+        .map(|integration| integration.name.as_str())
+        .collect();
+    if let (Some(socket), false) = (&context.socket, others.is_empty()) {
+        let path = crate::daemon::integrations_connection::path_beside(socket);
+        let open = path.parent().is_some_and(|directory| {
+            std::fs::metadata(directory).is_ok_and(|meta| meta.permissions().mode() & 0o001 != 0)
+        });
+        checks.push(if open {
+            ok(
+                "integrations_socket",
+                message(
+                    "{path} can be reached by the users of the integrations {names}",
+                    &[("path", shown(&path)), ("names", others.join(", "))],
+                ),
+            )
+        } else {
+            warn(
+                "integrations_socket",
+                message(
+                    "the integrations {names} run as other users, who cannot reach {path} in a directory closed to them",
+                    &[("path", shown(&path)), ("names", others.join(", "))],
+                ),
+                plain(
+                    "run the system service, whose runtime directory other users can pass through, or let those integrations run as the service's user",
+                ),
+            )
+        });
+    }
+    checks
+}
+
 fn network_tools() -> Check {
     let missing = crate::link::missing_tools();
     if missing.is_empty() {
@@ -781,6 +846,10 @@ fn daemon_lock(context: &Context) -> Check {
                 "a service is starting, migrating or hung; look at its log, then restart it through its service manager",
             ),
         ),
+        Ok(false) if context.on_demand() => ok(
+            "daemon_lock",
+            message("nothing holds {path}", &[("path", shown(&path))]),
+        ),
         Ok(false) => warn(
             "daemon_lock",
             message("nothing holds {path}", &[("path", shown(&path))]),
@@ -874,6 +943,19 @@ fn socket(context: &Context) -> Check {
     }
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
+        Err(error) if context.on_demand() && context.host.is_none() => {
+            return ok(
+                "socket",
+                message(
+                    "no socket at {path} ({error}); path chosen by {rule}; a client starting the service binds it",
+                    &[
+                        ("path", shown(path)),
+                        ("error", error.to_string()),
+                        ("rule", rule),
+                    ],
+                ),
+            );
+        }
         Err(error) => {
             return warn(
                 "socket",
@@ -927,6 +1009,9 @@ fn socket(context: &Context) -> Check {
 }
 
 fn daemon(context: &Context) -> Check {
+    if context.host.is_none() && context.on_demand() {
+        return ok("daemon", idle_hint());
+    }
     let Some(host) = &context.host else {
         return fail(
             "daemon",
@@ -965,6 +1050,9 @@ fn daemon(context: &Context) -> Check {
 
 fn health(context: &Context) -> Check {
     use crate::operations::{health, message as text};
+    if context.host.is_none() && context.on_demand() {
+        return ok("health", idle_hint());
+    }
     let Some(host) = &context.host else {
         return warn(
             "health",
@@ -1093,6 +1181,193 @@ fn systemd() -> bool {
     Path::new("/run/systemd/system").is_dir()
 }
 
+fn idle_hint() -> String {
+    plain(
+        "no service runs; at level 1 the next job command starts one, and it ends when it has been idle",
+    )
+}
+
+fn configured_level(context: &Context) -> Option<crate::service::level::Choice> {
+    context
+        .config
+        .as_ref()
+        .ok()
+        .and_then(|(config, _)| config.service.level)
+}
+
+fn enabled_units() -> Vec<PathBuf> {
+    let mut places = vec![
+        PathBuf::from("/etc/systemd/system/multi-user.target.wants/jobd.service"),
+        PathBuf::from("/etc/runit/runsvdir/default/job"),
+        PathBuf::from("/var/service/job"),
+        PathBuf::from("/etc/service/job"),
+    ];
+    let user = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")));
+    if let Some(base) = user {
+        places.push(base.join("systemd/user/default.target.wants/jobd.service"));
+    }
+    places
+        .into_iter()
+        .filter(|place| fs::symlink_metadata(place).is_ok())
+        .collect()
+}
+
+fn unwatched(state: &Path) -> Vec<u64> {
+    let store = crate::store::Store {
+        root: state.to_path_buf(),
+    };
+    crate::statelog::reading::with(state, |reading| reading.stopped())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|id| store.read_job(*id).is_some_and(|job| job.state.active()))
+        .collect()
+}
+
+fn level(context: &Context) -> Check {
+    use crate::service::level::{Choice, Level};
+    let configured = configured_level(context);
+    let source = context
+        .config
+        .as_ref()
+        .ok()
+        .and_then(|(_, source)| source.clone());
+    let mut detail = match (context.mode, configured, &source) {
+        (paths::Mode::System, _, _) | (_, Some(Choice::System), _) => message(
+            "this client is at {chosen}",
+            &[("chosen", plain("level 3 (system service)"))],
+        ),
+        (_, Some(Choice::User), _) => message(
+            "this client is at {chosen}",
+            &[("chosen", plain("level 2 (user service)"))],
+        ),
+        (_, Some(Choice::OnDemand), _) => message(
+            "this client is at {chosen}",
+            &[("chosen", plain("level 1 (on demand)"))],
+        ),
+        (_, None, None) => message(
+            "this client is at {chosen}, because there is no configuration file",
+            &[("chosen", plain("level 1 (on demand)"))],
+        ),
+        (_, None, Some(path)) => message(
+            "this client never starts the service, because the configuration {path} names no level under [service]; a service manager is taken to start it",
+            &[("path", shown(path))],
+        ),
+    };
+    let running = context.service().map(|info| info.level);
+    if let Some(info) = context.service() {
+        detail.push_str("; ");
+        detail.push_str(&match info.level {
+            Level::Direct => message("the service was started directly, without --level", &[]),
+            level => message(
+                "the service runs at {level}",
+                &[("level", level.describe())],
+            ),
+        });
+        if !info.refused.is_empty() {
+            detail.push_str("; ");
+            detail.push_str(&message(
+                "not available at this level: {features}",
+                &[("features", info.refused.join(", "))],
+            ));
+        }
+    } else if let Some(state) = state_root(context) {
+        let ids = unwatched(&state);
+        if !ids.is_empty() {
+            return warn(
+                "level",
+                message(
+                    "{detail}; no service runs, and these Jobs run without time limits or watching: {ids}",
+                    &[
+                        ("detail", detail),
+                        (
+                            "ids",
+                            ids.iter()
+                                .map(u64::to_string)
+                                .collect::<Vec<_>>()
+                                .join(", "),
+                        ),
+                    ],
+                ),
+                plain("start the service with any job command, for example job list"),
+            );
+        }
+    }
+    if context.on_demand() {
+        let managed = running.filter(|level| matches!(level, Level::User | Level::System));
+        let units = enabled_units();
+        if managed.is_some() || !units.is_empty() {
+            let line = match managed {
+                Some(Level::System) => "level = \"system\"",
+                _ => "level = \"user\"",
+            };
+            return warn(
+                "level",
+                message(
+                    "{detail}; a service manager runs or has enabled jobd ({what}), but this client starts a service on demand whenever the managed one is down",
+                    &[
+                        ("detail", detail),
+                        (
+                            "what",
+                            if units.is_empty() {
+                                plain("a running service started with --level")
+                            } else {
+                                units
+                                    .iter()
+                                    .map(|unit| shown(unit))
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            },
+                        ),
+                    ],
+                ),
+                message(
+                    "add {line} under [service] in the configuration",
+                    &[("line", line.to_owned())],
+                ),
+            );
+        }
+    }
+    if context.on_demand()
+        && let Some(sessions) = logind_kills()
+    {
+        return warn(
+            "level",
+            message(
+                "{detail}; {sessions} sets KillUserProcesses=yes, so a service started on demand and its Jobs end at logout",
+                &[("detail", detail), ("sessions", sessions)],
+            ),
+            plain(
+                "run the service at level 2 (a user service with lingering) where work must outlive a login",
+            ),
+        );
+    }
+    ok("level", detail)
+}
+
+fn logind_kills() -> Option<String> {
+    let mut files = vec![PathBuf::from("/etc/systemd/logind.conf")];
+    if let Ok(entries) = fs::read_dir("/etc/systemd/logind.conf.d") {
+        let mut more: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+        more.sort();
+        files.extend(more);
+    }
+    let mut kills = None;
+    for file in files {
+        let Ok(text) = fs::read_to_string(&file) else {
+            continue;
+        };
+        for line in text.lines() {
+            let line = line.trim();
+            if let Some(value) = line.strip_prefix("KillUserProcesses=") {
+                kills = matches!(value.trim(), "yes" | "true" | "1" | "on").then(|| shown(&file));
+            }
+        }
+    }
+    kills
+}
+
 fn service_manager() -> Check {
     let mut found = Vec::new();
     if systemd() {
@@ -1163,6 +1438,7 @@ pub fn examine() -> Report {
         state_schema(&context),
         legacy_store(&context),
         daemon_lock(&context),
+        level(&context),
         socket(&context),
         daemon(&context),
         health(&context),
@@ -1181,6 +1457,7 @@ pub fn examine() -> Report {
     ];
     checks.extend(security());
     checks.push(pidfd());
+    checks.extend(integrations(&context));
     checks.push(network_tools());
     checks.extend(network_names(&context));
     checks.push(service_manager());
@@ -1197,7 +1474,8 @@ pub fn command(arguments: &[String]) -> Result<ExitCode, String> {
         match argument.as_str() {
             "--json" => json = true,
             "--system" => paths::enter_system_mode(),
-            _ => return Err(plain("usage: job doctor [--json] [--system]")),
+            "--user" => paths::enter_user_mode(),
+            _ => return Err(plain("usage: job doctor [--json] [--system] [--user]")),
         }
     }
     let report = examine();

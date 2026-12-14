@@ -10,7 +10,7 @@ const DIRECTORY: &str = "terminals";
 static OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
 
 fn private(store: &Store, id: u64) -> PathBuf {
-    store.job_dir(id).join(NAME)
+    store.supervised(id).join(NAME)
 }
 
 fn shared_directory(store: &Store) -> Option<PathBuf> {

@@ -42,7 +42,7 @@ This variant adds `memory.high=48 MiB` and `memory.max=128 MiB` to the measured 
 
 At most four managed Jobs and one sibling share the domain. The largest declared payload is 88 MiB (seed plus three batch Jobs plus sibling), leaving room for process overhead below the hard safety boundary. The short interactive and outside probes retain ten milliseconds of CPU work. Any memory.max, OOM or OOM-kill event fails qualification. The benchmark reads back all requested aggregate boundaries and records CPU counters, memory events and available peak memory. `memory.high` is an explicit pressure-producing throttle for this experiment; the hard safety boundary is not an admission recommendation.
 
-Rules select memory some avg10 with the same experimental numeric high/low thresholds and timing as the table above. Inspect high events and actual signals before claiming that the workload created pressure. High events alone do not establish sustained PSI, and holding new work does not directly reclaim the memory of running Jobs. CPU and memory results are separate calibration evidence.
+Rules select memory some avg10 with the same experimental high and low thresholds and timing as the table above. Inspect high events and actual signals before claiming that the workload created pressure. High events alone do not establish sustained PSI, and holding new work does not directly reclaim the memory of running Jobs. CPU and memory results are separate calibration evidence.
 
 ## Reading the artifact
 

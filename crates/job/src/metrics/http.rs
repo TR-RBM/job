@@ -130,6 +130,7 @@ fn served(shared: &Shared, mut stream: TcpStream) -> io::Result<()> {
 
 pub fn serve(shared: Arc<Shared>, listener: TcpListener) -> io::Result<()> {
     std::thread::Builder::new().spawn(move || {
+        crate::service::access::enter_service();
         for stream in listener.incoming() {
             let Ok(stream) = stream else {
                 std::thread::sleep(Duration::from_millis(50));
@@ -141,6 +142,7 @@ pub fn serve(shared: Arc<Shared>, listener: TcpListener) -> io::Result<()> {
             };
             let shared = Arc::clone(&shared);
             let _ = std::thread::Builder::new().spawn(move || {
+                crate::service::access::enter_service();
                 let _slot = slot;
                 let _ = served(&shared, stream);
             });

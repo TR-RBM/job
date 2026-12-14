@@ -45,9 +45,13 @@ fn trimmed(bytes: u64) -> String {
     )
 }
 
+const UNSTARTED_WAIT_MS: u64 = 5_000;
+
 fn unstarted(id: u64) {
-    if let Ok(Response::Finished { job }) = crate::call(Request::Wait { id, timeout_ms: 0 })
-        && job.result.as_ref().is_some_and(|r| r.start_error.is_some())
+    if let Ok(Response::Finished { job }) = crate::call(Request::Wait {
+        id,
+        timeout_ms: UNSTARTED_WAIT_MS,
+    }) && job.result.as_ref().is_some_and(|r| r.start_error.is_some())
     {
         eprintln!("job {id}: {}", job.exit_description());
     }

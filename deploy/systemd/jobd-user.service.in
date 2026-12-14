@@ -4,7 +4,7 @@ Documentation=man:jobd(8) man:job.conf(5)
 
 [Service]
 Type=exec
-ExecStart=@bindir@/jobd
+ExecStart=@bindir@/jobd --level user
 Environment=JOB_RUNTIME_DIR=%t/job
 Delegate=yes
 DelegateSubgroup=daemon

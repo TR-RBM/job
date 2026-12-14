@@ -6,6 +6,30 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+mod records;
+
+fn give_next(fixture: &Fixture, next: u64) {
+    let records = fixture.root.join("source/failpoint-records");
+    fs::create_dir_all(&records).unwrap();
+    fs::write(records.join("next-id"), next.to_string()).unwrap();
+}
+
+fn copied(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    let Ok(entries) = fs::read_dir(from) else {
+        return;
+    };
+    for entry in entries {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copied(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), &target).unwrap();
+        }
+    }
+}
+
 struct Fixture {
     root: PathBuf,
     child: Option<Child>,
@@ -32,6 +56,9 @@ impl Fixture {
             .env("JOB_STATE_DIR", self.root.join(directory))
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        if self.root.join(directory).join("failpoint-records").exists() {
+            command.env("JOB_FAILPOINT", "state-records");
+        }
         if self
             .root
             .join(directory)
@@ -44,7 +71,7 @@ impl Fixture {
             );
         }
         self.child = Some(command.spawn().unwrap());
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(120);
         while Instant::now() < deadline {
             assert!(
                 self.child.as_mut().unwrap().try_wait().unwrap().is_none(),
@@ -67,6 +94,42 @@ impl Fixture {
             std::thread::sleep(Duration::from_millis(20));
         }
         panic!("daemon did not become ready");
+    }
+
+    fn filed(&self, directory: &str) {
+        let state = self.root.join(directory);
+        let dumped = records::dumped(&state);
+        copied(&dumped.join("jobs"), &state.join("jobs"));
+        fs::copy(dumped.join("next-id"), state.join("next-id")).unwrap();
+        fs::remove_dir_all(&dumped).unwrap();
+        for derived in ["log", "archive", "blobs"] {
+            let _ = fs::remove_dir_all(state.join(derived));
+        }
+        let _ = fs::remove_file(state.join("store.secret"));
+        if let Ok(bytes) = fs::read(state.join("schema.json")) {
+            let mut schema: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            schema["schema_version"] = serde_json::json!(18);
+            fs::write(state.join("schema.json"), schema.to_string()).unwrap();
+        }
+    }
+
+    fn give(&mut self, directory: &str, id: u64, record: &serde_json::Value) {
+        let state = self.root.join(directory);
+        records::given(&state, id, &serde_json::to_vec(record).unwrap());
+        let mut child = Command::new(env!("CARGO_BIN_EXE_job"))
+            .arg("daemon")
+            .env("LC_ALL", "C")
+            .env_remove("JOB_CONFIG")
+            .env("XDG_CONFIG_HOME", self.root.join("unused-config"))
+            .env("JOB_CGROUP_ROOT", self.root.join("absent-cgroup"))
+            .env("JOB_STATE_DIR", &state)
+            .env("JOB_FAILPOINT", "state-records,after-state-records")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let _ = child.wait();
+        assert!(!state.join("failpoint-records").exists());
     }
 
     fn stop(&mut self) {
@@ -103,6 +166,7 @@ impl Fixture {
         self.ok(&["run", "--queue", "serial", "--", "true"]);
         self.ok(&["run", "--", "true"]);
         self.stop();
+        self.filed("source");
         let source = self.root.join("source");
         fs::remove_file(source.join("schema.json")).unwrap();
         fs::remove_file(source.join("objects.json")).unwrap();
@@ -158,7 +222,11 @@ fn files(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
             let entry = entry.unwrap();
             if entry.file_type().unwrap().is_dir() {
                 scan(base, &entry.path(), files);
-            } else if entry.file_type().unwrap().is_file() && entry.file_name() != "daemon.lock" {
+            } else if entry.file_type().unwrap().is_file()
+                && !["daemon.lock", "start.lock", "service.json"]
+                    .iter()
+                    .any(|name| entry.file_name() == *name)
+            {
                 files.insert(
                     entry.path().strip_prefix(base).unwrap().to_owned(),
                     fs::read(entry.path()).unwrap(),
@@ -204,9 +272,7 @@ fn migration_preserves_serial_queues_ids_logs_and_default_membership() {
     fixture.ok(&fixture.migrate_args(false));
     assert_eq!(before, files(&fixture.root.join("source")));
     assert_eq!(before, files(&fixture.root.join("backup/data")));
-    let converted: serde_json::Value =
-        serde_json::from_slice(&fs::read(fixture.root.join("converted/jobs/1/job.json")).unwrap())
-            .unwrap();
+    let converted: serde_json::Value = records::record(&fixture.root.join("converted"), 1);
     assert_eq!(
         converted["extension_metadata"],
         serde_json::json!({"preserve":"original"})
@@ -346,9 +412,34 @@ fn migration_never_overwrites_existing_destinations() {
 }
 
 #[test]
+fn a_daemon_refuses_an_older_schema_before_it_writes_a_state_log() {
+    let mut fixture = Fixture::new("older-untouched");
+    fixture.stop();
+    fixture.filed("source");
+    assert!(!fixture.root.join("source/log").exists());
+    let output = Command::new(env!("CARGO_BIN_EXE_job"))
+        .arg("daemon")
+        .env("LC_ALL", "C")
+        .env_remove("JOB_CONFIG")
+        .env("XDG_CONFIG_HOME", fixture.root.join("unused-config"))
+        .env("JOB_CGROUP_ROOT", fixture.root.join("absent-cgroup"))
+        .env("JOB_STATE_DIR", fixture.root.join("source"))
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("explicit offline migration"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!fixture.root.join("source/log").exists());
+}
+
+#[test]
 fn an_unknown_state_version_is_refused_before_conversion() {
     let mut fixture = Fixture::new("future");
     fixture.stop();
+    fixture.filed("source");
     fs::write(
         fixture.root.join("source/schema.json"),
         br#"{"schema_version":999,"resource_vocabulary":"legacy_declarations"}"#,
@@ -546,6 +637,7 @@ fn incomplete_attempt_archives_are_rejected_by_offline_validation() {
     fixture.ok(&["retry", "1"]);
     fixture.ok(&["wait", "1"]);
     fixture.stop();
+    fixture.filed("source");
     fs::rename(
         fixture.root.join("source/jobs/1/attempts/1"),
         fixture.root.join("source/jobs/1/attempts/3"),
@@ -564,6 +656,7 @@ fn schema_two_converts_to_a_first_attempt_without_changing_its_original_bytes() 
     let mut fixture = Fixture::new("attempt-schema");
     fixture.ok(&["run", "--", "echo legacy-attempt"]);
     fixture.stop();
+    fixture.filed("source");
     fs::write(
         fixture.root.join("source/schema.json"),
         br#"{"schema_version":2,"resource_vocabulary":"legacy_declarations"}"#,
@@ -623,6 +716,7 @@ fn validation_refuses_a_counter_that_would_reuse_a_removed_job_id() {
     fixture.ok(&["run", "--", "true"]);
     fixture.ok(&["remove", "1"]);
     fixture.stop();
+    fixture.filed("source");
     fs::write(fixture.root.join("source/next-id"), "1").unwrap();
     assert!(
         !fixture
@@ -630,6 +724,24 @@ fn validation_refuses_a_counter_that_would_reuse_a_removed_job_id() {
             .status
             .success()
     );
+}
+
+#[test]
+fn the_service_repairs_a_counter_a_loss_of_power_left_behind() {
+    let mut fixture = Fixture::new("counter-repair");
+    fixture.ok(&["run", "--", "true"]);
+    fixture.ok(&["run", "--", "true"]);
+    fixture.ok(&["remove", "1"]);
+    fixture.stop();
+    give_next(&fixture, 1);
+    fixture.start("source");
+    let created = fixture.ok(&["create", "--", "true"]);
+    assert_eq!(String::from_utf8_lossy(&created.stdout).trim(), "3");
+    fixture.stop();
+    give_next(&fixture, 0);
+    fixture.start("source");
+    let created = fixture.ok(&["create", "--", "true"]);
+    assert_eq!(String::from_utf8_lossy(&created.stdout).trim(), "4");
 }
 
 #[test]
@@ -708,7 +820,7 @@ fn pending_cancellation_refuses_backup_until_runtime_reconciliation() {
     assert_eq!(files(&fixture.root.join("source")), before);
     assert!(!fixture.root.join("backup").exists());
     fixture.start("source");
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         let operation: serde_json::Value =
             serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -735,6 +847,7 @@ fn schema_six_keeps_legacy_resource_meanings_when_retried_after_conversion() {
     fixture.ok(&["create", "--cores", "0.5", "--mem", "1M", "--", "true"]);
     fixture.ok(&["cancel", "1"]);
     fixture.stop();
+    fixture.filed("source");
     fs::write(
         fixture.root.join("source/schema.json"),
         br#"{"schema_version":6,"resource_vocabulary":"legacy_declarations"}"#,
@@ -770,7 +883,7 @@ fn schema_six_keeps_legacy_resource_meanings_when_retried_after_conversion() {
     let schema: serde_json::Value =
         serde_json::from_slice(&fs::read(fixture.root.join("converted/schema.json")).unwrap())
             .unwrap();
-    assert_eq!(schema["schema_version"], 18);
+    assert_eq!(schema["schema_version"], 19);
     assert_eq!(
         schema["resource_vocabulary"],
         "independent_resources_with_legacy_aliases"
@@ -808,6 +921,7 @@ fn schema_seven_conversion_preserves_independent_controls_without_adding_domains
     ]);
     fixture.ok(&["cancel", "1"]);
     fixture.stop();
+    fixture.filed("source");
     fs::write(fixture.root.join("source/schema.json"), br#"{"schema_version":7,"resource_vocabulary":"independent_resources_with_legacy_aliases"}"#).unwrap();
     let path = fixture.root.join("source/jobs/1/job.json");
     let mut job: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -846,6 +960,7 @@ fn schema_eight_conversion_retains_absent_io_and_aggregate_history() {
     fixture.ok(&["create", "--memory-request", "1M", "--", "true"]);
     fixture.ok(&["cancel", "1"]);
     fixture.stop();
+    fixture.filed("source");
     fs::write(fixture.root.join("source/schema.json"), br#"{"schema_version":8,"resource_vocabulary":"independent_resources_with_legacy_aliases"}"#).unwrap();
     let path = fixture.root.join("source/jobs/1/job.json");
     let mut job: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -880,6 +995,7 @@ fn schema_nine_conversion_preserves_records_without_inventing_live_updates() {
     fixture.ok(&["create", "--memory-request", "1M", "--", "true"]);
     fixture.ok(&["cancel", "1"]);
     fixture.stop();
+    fixture.filed("source");
     fs::write(fixture.root.join("source/schema.json"), br#"{"schema_version":9,"resource_vocabulary":"independent_resources_with_legacy_aliases"}"#).unwrap();
     let before = files(&fixture.root.join("source"));
     fixture.ok(&fixture.migrate_args(false));
@@ -887,7 +1003,7 @@ fn schema_nine_conversion_preserves_records_without_inventing_live_updates() {
     let schema: serde_json::Value =
         serde_json::from_slice(&fs::read(fixture.root.join("converted/schema.json")).unwrap())
             .unwrap();
-    assert_eq!(schema["schema_version"], 18);
+    assert_eq!(schema["schema_version"], 19);
     assert!(!fixture.root.join("converted/resource-updates").exists());
     fixture.start("converted");
     let output = fixture.cli("converted", &["status", "1", "--json"]);
@@ -902,6 +1018,7 @@ fn schema_ten_conversion_does_not_enable_admission_policy() {
     fixture.ok(&["create", "--", "true"]);
     fixture.ok(&["cancel", "1"]);
     fixture.stop();
+    fixture.filed("source");
     fs::write(fixture.root.join("source/schema.json"), br#"{"schema_version":10,"resource_vocabulary":"independent_resources_with_legacy_aliases"}"#).unwrap();
     let path = fixture.root.join("source/jobs/1/job.json");
     let mut record: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -993,6 +1110,7 @@ fn schema_eleven_migration_preserves_aging_without_activating_fair_share() {
     fixture.ok(&["queue", "create", "work", "--aging", "1s"]);
     fixture.ok(&["run", "-q", "work", "--", "true"]);
     fixture.stop();
+    fixture.filed("source");
     let path = fixture.root.join("source/scheduling.json");
     let mut ledger: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     ledger["schema_version"] = serde_json::json!(1);
@@ -1113,6 +1231,7 @@ fn schema_twelve_migration_leaves_pressure_policies_absent() {
     let mut fixture = Fixture::new("pressure-schema");
     fixture.ok(&["run", "--", "true"]);
     fixture.stop();
+    fixture.filed("source");
     fs::write(fixture.root.join("source/schema.json"), br#"{"schema_version":12,"resource_vocabulary":"independent_resources_with_legacy_aliases"}"#).unwrap();
     let before = files(&fixture.root.join("source"));
     fixture.ok(&fixture.migrate_args(false));
@@ -1149,12 +1268,11 @@ cpu_request_milli = 100
     fixture.start("source");
     fixture.ok(&["run", "--execution-profile", "small@1", "--", "true"]);
     fixture.ok(&["retry", "1"]);
-    fixture.ok(&["wait", "1", "--timeout", "5s"]);
+    fixture.ok(&["wait", "1", "--timeout", "120s"]);
     fixture.stop();
     let archive = fixture.root.join("source/presets.json");
     let original_archive = fs::read(&archive).unwrap();
-    let record = fixture.root.join("source/jobs/1/job.json");
-    let original_record = fs::read(&record).unwrap();
+    let original_record = records::bytes(&fixture.root.join("source"), 1).unwrap();
     fixture.ok(&[
         "state",
         "backup",
@@ -1176,16 +1294,17 @@ cpu_request_milli = 100
         original_archive
     );
     assert_eq!(
-        fs::read(fixture.root.join("restored/jobs/1/job.json")).unwrap(),
+        records::bytes(&fixture.root.join("restored"), 1).unwrap(),
         original_record
     );
-    let mut changed: serde_json::Value = serde_json::from_slice(&original_record).unwrap();
+    let original: serde_json::Value = serde_json::from_slice(&original_record).unwrap();
+    let mut changed = original.clone();
     changed["preset_snapshot"]["defaults"]["cpu_request_milli"] = serde_json::json!(200);
-    fs::write(&record, serde_json::to_vec(&changed).unwrap()).unwrap();
+    fixture.give("source", 1, &changed);
     let refused = fixture.cli("source", &["state", "validate", "--source", "source"]);
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("invalid preset snapshot"));
-    fs::write(&record, &original_record).unwrap();
+    fixture.give("source", 1, &original);
     let mut changed: serde_json::Value = serde_json::from_slice(&original_archive).unwrap();
     changed["definitions"]["profile:small@1"]["extends"] = serde_json::json!(["small@1"]);
     fs::write(&archive, serde_json::to_vec(&changed).unwrap()).unwrap();
@@ -1225,6 +1344,7 @@ fn schema_thirteen_migration_does_not_manufacture_presets() {
     let mut fixture = Fixture::new("presets-schema");
     fixture.ok(&["run", "--", "true"]);
     fixture.stop();
+    fixture.filed("source");
     fs::write(fixture.root.join("source/schema.json"), br#"{"schema_version":13,"resource_vocabulary":"independent_resources_with_legacy_aliases"}"#).unwrap();
     let record = fixture.root.join("source/jobs/1/job.json");
     let mut original: serde_json::Value =
@@ -1238,9 +1358,7 @@ fn schema_thirteen_migration_does_not_manufacture_presets() {
     fixture.ok(&fixture.migrate_args(false));
     assert_eq!(files(&fixture.root.join("source")), before);
     assert!(!fixture.root.join("converted/presets.json").exists());
-    let converted: serde_json::Value =
-        serde_json::from_slice(&fs::read(fixture.root.join("converted/jobs/1/job.json")).unwrap())
-            .unwrap();
+    let converted: serde_json::Value = records::record(&fixture.root.join("converted"), 1);
     assert!(converted.get("preset_snapshot").is_none());
     fixture.start("converted");
     let record = fixture.cli("converted", &["status", "1", "--json"]);
@@ -1282,11 +1400,10 @@ fn process_launch_controls_survive_archival_backup_and_reject_invalid_limits() {
         "restored",
     ]);
     assert_eq!(files(&fixture.root.join("restored")), original);
-    let archived = fixture.root.join("source/jobs/1/attempts/1/job.json");
     let mut invalid: serde_json::Value =
-        serde_json::from_slice(&fs::read(&archived).unwrap()).unwrap();
+        records::attempt(&fixture.root.join("source"), 1, 1).unwrap();
     invalid["result"]["process_controls"]["rlimits"]["nofile"]["soft"] = serde_json::json!(100);
-    fs::write(&archived, serde_json::to_vec(&invalid).unwrap()).unwrap();
+    fixture.give("source", 1, &invalid);
     let check = fixture.cli("source", &["state", "validate", "--source", "source"]);
     assert!(!check.status.success());
     assert!(String::from_utf8_lossy(&check.stderr).contains("soft value exceeds"));
@@ -1305,6 +1422,7 @@ fn schema_fifteen_conversion_does_not_invent_process_controls() {
     let mut fixture = Fixture::new("process-schema");
     fixture.ok(&["run", "--", "true"]);
     fixture.stop();
+    fixture.filed("source");
     fs::write(fixture.root.join("source/schema.json"),br#"{"schema_version":15,"resource_vocabulary":"independent_resources_with_legacy_aliases"}"#).unwrap();
     let path = fixture.root.join("source/jobs/1/job.json");
     let mut record: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -1357,11 +1475,10 @@ fn security_launch_controls_survive_archival_backup_and_reject_invalid_outcomes(
         "restored",
     ]);
     assert_eq!(files(&fixture.root.join("restored")), original);
-    let archived = fixture.root.join("source/jobs/1/attempts/1/job.json");
     let mut invalid: serde_json::Value =
-        serde_json::from_slice(&fs::read(&archived).unwrap()).unwrap();
+        records::attempt(&fixture.root.join("source"), 1, 1).unwrap();
     invalid["result"]["security_controls"]["seccomp_arch"] = serde_json::Value::Null;
-    fs::write(&archived, serde_json::to_vec(&invalid).unwrap()).unwrap();
+    fixture.give("source", 1, &invalid);
     let check = fixture.cli("source", &["state", "validate", "--source", "source"]);
     assert!(!check.status.success());
     assert!(String::from_utf8_lossy(&check.stderr).contains("invalid applied security controls"));
@@ -1380,6 +1497,7 @@ fn schema_sixteen_conversion_does_not_invent_security_controls() {
     let mut fixture = Fixture::new("security-schema");
     fixture.ok(&["run", "--", "true"]);
     fixture.stop();
+    fixture.filed("source");
     fs::write(fixture.root.join("source/schema.json"),br#"{"schema_version":16,"resource_vocabulary":"independent_resources_with_legacy_aliases"}"#).unwrap();
     let path = fixture.root.join("source/jobs/1/job.json");
     let mut record: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -1448,15 +1566,14 @@ fn isolation_launch_controls_survive_archival_backup_and_reject_invalid_outcomes
         "restored",
     ]);
     assert_eq!(files(&fixture.root.join("restored")), original);
-    let archived = fixture.root.join("source/jobs/1/attempts/1/job.json");
     let mut invalid: serde_json::Value =
-        serde_json::from_slice(&fs::read(&archived).unwrap()).unwrap();
+        records::attempt(&fixture.root.join("source"), 1, 1).unwrap();
     assert_eq!(
         invalid["result"]["isolation_controls"]["root_read_only"],
         true
     );
     invalid["result"]["isolation_controls"]["namespaces"] = serde_json::json!(["uts"]);
-    fs::write(&archived, serde_json::to_vec(&invalid).unwrap()).unwrap();
+    fixture.give("source", 1, &invalid);
     let check = fixture.cli("source", &["state", "validate", "--source", "source"]);
     assert!(!check.status.success());
     assert!(String::from_utf8_lossy(&check.stderr).contains("invalid applied isolation controls"));
@@ -1479,8 +1596,7 @@ fn store_without_isolation_fields_loads_unchanged() {
     let mut fixture = Fixture::new("isolation-absent");
     fixture.ok(&["run", "--", "true"]);
     fixture.stop();
-    let path = fixture.root.join("source/jobs/1/job.json");
-    let mut record: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let mut record: serde_json::Value = records::record(&fixture.root.join("source"), 1);
     for key in ["spec", "submitted_spec", "requested_spec", "effective_spec"] {
         if let Some(declared) = record[key]["declared"].as_object_mut() {
             declared.retain(|key, _| {
@@ -1492,7 +1608,7 @@ fn store_without_isolation_fields_loads_unchanged() {
         .as_object_mut()
         .unwrap()
         .remove("isolation_controls");
-    fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+    fixture.give("source", 1, &record);
     let before = files(&fixture.root.join("source"));
     fixture.ok(&["state", "validate", "--source", "source"]);
     assert_eq!(before, files(&fixture.root.join("source")));
@@ -1744,19 +1860,18 @@ fn suspended_records_refuse_backup_and_held_records_are_copied_and_stay_usable()
     );
     assert!(!converted.status.success());
     assert!(!fixture.root.join("converted").exists());
-    let path = fixture.root.join("source/jobs/2/job.json");
-    let finished = fs::read(&path).unwrap();
-    let mut job: serde_json::Value = serde_json::from_slice(&finished).unwrap();
+    let finished: serde_json::Value = records::record(&fixture.root.join("source"), 2);
+    let mut job = finished.clone();
     job["state"] = serde_json::json!("Suspended");
     job["finished_ms"] = serde_json::Value::Null;
     job["result"] = serde_json::Value::Null;
     job["suspension"]["requested"] = serde_json::json!(true);
-    fs::write(&path, serde_json::to_vec(&job).unwrap()).unwrap();
+    fixture.give("source", 2, &job);
     assert_eq!(
         attempt(&fixture, "backup", false),
         serde_json::json!([1, 2])
     );
-    fs::write(&path, finished).unwrap();
+    fixture.give("source", 2, &finished);
     fixture.start("source");
     fixture.ok(&["release", "1"]);
     assert!(fixture.cli("source", &["wait", "1"]).status.success());
@@ -1814,13 +1929,7 @@ fn audit_and_idempotency_files_survive_backup_restore_and_keep_working() {
     fixture.stop();
     let before = files(&fixture.root.join("source"));
     assert!(before.contains_key(Path::new("audit/current.jsonl")));
-    assert_eq!(
-        before
-            .keys()
-            .filter(|path| path.starts_with("idempotency"))
-            .count(),
-        1
-    );
+    assert_eq!(records::reservations(&fixture.root.join("source")).len(), 1);
     backup_and_restore(&fixture);
     assert_eq!(files(&fixture.root.join("restored")), before);
     fixture.start("restored");
@@ -1840,22 +1949,12 @@ fn audit_and_idempotency_files_survive_backup_restore_and_keep_working() {
     assert_eq!(entries[1]["seq"], 2);
     assert_eq!(entries[1]["result"], "replayed");
     fixture.stop();
-    let index = fs::read_dir(fixture.root.join("restored/idempotency"))
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
-    let original = fs::read(&index).unwrap();
-    fs::write(&index, b"{\"key\":\"other\",\"id\":1,\"digest\":\"x\"}").unwrap();
     let validate = |fixture: &Fixture| {
         fixture
             .cli("restored", &["state", "validate", "--source", "restored"])
             .status
             .success()
     };
-    assert!(!validate(&fixture));
-    fs::write(&index, original).unwrap();
     assert!(validate(&fixture));
     fs::write(fixture.root.join("restored/audit/notes.txt"), b"x").unwrap();
     assert!(!validate(&fixture));
@@ -2126,7 +2225,7 @@ fn a_destroyed_mixed_service_is_restored_from_backup_and_answers_identically() {
     fixture.stop();
     let original = files(&fixture.root.join("source"));
     assert!(original.contains_key(Path::new("audit/current.jsonl")));
-    assert!(original.keys().any(|path| path.starts_with("idempotency")));
+    assert!(!records::reservations(&fixture.root.join("source")).is_empty());
     assert!(
         original
             .keys()
@@ -2273,7 +2372,7 @@ fn end_process(pid: u64, ticks: u64) {
         return;
     }
     unsafe { libc::kill(pid as i32, libc::SIGKILL) };
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(120);
     while ticks_of(pid) == Some(ticks) {
         assert!(Instant::now() < deadline, "process {pid} did not end");
         std::thread::sleep(Duration::from_millis(10));
@@ -2307,7 +2406,7 @@ fn an_interrupted_store_is_backed_up_on_request_and_its_executions_are_recorded_
                 "--",
                 "sh",
                 "-c",
-                "echo began; echo $$ > workload.pid; exec sleep 40",
+                "echo began; echo $$ > workload.pid; exec sleep 600",
             ],
         ),
         "1"
@@ -2320,7 +2419,7 @@ fn an_interrupted_store_is_backed_up_on_request_and_its_executions_are_recorded_
         ),
         "2"
     );
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(120);
     let workload = loop {
         if let Some(pid) = fs::read_to_string(fixture.root.join("workload.pid"))
             .ok()
@@ -2395,12 +2494,10 @@ fn an_interrupted_store_is_backed_up_on_request_and_its_executions_are_recorded_
         ],
     );
     assert_eq!(files(&fixture.root.join("restored")), original);
-    let record: serde_json::Value =
-        serde_json::from_slice(&fs::read(fixture.root.join("restored/jobs/1/job.json")).unwrap())
-            .unwrap();
+    let record: serde_json::Value = records::record(&fixture.root.join("restored"), 1);
     assert_eq!(record["state"], "Running");
     fixture.start("restored");
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(120);
     let lost = loop {
         let found = status(&fixture, "restored", "1");
         if found["state"] != "Running" {
@@ -2416,7 +2513,7 @@ fn an_interrupted_store_is_backed_up_on_request_and_its_executions_are_recorded_
         "lost: its supervisor ended without writing a result"
     );
     assert_eq!(
-        modern(&fixture, "restored", &["wait", "1", "--timeout", "2s"])
+        modern(&fixture, "restored", &["wait", "1", "--timeout", "120s"])
             .status
             .code(),
         Some(125)

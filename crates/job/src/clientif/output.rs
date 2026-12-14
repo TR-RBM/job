@@ -53,7 +53,7 @@ impl Covered {
     }
 }
 
-fn name(source: Source) -> &'static str {
+pub(super) fn name(source: Source) -> &'static str {
     match source {
         Source::Stdout => "stdout",
         Source::Stderr => "stderr",

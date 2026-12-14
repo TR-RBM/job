@@ -19,8 +19,21 @@ pub fn envelope(request: &Request) -> Request {
             protocol: PROTOCOL,
             min: Some(MIN_PROTOCOL),
             request: Box::new(request.clone()),
+            language: Some(
+                crate::reader::language().unwrap_or_else(crate::reader::from_environment),
+            ),
         },
     }
+}
+
+pub fn language_of(line: &[u8]) -> Option<String> {
+    let value: Value = serde_json::from_slice(line).ok()?;
+    value
+        .get("Versioned")?
+        .get("language")?
+        .as_str()
+        .filter(|tag| crate::reader::well_shaped(tag))
+        .map(str::to_owned)
 }
 
 pub enum Refusal {
@@ -53,9 +66,61 @@ fn spoken(text: &str, protocol: u64) -> String {
         .replace("{protocol}", &protocol.to_string())
 }
 
+fn unset(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::Bool(flag) => !flag,
+        Value::Number(number) => number.as_f64() == Some(0.0),
+        Value::String(text) => text.is_empty(),
+        Value::Array(items) => items.is_empty(),
+        Value::Object(map) => map.is_empty(),
+    }
+}
+
+pub fn unknown_fields(sent: &Value, read: &Value, path: &str, found: &mut Vec<String>) {
+    match (sent, read) {
+        (Value::Object(sent), Value::Object(read)) => {
+            for (key, value) in sent {
+                let here = if path.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{path}.{key}")
+                };
+                match read.get(key) {
+                    Some(known) => unknown_fields(value, known, &here, found),
+                    None if !unset(value) => found.push(here),
+                    None => {}
+                }
+            }
+        }
+        (Value::Array(sent), Value::Array(read)) => {
+            for (index, (value, known)) in sent.iter().zip(read).enumerate() {
+                unknown_fields(value, known, &format!("{path}[{index}]"), found);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn inner(protocol: u64, raw: &Value) -> Result<Request, Refusal> {
     let error = match serde_json::from_value::<Request>(raw.clone()) {
-        Ok(request) => return Ok(request),
+        Ok(request) => {
+            let mut found = Vec::new();
+            if let Ok(read) = serde_json::to_value(&request) {
+                unknown_fields(raw, &read, "", &mut found);
+            }
+            if found.is_empty() {
+                return Ok(request);
+            }
+            let name: String = name(raw).chars().take(64).collect();
+            let message = spoken(
+                "this service does not know the field {fields} of request {name} and would ignore it; it speaks request protocol {min} to {max} (version {version}) and the request came as protocol {protocol}; update the service",
+                protocol,
+            )
+            .replace("{name}", &name)
+            .replace("{fields}", &found.join(", "));
+            return Err(Refusal::Unknown(name, failure(message)));
+        }
         Err(error) => error.to_string(),
     };
     let name: String = name(raw).chars().take(64).collect();
@@ -131,5 +196,98 @@ pub fn understood(response: Response) -> Response {
             .replace("{version}", &version),
         },
         other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unknown_fields;
+    use serde_json::json;
+
+    fn found(sent: serde_json::Value, read: serde_json::Value) -> Vec<String> {
+        let mut found = Vec::new();
+        unknown_fields(&sent, &read, "", &mut found);
+        found
+    }
+
+    #[test]
+    fn a_field_the_service_dropped_is_named_with_its_path() {
+        let sent = json!({"Submit": {"spec": {"argv": ["true"], "gpu": "0"}}});
+        let read = json!({"Submit": {"spec": {"argv": ["true"]}}});
+        assert_eq!(found(sent, read), vec!["Submit.spec.gpu"]);
+    }
+
+    #[test]
+    fn an_unknown_field_left_unset_is_not_named() {
+        let sent =
+            json!({"Submit": {"spec": {"argv": ["true"], "gpu": null, "pin": false, "tags": []}}});
+        let read = json!({"Submit": {"spec": {"argv": ["true"]}}});
+        assert!(found(sent, read).is_empty());
+    }
+
+    #[test]
+    fn fields_inside_lists_are_compared_by_position() {
+        let sent = json!({"Edit": {"items": [{"id": 1}, {"id": 2, "weight": 3}]}});
+        let read = json!({"Edit": {"items": [{"id": 1}, {"id": 2}]}});
+        assert_eq!(found(sent, read), vec!["Edit.items[1].weight"]);
+    }
+
+    struct Xorshift(u64);
+
+    impl Xorshift {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, bound: usize) -> usize {
+            (self.next() % bound.max(1) as u64) as usize
+        }
+    }
+
+    fn generated(valid: &[Vec<u8>], random: &mut Xorshift, round: usize) -> Vec<u8> {
+        let mut line = valid[round % valid.len()].clone();
+        match round % 4 {
+            0 => {
+                let length = random.below(513);
+                line = (0..length).map(|_| random.next() as u8).collect();
+            }
+            1 => {
+                let at = random.below(line.len());
+                line[at] ^= 1 << random.below(8);
+            }
+            2 => line.truncate(random.below(line.len() + 1)),
+            _ => {
+                let start = random.below(line.len());
+                let end = start + random.below(line.len() - start + 1);
+                let span = line[start..end].to_vec();
+                let at = random.below(line.len() + 1);
+                line.splice(at..at, span);
+            }
+        }
+        line
+    }
+
+    #[test]
+    fn receive_never_panics_on_generated_lines() {
+        let valid = [
+            serde_json::to_vec(&super::envelope(&crate::model::Request::Ping)).unwrap(),
+            json!({"Submit": {"spec": {"argv": ["true"]}}})
+                .to_string()
+                .into_bytes(),
+            json!({"Edit": {"items": [{"id": 1}, {"id": 2, "weight": 3}]}})
+                .to_string()
+                .into_bytes(),
+        ];
+        let mut random = Xorshift(0x9E37_79B9_7F4A_7C15);
+        let mut answered = 0;
+        for round in 0..20000 {
+            let line = generated(&valid, &mut random, round);
+            let _ = super::receive(&line);
+            answered += 1;
+        }
+        assert_eq!(answered, 20000);
     }
 }

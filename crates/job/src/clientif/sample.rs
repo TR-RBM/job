@@ -85,7 +85,10 @@ pub fn watch(shared: &Arc<Shared>, uid: u32, interest: BTreeSet<u64>) -> Option<
     if !watchers.running {
         watchers.running = true;
         let shared = Arc::clone(shared);
-        std::thread::spawn(move || run(&shared));
+        std::thread::spawn(move || {
+            crate::service::access::enter_service();
+            run(&shared);
+        });
     }
     Some(Watch { id, interest })
 }
@@ -114,8 +117,8 @@ pub fn used(node: &Value) -> (u64, String, String) {
 }
 
 fn pass(shared: &Shared, wanted: &BTreeSet<u64>) -> Board {
-    let (nodes, now, _) = tree::nodes(shared);
-    let (held, ended, _) = totals::held(shared);
+    let (nodes, now, _) = tree::nodes(shared, None);
+    let (held, ended, _) = totals::held(shared, None);
     let subjects = client_service::subjects(shared, wanted);
     changes::health(&totals::health(&held));
     let mut table = None;
@@ -146,7 +149,7 @@ fn pass(shared: &Shared, wanted: &BTreeSet<u64>) -> Board {
     Board {
         tick: TICK.load(Ordering::SeqCst) + 1,
         at_ms: now,
-        totals: totals::body(&held, ended),
+        totals: totals::body(&held, ended, None),
         uses: nodes.iter().map(used).collect(),
         live,
     }

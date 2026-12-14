@@ -51,6 +51,7 @@ server.bind(("127.0.0.1", int(sys.argv[1])))
 server.listen(16)
 server.settimeout(float(sys.argv[3]))
 log = open(sys.argv[2], "a")
+print("listening", flush=True)
 try:
     while True:
         conn, _ = server.accept()

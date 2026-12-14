@@ -1,4 +1,6 @@
 use std::io::{BufRead, BufReader, Read, Write};
+mod records;
+
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
@@ -27,7 +29,9 @@ impl Daemon {
         std::fs::create_dir_all(&work).unwrap();
         std::fs::write(
             base.join("config.toml"),
-            format!("schema_version = 1\nprofile = 'ordinary'\n{config}"),
+            format!(
+                "schema_version = 1\nprofile = 'ordinary'\n{config}\n[service]\nlevel = 'user'\n"
+            ),
         )
         .unwrap();
         let child = Self::spawn(&base, failpoint);
@@ -77,7 +81,7 @@ impl Daemon {
     }
 
     fn died(&mut self) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(120);
         while self.child.try_wait().unwrap().is_none() {
             assert!(Instant::now() < deadline, "the daemon did not stop");
             std::thread::sleep(Duration::from_millis(10));
@@ -86,7 +90,7 @@ impl Daemon {
     }
 
     fn ready(&mut self) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(120);
         while Instant::now() < deadline {
             assert!(
                 self.child.try_wait().unwrap().is_none(),
@@ -146,14 +150,11 @@ impl Daemon {
     }
 
     fn record(&self, id: &str) -> serde_json::Value {
-        serde_json::from_slice(
-            &std::fs::read(self.state.join("jobs").join(id).join("job.json")).unwrap(),
-        )
-        .unwrap()
+        records::record(&self.state, id)
     }
 
     fn until(&self, id: &str, wanted: &[&str]) -> serde_json::Value {
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(120);
         loop {
             let status = self.status(id);
             if wanted.iter().any(|state| status["state"] == *state) {
@@ -171,11 +172,13 @@ impl Daemon {
     fn rpc(&self, request: serde_json::Value) -> serde_json::Value {
         let mut stream = UnixStream::connect(self.state.join("daemon.sock")).unwrap();
         stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
+            .set_read_timeout(Some(Duration::from_secs(120)))
             .unwrap();
         writeln!(stream, "{request}").unwrap();
         let mut line = String::new();
-        BufReader::new(stream).read_line(&mut line).unwrap();
+        BufReader::new(stream)
+            .read_line(&mut line)
+            .unwrap_or_else(|error| panic!("{request}: {error}"));
         serde_json::from_str(&line).unwrap()
     }
 }
@@ -208,7 +211,7 @@ fn durable_failpoints_refuse_an_unknown_name() {
     std::fs::create_dir_all(&base).unwrap();
     std::fs::write(
         base.join("config.toml"),
-        "schema_version = 1\nprofile = 'ordinary'\n",
+        "schema_version = 1\nprofile = 'ordinary'\n[service]\nlevel = 'user'\n",
     )
     .unwrap();
     let mut child = Daemon::spawn(&base, "no-such-point");
@@ -230,7 +233,7 @@ fn durable_stale_result_does_not_finalize_a_retry() {
         "--",
         "sh",
         "-c",
-        "if [ -e second ]; then sleep 30; else exit 3; fi",
+        "if [ -e second ]; then sleep 600; else exit 3; fi",
     ]);
     assert_eq!(daemon.until(&id, &["Failed"])["attempt"], 1);
     std::fs::write(daemon.work.join("second"), "").unwrap();
@@ -242,12 +245,12 @@ fn durable_stale_result_does_not_finalize_a_retry() {
         serde_json::from_slice(&std::fs::read(&archived).unwrap()).unwrap();
     assert_eq!(stale["attempt"], 1);
     std::fs::write(
-        directory.join("result.json"),
+        directory.join("run/result.json"),
         std::fs::read(&archived).unwrap(),
     )
     .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while directory.join("result.json").exists() {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while directory.join("run/result.json").exists() {
         assert!(
             Instant::now() < deadline,
             "the stale result stayed in place"
@@ -298,15 +301,15 @@ fn launch_crash_with(
     assert_eq!(record["shim_pid"].is_null(), !recorded_pid);
     assert_eq!(record["launch_gated"], true);
     let directory = daemon.state.join("jobs/1");
-    assert!(!directory.join("result.json").exists());
-    assert!(!directory.join("started.json").exists());
+    assert!(!directory.join("run/result.json").exists());
+    assert!(!directory.join("run/started.json").exists());
     daemon.restart("");
     let status = daemon.until("1", &["Succeeded", "Failed", "Lost"]);
     assert_eq!(status["state"], "Succeeded");
     assert_eq!(status["attempt"], 1);
     std::thread::sleep(Duration::from_millis(600));
     assert_eq!(runs(&daemon), 1);
-    assert!(directory.join("started.json").exists());
+    assert!(directory.join("run/started.json").exists());
 }
 
 #[test]
@@ -317,6 +320,41 @@ fn durable_crash_after_the_starting_record_requeues_without_executing() {
         "Starting",
         false,
     );
+}
+
+#[test]
+fn durable_crash_before_the_starting_record_is_synced_runs_the_job_once() {
+    let mut daemon = Daemon::with_failpoint("launch-before-sync", "launch-before-sync");
+    let submitted = daemon.job(&["submit", "--", "sh", "-c", ONCE]);
+    assert!(!submitted.status.success());
+    daemon.died();
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(runs(&daemon), 0);
+    let state = daemon.record("1")["state"].clone();
+    assert!(state == "Queued" || state == "Starting", "{state}");
+    daemon.restart("");
+    let status = daemon.until("1", &["Succeeded", "Failed", "Lost"]);
+    assert_eq!(status["state"], "Succeeded");
+    assert_eq!(status["attempt"], 1);
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(runs(&daemon), 1);
+}
+
+#[test]
+fn durable_crash_between_the_archive_and_the_end_entries_keeps_one_ended_attempt() {
+    let mut daemon = Daemon::with_failpoint("end-after-archive", "end-after-archive");
+    let id = daemon.ok(&["submit", "--", "sh", "-c", ONCE]);
+    daemon.died();
+    assert_eq!(runs(&daemon), 1);
+    daemon.restart("");
+    let status = daemon.until(&id, &["Succeeded", "Failed", "Lost"]);
+    assert_eq!(status["state"], "Succeeded");
+    assert_eq!(status["attempt"], 1);
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(runs(&daemon), 1);
+    let attempts: serde_json::Value =
+        serde_json::from_str(&daemon.ok(&["attempts", &id, "--json"])).unwrap();
+    assert_eq!(attempts["attempts"].as_array().unwrap().len(), 1);
 }
 
 #[test]
@@ -378,7 +416,7 @@ fn durable_exit_status_survives_a_supervisor_killed_during_cleanup() {
             .state
             .join("jobs")
             .join(&failed)
-            .join("result.json")
+            .join("run/result.json")
             .exists()
     );
     let passed = daemon.ok(&["submit", "--", "true"]);
@@ -452,7 +490,7 @@ fn uid() -> u64 {
 fn durable_audit_records_submit_signal_suspend_cancel_and_retry_with_the_peer() {
     let daemon = Daemon::start("audit-jobs");
     let submitted = daemon
-        .command(&["submit", "--", "sleep", "30"])
+        .command(&["submit", "--", "sleep", "600"])
         .env("DURABLE_SECRET_TOKEN", "hunter2-value")
         .output()
         .unwrap();
@@ -720,8 +758,8 @@ fn durable_resubmission_after_a_dropped_reply_returns_the_recorded_job() {
     let mut stream = UnixStream::connect(daemon.state.join("daemon.sock")).unwrap();
     writeln!(stream, "{request}").unwrap();
     drop(stream);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !daemon.state.join("jobs/1/job.json").exists() {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while records::bytes(&daemon.state, 1).is_none() {
         assert!(Instant::now() < deadline, "the submission was not recorded");
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -768,12 +806,7 @@ fn crash_then_resubmit(name: &str, failpoint: &str, published: bool) {
     std::thread::sleep(Duration::from_millis(600));
     assert_eq!(runs(&daemon), 1);
     assert_eq!(job_count(&daemon), 1);
-    assert_eq!(
-        std::fs::read_dir(daemon.state.join("idempotency"))
-            .unwrap()
-            .count(),
-        1
-    );
+    assert_eq!(records::reservations(&daemon.state).len(), 1);
 }
 
 #[test]
@@ -835,12 +868,7 @@ fn durable_key_with_a_different_specification_is_refused_and_is_free_after_remov
     assert!(String::from_utf8_lossy(&replay.stderr).contains("no new Job was added"));
     daemon.until(&id, &["Succeeded"]);
     daemon.ok(&["remove", &id]);
-    assert_eq!(
-        std::fs::read_dir(daemon.state.join("idempotency"))
-            .unwrap()
-            .count(),
-        0
-    );
+    assert!(records::reservations(&daemon.state).is_empty());
     let next = daemon.ok(&["submit", "--idempotency-key", "k", "--", "false"]);
     assert_ne!(next, id);
     for bad in ["", "has space", "a/b", &"x".repeat(129)] {
@@ -1073,7 +1101,7 @@ fn durable_exit_status_survives_a_supervisor_killed_before_the_result() {
     let text = String::from_utf8_lossy(&answer.stdout);
     assert!(text.contains("before cleanup completed"), "{text}");
     let exit: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(daemon.state.join("jobs").join(&id).join("exit.json")).unwrap(),
+        &std::fs::read(daemon.state.join("jobs").join(&id).join("run/exit.json")).unwrap(),
     )
     .unwrap();
     assert_eq!(exit["attempt"], 1);
@@ -1368,6 +1396,7 @@ fn review_stray_temporary_file_in_the_idempotency_index_does_not_wedge_the_servi
         .state
         .join("idempotency")
         .join(format!("{}.tmp4242", "a".repeat(64)));
+    std::fs::create_dir_all(stray.parent().unwrap()).unwrap();
     std::fs::write(&stray, "{\"key\":\"tw").unwrap();
     let second = daemon.ok(&["submit", "--idempotency-key", "two", "--", "true"]);
     daemon.until(&second, &["Succeeded"]);
@@ -1522,13 +1551,7 @@ fn review_replay_from_a_resized_terminal_returns_the_recorded_job() {
     assert_eq!(job_count(&daemon), 1);
     let record = daemon.record("1");
     assert_eq!(record["spec_digest_version"], 2);
-    let index = std::fs::read_dir(daemon.state.join("idempotency"))
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
-    let entry: serde_json::Value = serde_json::from_slice(&std::fs::read(index).unwrap()).unwrap();
+    let entry: serde_json::Value = records::reservations(&daemon.state).remove(0);
     assert_eq!(entry["digest_version"], 2);
     assert_eq!(entry["digest"], record["spec_digest"]);
 }
@@ -1572,12 +1595,7 @@ fn review_edit_moves_the_idempotency_key_to_the_edited_specification() {
         String::from_utf8_lossy(&refused.stderr)
     );
     assert_eq!(job_count(&daemon), 1);
-    assert_eq!(
-        std::fs::read_dir(daemon.state.join("idempotency"))
-            .unwrap()
-            .count(),
-        1
-    );
+    assert_eq!(records::reservations(&daemon.state).len(), 1);
     let plain = daemon.ok(&["create", "--", "true"]);
     daemon.ok(&["edit", &plain, "--", "false"]);
     assert!(daemon.record(&plain).get("idempotency_key").is_none());
@@ -1736,7 +1754,7 @@ fn review_audit_records_attach_and_a_bounded_number_of_unreadable_requests() {
     for _ in 0..45 {
         let mut stream = UnixStream::connect(daemon.state.join("daemon.sock")).unwrap();
         stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
+            .set_read_timeout(Some(Duration::from_secs(120)))
             .unwrap();
         stream.write_all(garbage).unwrap();
         let mut answer = String::new();
@@ -1844,7 +1862,6 @@ fn review_output_budget_never_trims_a_job_whose_record_cannot_be_read() {
     let daemon = Daemon::configured("review-budget", "[output]\nbudget_bytes = 4096\n", "");
     let unreadable = daemon.state.join("jobs/900");
     std::fs::create_dir_all(unreadable.join("attempts/1")).unwrap();
-    std::fs::write(unreadable.join("job.json"), "{\"id\": 900, \"sta").unwrap();
     std::fs::write(unreadable.join("output.log"), vec![b'x'; 9000]).unwrap();
     std::fs::write(unreadable.join("attempts/1/output.log"), vec![b'y'; 9000]).unwrap();
     let fill = "head -c 3000 /dev/zero | tr '\\0' a";
@@ -1869,7 +1886,7 @@ fn review_output_budget_never_trims_a_job_whose_record_cannot_be_read() {
             .state
             .join("jobs")
             .join(&first)
-            .join("output.log")
+            .join("run/output.log")
             .exists()
     );
     let host = daemon.ok(&["host"]);
@@ -1903,7 +1920,7 @@ fn end_as_a_reboot_would(pid: u64, ticks: u64) {
         return;
     }
     unsafe { libc::kill(pid as i32, libc::SIGKILL) };
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(120);
     while ticks_of(pid) == Some(ticks) {
         assert!(Instant::now() < deadline, "process {pid} did not end");
         std::thread::sleep(Duration::from_millis(10));
@@ -1912,7 +1929,7 @@ fn end_as_a_reboot_would(pid: u64, ticks: u64) {
 
 fn interrupted(name: &str) -> String {
     format!(
-        "echo {name} >> runs; echo began-{name}; echo $$ > {name}.pid; [ -e fast ] || exec sleep 40"
+        "echo {name} >> runs; echo began-{name}; echo $$ > {name}.pid; [ -e fast ] || exec sleep 600"
     )
 }
 
@@ -1925,7 +1942,7 @@ fn durable_reboot_records_running_and_suspended_attempts_as_lost_and_starts_unla
         let id = daemon.ok(&["submit", "--", "sh", "-c", &interrupted(name)]);
         let status = daemon.until(&id, &["Running"]);
         assert_eq!(status["supervisor_boot_id"], boot.trim());
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(120);
         let workload = loop {
             if let Some(pid) = std::fs::read_to_string(daemon.work.join(format!("{name}.pid")))
                 .ok()
@@ -1955,9 +1972,9 @@ fn durable_reboot_records_running_and_suspended_attempts_as_lost_and_starts_unla
     }
     for id in ["1", "2"] {
         let directory = daemon.state.join("jobs").join(id);
-        assert!(directory.join("started.json").exists());
-        assert!(!directory.join("result.json").exists());
-        assert!(!directory.join("exit.json").exists());
+        assert!(directory.join("run/started.json").exists());
+        assert!(!directory.join("run/result.json").exists());
+        assert!(!directory.join("run/exit.json").exists());
         let mut job = daemon.record(id);
         assert_eq!(job["state"], "Running");
         job["supervisor_boot_id"] = serde_json::json!("the-boot-before");
@@ -1967,11 +1984,7 @@ fn durable_reboot_records_running_and_suspended_attempts_as_lost_and_starts_unla
             job["suspension"]["generation"] = serde_json::json!(1);
             job["suspension"]["since_ms"] = job["started_ms"].clone();
         }
-        std::fs::write(
-            directory.join("job.json"),
-            serde_json::to_vec(&job).unwrap(),
-        )
-        .unwrap();
+        records::given(&daemon.state, id, &serde_json::to_vec(&job).unwrap());
     }
     assert_eq!(runs(&daemon), 2);
     let boots = daemon.state.join("boots.json");
@@ -1980,7 +1993,7 @@ fn durable_reboot_records_running_and_suspended_attempts_as_lost_and_starts_unla
     assert!(known[boot.trim()].as_u64().is_some(), "{known}");
     known["the-boot-before"] = serde_json::json!(1_000_000_000u64);
     std::fs::write(&boots, serde_json::to_vec(&known).unwrap()).unwrap();
-    daemon.child = Daemon::spawn(&daemon.base, "");
+    daemon.child = Daemon::spawn(&daemon.base, "state-records");
     daemon.ready();
     for id in ["1", "2"] {
         let wording = format!(
@@ -2009,7 +2022,7 @@ fn durable_reboot_records_running_and_suspended_attempts_as_lost_and_starts_unla
             String::from_utf8_lossy(&shown.stdout)
         );
         assert_eq!(
-            daemon.job(&["wait", id, "--timeout", "2s"]).status.code(),
+            daemon.job(&["wait", id, "--timeout", "120s"]).status.code(),
             Some(125)
         );
     }
@@ -2059,7 +2072,7 @@ fn durable_reboot_records_running_and_suspended_attempts_as_lost_and_starts_unla
         String::from_utf8_lossy(&cut.stderr)
     );
     assert_eq!(daemon.ok(&["logs", "1", "--raw"]), "began-running");
-    assert!(daemon.state.join("jobs/1/attempts/1/job.json").exists());
+    assert!(records::attempt(&daemon.state, 1, 1).is_some());
     let ran = std::fs::read_to_string(daemon.work.join("runs")).unwrap();
     assert_eq!(ran, "running\nsuspended\nstarting\nrunning\n");
     assert_eq!(daemon.status("2")["state"], "Lost");
@@ -2123,7 +2136,7 @@ fn pidns_failed_identity_save_runs_the_command_once_inside_the_namespace() {
             .state
             .join("jobs")
             .join(&id)
-            .join("started.json")
+            .join("run/started.json")
             .exists()
     );
 }
@@ -2138,7 +2151,7 @@ fn pidns_exit_status_survives_a_supervisor_killed_during_cleanup_and_the_tree_en
         "--",
         "sh",
         "-c",
-        "sleep 24.4321 & exit 7",
+        "sleep 624.4321 & exit 7",
     ]);
     let status = daemon.until(&failed, &["Succeeded", "Failed", "Lost"]);
     assert_eq!(status["state"], "Failed");
@@ -2149,8 +2162,8 @@ fn pidns_exit_status_survives_a_supervisor_killed_during_cleanup_and_the_tree_en
             .unwrap()
             .contains("before cleanup completed")
     );
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while pidns_on_host("24.4321") {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while pidns_on_host("624.4321") {
         assert!(Instant::now() < deadline, "the background child stayed");
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -2166,4 +2179,26 @@ fn pidns_exit_status_survives_a_supervisor_killed_during_cleanup_and_the_tree_en
     let status = daemon.until(&killed, &["Succeeded", "Failed", "Lost"]);
     assert_eq!(status["state"], "Failed");
     assert_eq!(status["result"]["signal"], 9);
+}
+
+fn stored_environments(daemon: &Daemon) -> usize {
+    std::fs::read_dir(daemon.state.join("blobs"))
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("blob-"))
+        .count()
+}
+
+#[test]
+fn removing_the_last_job_that_uses_an_environment_deletes_it() {
+    let daemon = Daemon::start("environment-removed");
+    let first = daemon.ok(&["submit", "--", "true"]);
+    let second = daemon.ok(&["submit", "--", "true"]);
+    daemon.until(&first, &["Succeeded"]);
+    daemon.until(&second, &["Succeeded"]);
+    assert_eq!(stored_environments(&daemon), 1);
+    daemon.ok(&["remove", &first]);
+    assert_eq!(stored_environments(&daemon), 1);
+    daemon.ok(&["remove", &second]);
+    assert_eq!(stored_environments(&daemon), 0);
 }

@@ -29,16 +29,23 @@ impl Below {
     }
 }
 
-fn counted(seen: &Seen<'_>) -> HashMap<u64, Below> {
+fn counted(
+    jobs: &BTreeMap<u64, crate::model::Job>,
+    objects: &crate::objects::Graph,
+    viewer: Option<u32>,
+) -> HashMap<u64, Below> {
     let mut below: HashMap<u64, Below> = HashMap::new();
     let mut chains: HashMap<u64, Vec<u64>> = HashMap::new();
-    for job in seen.jobs.values() {
+    for job in jobs
+        .values()
+        .filter(|job| !crate::users::foreign(job.owner, viewer))
+    {
         let Some(queue) = job.queue_id else {
             continue;
         };
         let chain = chains
             .entry(queue)
-            .or_insert_with(|| seen.objects.ancestors(queue));
+            .or_insert_with(|| objects.ancestors(queue));
         for object in chain.iter() {
             let entry = below.entry(*object).or_default();
             match job.state {
@@ -131,10 +138,22 @@ pub fn node(objects: &crate::objects::Graph, id: u64) -> Value {
     })
 }
 
-fn measured(seen: &Seen<'_>, id: u64, below: &HashMap<u64, Below>, now: u64) -> (Value, Value) {
+fn measured(
+    seen: &Seen<'_>,
+    id: u64,
+    below: &HashMap<u64, Below>,
+    now: u64,
+    viewer: Option<u32>,
+) -> (Value, Value) {
     let nothing = Below::default();
     let own = below.get(&id).unwrap_or(&nothing);
-    let waits = crate::operations::depth::measure(seen.objects, &BTreeMap::new(), id, now);
+    let started = match viewer {
+        Some(_) => None,
+        None => Some(
+            crate::operations::depth::measure(seen.objects, &BTreeMap::new(), id, now)
+                .started_last_hour,
+        ),
+    };
     let depth = json!({
         "held": own.held,
         "queued": own.queued,
@@ -144,7 +163,7 @@ fn measured(seen: &Seen<'_>, id: u64, below: &HashMap<u64, Below>, now: u64) -> 
         "stopping": own.stopping,
         "oldest_queued_age_ms": own.oldest.map(|since| now.saturating_sub(since)),
         "oldest_queued_since_ms": own.oldest,
-        "started_last_hour": waits.started_last_hour,
+        "started_last_hour": started,
     });
     let mut limits = Vec::new();
     let mut budgets = Vec::new();
@@ -212,13 +231,13 @@ fn read(path: &Path, limits: &Value) -> (Value, Value) {
     (Value::Object(held), Value::Object(counters))
 }
 
-pub fn drawn(seen: &Seen<'_>, now: u64) -> Vec<Value> {
-    let below = counted(seen);
+pub fn drawn(seen: &Seen<'_>, now: u64, viewer: Option<u32>) -> Vec<Value> {
+    let below = counted(seen.jobs, seen.objects, viewer);
     ordered(seen.objects)
         .into_iter()
         .map(|id| {
             let mut node = node(seen.objects, id);
-            let (depth, usage) = measured(seen, id, &below, now);
+            let (depth, usage) = measured(seen, id, &below, now, viewer);
             node["depth"] = depth;
             node["use"] = usage;
             node
@@ -226,7 +245,7 @@ pub fn drawn(seen: &Seen<'_>, now: u64) -> Vec<Value> {
         .collect()
 }
 
-pub fn filled(nodes: &mut [Value]) {
+pub fn filled(nodes: &mut [Value], viewer: Option<u32>) {
     let mut known: HashMap<PathBuf, (Value, Value)> = HashMap::new();
     for node in nodes {
         let Some(domains) = node["use"]["domains"].as_array_mut() else {
@@ -241,7 +260,10 @@ pub fn filled(nodes: &mut [Value]) {
                 .or_insert_with(|| read(&path, &domain["limits"]))
                 .clone();
             domain["limits"] = limits;
-            domain["counters"] = counters;
+            domain["counters"] = match viewer {
+                Some(_) => Value::Null,
+                None => counters,
+            };
         }
     }
 }
@@ -260,20 +282,72 @@ pub fn mark(node: &Value) -> String {
     format!("{depth}{usage}")
 }
 
-pub fn nodes(shared: &Shared) -> (Vec<Value>, u64, u64) {
+pub fn nodes(shared: &Shared, viewer: Option<u32>) -> (Vec<Value>, u64, u64) {
     let now = crate::shim::now_ms();
-    let (mut nodes, seq) =
-        client_service::seen(shared, |seen| (drawn(seen, now), super::changes::last()));
-    filled(&mut nodes);
+    let (mut nodes, seq) = client_service::seen(shared, |seen| {
+        (drawn(seen, now, viewer), super::changes::last())
+    });
+    filled(&mut nodes, viewer);
     (nodes, now, seq)
 }
 
-pub fn answer(shared: &Shared) -> Result<String, String> {
-    let (nodes, now, seq) = nodes(shared);
+pub fn answer(shared: &Shared, viewer: Option<u32>) -> Result<String, String> {
+    let (nodes, now, seq) = nodes(shared, viewer);
     Ok(json!({
         "seq": seq,
         "now_ms": now,
         "nodes": nodes,
     })
     .to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn owned(id: u64, owner: u32, state: &str) -> crate::model::Job {
+        serde_json::from_value(json!({
+            "id": id, "attempt": 1, "queue_id": crate::objects::DEFAULT_QUEUE, "policy": "ordinary",
+            "owner": owner, "state": state, "submitted_ms": id, "released_ms": id,
+            "spec": {"argv": ["true"], "cwd": "/", "session": "test", "declared": {"devices": []}},
+            "key": "test", "backend": "Watch", "log": "/unused", "usage": crate::model::Usage::default(),
+            "reservation": {"vector": {"cores_milli": 1000, "memory": 10, "pids": 1}, "disk": 0, "devices": [],
+                "cores_source": "Declared", "memory_source": "Unset", "disk_source": "Unset"}
+        }))
+        .unwrap()
+    }
+
+    fn two_owners() -> BTreeMap<u64, crate::model::Job> {
+        [
+            owned(1, 1000, "Running"),
+            owned(2, 1000, "Queued"),
+            owned(3, 1001, "Running"),
+        ]
+        .into_iter()
+        .map(|job| (job.id, job))
+        .collect()
+    }
+
+    fn in_the_queue(viewer: Option<u32>) -> (u64, u64, u64) {
+        let below = counted(&two_owners(), &crate::objects::Graph::fresh(), viewer);
+        let queue = &below[&crate::objects::DEFAULT_QUEUE];
+        (queue.running, queue.queued, queue.cores_milli)
+    }
+
+    #[test]
+    fn a_restricted_viewer_counts_only_their_own_jobs_in_a_queue() {
+        assert_eq!(in_the_queue(Some(1000)), (1, 1, 1000));
+        assert_eq!(in_the_queue(Some(1001)), (1, 0, 1000));
+    }
+
+    #[test]
+    fn an_unrestricted_viewer_counts_every_job_in_a_queue() {
+        assert_eq!(in_the_queue(None), (2, 1, 2000));
+    }
+
+    #[test]
+    fn the_root_group_counts_like_its_queue_for_a_restricted_viewer() {
+        let below = counted(&two_owners(), &crate::objects::Graph::fresh(), Some(1001));
+        assert_eq!(below[&ROOT].running, 1);
+    }
 }

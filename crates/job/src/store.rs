@@ -1,12 +1,14 @@
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::model::{Env, HistoryEntry, Job, Queue, ShimResult};
+
+pub const RUN: &str = "run";
 
 #[derive(Clone, Debug)]
 pub struct Store {
@@ -52,6 +54,39 @@ impl Store {
         Ok(Store { root })
     }
 
+    pub fn make_private(&self) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        match fs::DirBuilder::new().mode(0o700).create(&self.root) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+        let root = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&self.root)?;
+        let found = root.metadata()?;
+        let me = unsafe { libc::geteuid() };
+        if found.uid() != me {
+            return Err(io::Error::other(format!(
+                "{} belongs to uid {}, not to uid {me} that runs the service; the state of a service is its own",
+                self.root.display(),
+                found.uid()
+            )));
+        }
+        if found.mode() & 0o066 != 0 {
+            if unsafe { libc::fchmod(root.as_raw_fd(), 0o700 | (found.mode() & 0o011)) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            crate::service::log::info(&format!(
+                "{} was open to other users (mode {:o}); they may now only pass through it",
+                self.root.display(),
+                found.mode() & 0o777
+            ));
+        }
+        Ok(())
+    }
+
     pub fn socket(&self) -> PathBuf {
         crate::paths::socket_beside(&self.root)
     }
@@ -64,6 +99,23 @@ impl Store {
         self.root.join("jobs").join(id.to_string())
     }
 
+    pub fn run_dir(&self, id: u64) -> PathBuf {
+        self.job_dir(id).join(RUN)
+    }
+
+    pub fn supervised(&self, id: u64) -> PathBuf {
+        let run = self.run_dir(id);
+        if run.is_dir() { run } else { self.job_dir(id) }
+    }
+
+    pub fn make_run_dir(&self, id: u64) -> io::Result<()> {
+        match fs::DirBuilder::new().mode(0o770).create(self.run_dir(id)) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
     pub fn job_file(&self, id: u64) -> PathBuf {
         self.job_dir(id).join("job.json")
     }
@@ -73,11 +125,11 @@ impl Store {
     }
 
     pub fn result_file(&self, id: u64) -> PathBuf {
-        self.job_dir(id).join("result.json")
+        self.supervised(id).join("result.json")
     }
 
     pub fn log_file(&self, id: u64) -> PathBuf {
-        self.job_dir(id).join("output.log")
+        self.supervised(id).join("output.log")
     }
 
     pub fn load_queues(&self) -> io::Result<Vec<Queue>> {
@@ -133,22 +185,13 @@ impl Store {
         self.root.join("history.jsonl")
     }
 
-    pub fn next_id(&self) -> io::Result<u64> {
-        let path = self.root.join("next-id");
-        let next = fs::read_to_string(&path)
-            .ok()
-            .and_then(|t| t.trim().parse().ok())
-            .unwrap_or(1u64);
-        let highest_on_disk = self.job_ids().into_iter().max().map_or(0, |id| id + 1);
-        let after_removed = crate::removal::highest_removed_id(self)?
-            .checked_add(1)
-            .ok_or_else(|| io::Error::other(crate::removal::message("invalid removal journal")))?;
-        let id = next.max(highest_on_disk).max(after_removed);
-        write_unsynced(&path, (id + 1).to_string().as_bytes())?;
-        Ok(id)
-    }
-
     pub fn job_ids(&self) -> Vec<u64> {
+        if let Some(ids) = crate::statelog::service::ids() {
+            return ids;
+        }
+        if let Some(ids) = self.outside(|reading| reading.ids()) {
+            return ids;
+        }
         let Ok(entries) = fs::read_dir(self.root.join("jobs")) else {
             return Vec::new();
         };
@@ -160,36 +203,78 @@ impl Store {
         ids
     }
 
+    pub fn job_directories(&self) -> Vec<u64> {
+        let Ok(entries) = fs::read_dir(self.root.join("jobs")) else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .filter_map(|e| e.file_name().to_str()?.parse().ok())
+            .collect()
+    }
+
     pub fn save_job(&self, job: &Job) -> io::Result<()> {
         let job = &revised(job);
-        fs::create_dir_all(self.job_dir(job.id))?;
-        write_json(&self.job_file(job.id), job)?;
+        crate::durability::failpoint::refuses_record(&self.root, job.id)
+            .and_then(|()| crate::statelog::service::record(job, true))
+            .inspect_err(|_| unsaved(job.id))?;
+        saved(job.id);
         crate::pacing::job_record_written();
         observed(self, job);
         Ok(())
     }
 
-    pub fn save_job_before_sync(&self, job: &Job) -> io::Result<()> {
+    pub fn save_job_unsynced(&self, job: &Job) -> io::Result<()> {
         let job = &revised(job);
-        fs::create_dir_all(self.job_dir(job.id))?;
-        let path = self.job_file(job.id);
-        let (temporary, file) = temporary(&path, &serde_json::to_vec_pretty(job)?)?;
-        crate::pacing::file(&file)?;
-        drop(file);
-        fs::rename(&temporary, &path)?;
+        crate::durability::failpoint::refuses_record(&self.root, job.id)
+            .and_then(|()| crate::statelog::service::record(job, false))
+            .inspect_err(|_| unsaved(job.id))?;
+        saved(job.id);
         crate::pacing::job_record_written();
         observed(self, job);
         Ok(())
+    }
+
+    pub fn sync_job_records(&self, _ids: &[u64], _directories: bool) -> io::Result<()> {
+        crate::statelog::service::settle()
     }
 
     pub fn load_job(&self, id: u64) -> Option<Job> {
-        let mut job: Job = read_json(&self.job_file(id))?;
+        let job = self.read_job(id)?;
+        crate::operations::journal::prime(&job);
+        Some(job)
+    }
+
+    pub fn read_job(&self, id: u64) -> Option<Job> {
+        let mut job: Job = match crate::statelog::service::job(id) {
+            Some(found) => found?,
+            None => match self.outside(|reading| reading.job(id)) {
+                Some(found) => found?,
+                None => read_json(&self.job_file(id))?,
+            },
+        };
         job.log = self.log_file(id);
         if job.state == crate::model::State::Finished {
             job.state = job.outcome();
         }
         job.update_timing(crate::shim::now_ms());
         Some(job)
+    }
+
+    pub fn read_attempt(&self, id: u64, attempt: u64) -> Option<Job> {
+        match crate::statelog::service::attempt(id, attempt) {
+            Some(found) => found,
+            None => match self.outside(|reading| reading.attempt(id, attempt)) {
+                Some(found) => found,
+                None => read_json(
+                    &self
+                        .job_dir(id)
+                        .join("attempts")
+                        .join(attempt.to_string())
+                        .join("job.json"),
+                ),
+            },
+        }
     }
 
     pub fn publish_submission(
@@ -218,17 +303,7 @@ impl Store {
             crate::attempts::stage(self, job, &stage.0, retry)?;
         }
         crate::netsecret::stage(&stage.0, net_secret)?;
-        let record = staged(&stage.0.join("job.json"), &serde_json::to_vec_pretty(job)?)?;
-        let environment = serde_json::to_vec_pretty(env)?;
-        let current = staged(&stage.0.join("env.json"), &environment)?;
-        let submitted = if replace {
-            None
-        } else {
-            Some(staged(&stage.0.join("submitted-env.json"), &environment)?)
-        };
-        let mut files = vec![&record, &current];
-        files.extend(submitted.as_ref());
-        crate::pacing::together(&files, &[&stage.0])?;
+        crate::pacing::together(&[], &[&stage.0])?;
         crate::pacing::job_record_written();
         let source = std::ffi::CString::new(stage.0.as_os_str().as_encoded_bytes())?;
         let destination =
@@ -240,12 +315,46 @@ impl Store {
         };
         crate::rename::renameat2(&source, &destination, flag)?;
         crate::pacing::directory(&self.root.join("jobs"))?;
+        crate::statelog::service::submitted(job, env)?;
         observed(self, job);
         Ok(())
     }
 
     pub fn load_env(&self, id: u64) -> Option<Env> {
-        read_json(&self.env_file(id))
+        match crate::statelog::service::env(id) {
+            Some(found) => found,
+            None => match self.outside(|reading| reading.env(id)) {
+                Some(found) => found,
+                None => read_json(&self.env_file(id)),
+            },
+        }
+    }
+
+    pub fn next_id(&self) -> Option<u64> {
+        crate::statelog::service::next().or_else(|| self.outside(|reading| reading.next_id()))
+    }
+
+    fn outside<T>(&self, work: impl FnOnce(&crate::statelog::reading::Reading) -> T) -> Option<T> {
+        if crate::statelog::service::claimed() {
+            return None;
+        }
+        crate::statelog::reading::with(&self.root, work)
+    }
+
+    pub fn recorded(&self, id: u64) -> Recorded {
+        if let Some(found) = crate::statelog::service::recorded(id) {
+            return found;
+        }
+        if let Some(found) = self.outside(|reading| reading.recorded(id)) {
+            return found;
+        }
+        if !self.job_file(id).exists() {
+            Recorded::Absent
+        } else if read_json::<Job>(&self.job_file(id)).is_some() {
+            Recorded::Readable
+        } else {
+            Recorded::Unreadable
+        }
     }
 
     pub fn save_result(&self, id: u64, result: &ShimResult) -> io::Result<()> {
@@ -277,8 +386,127 @@ impl Store {
             .collect()
     }
 
+    pub fn compact_history(&self, window: usize) -> io::Result<()> {
+        let text = match fs::read_to_string(self.history_file()) {
+            Ok(text) => text,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let lines: Vec<(&str, Option<String>)> = text
+            .lines()
+            .map(|line| {
+                let key = serde_json::from_str::<HistoryEntry>(line)
+                    .ok()
+                    .map(|entry| entry.key);
+                (line, key)
+            })
+            .collect();
+        let mut seen: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        let mut kept = vec![true; lines.len()];
+        for (index, (_, key)) in lines.iter().enumerate().rev() {
+            let Some(key) = key else {
+                continue;
+            };
+            let count = seen.entry(key.as_str()).or_default();
+            *count += 1;
+            kept[index] = *count <= window;
+        }
+        if kept.iter().all(|kept| *kept) {
+            return Ok(());
+        }
+        let mut retained = String::new();
+        for ((line, _), kept) in lines.iter().zip(kept) {
+            if kept {
+                retained.push_str(line);
+                retained.push('\n');
+            }
+        }
+        write_atomic(&self.history_file(), retained.as_bytes())
+    }
+
+    #[cfg(test)]
     pub fn trim_logs(&self, budget: u64) -> Vec<u64> {
-        crate::streams::budget::trim(self, budget)
+        crate::streams::budget::Ledger::measured(self, &self.job_ids()).decide(
+            self,
+            budget,
+            &[],
+            &|_| false,
+            0,
+        )
+    }
+}
+
+#[derive(Debug)]
+pub struct Ids {
+    next: u64,
+}
+
+impl Ids {
+    pub fn following(next: u64, highest_job: Option<u64>, highest_removed: u64) -> Ids {
+        let after = |id: u64| id.saturating_add(1);
+        Ids {
+            next: next
+                .max(highest_job.map_or(1, after))
+                .max(after(highest_removed)),
+        }
+    }
+
+    pub fn peek(&self) -> u64 {
+        self.next
+    }
+
+    pub fn take(&mut self, store: &Store) -> io::Result<u64> {
+        let id = self.next;
+        let following = id
+            .checked_add(1)
+            .filter(|following| *following != u64::MAX)
+            .ok_or_else(|| {
+                io::Error::other(crate::migration::message(
+                    "next Job identity does not exceed all persisted identities",
+                ))
+            })?;
+        let _ = store;
+        crate::statelog::service::next_id(following)?;
+        self.next = following;
+        Ok(id)
+    }
+}
+
+static UNSAVED: std::sync::Mutex<std::collections::BTreeSet<u64>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+pub fn unsaved(id: u64) {
+    UNSAVED.lock().unwrap_or_else(|p| p.into_inner()).insert(id);
+}
+
+fn saved(id: u64) {
+    UNSAVED
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(&id);
+}
+
+pub fn unsaved_ids() -> Vec<u64> {
+    UNSAVED
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .copied()
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Recorded {
+    Readable,
+    Unreadable,
+    Absent,
+}
+
+pub fn shadowed(written: io::Result<()>) {
+    if let Err(error) = written {
+        crate::service::log::warning(&format!(
+            "job daemon: the state log did not take a change: {error}"
+        ));
     }
 }
 
@@ -291,6 +519,7 @@ pub fn revised(job: &Job) -> Job {
 pub fn observed(store: &Store, job: &Job) {
     crate::operations::journal::observe_job(job);
     crate::clientif::index::observe(store, job);
+    crate::streams::budget::touch(job);
 }
 
 struct SubmissionStage(PathBuf);
@@ -301,25 +530,13 @@ impl Drop for SubmissionStage {
     }
 }
 
-fn staged(path: &Path, bytes: &[u8]) -> io::Result<fs::File> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)?;
-    file.write_all(bytes)?;
-    Ok(file)
-}
-
 fn temporary(path: &Path, bytes: &[u8]) -> io::Result<(PathBuf, fs::File)> {
     let temporary = path.with_extension(format!("tmp{}", std::process::id()));
     let mut file = OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
-        .mode(0o600)
+        .mode(0o660)
         .custom_flags(libc::O_NOFOLLOW)
         .open(&temporary)?;
     file.write_all(bytes)?;
@@ -343,17 +560,6 @@ pub fn write_unsynced(path: &Path, bytes: &[u8]) -> io::Result<()> {
     fs::rename(&temporary, path)
 }
 
-pub fn prepare(staging: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(staging)?;
-    file.write_all(bytes)
-}
-
 pub fn write_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
     write_atomic(path, &serde_json::to_vec_pretty(value)?)
 }
@@ -366,6 +572,66 @@ pub fn read_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn supervisor_files_are_in_the_run_directory_once_it_exists() {
+        let store = store("run");
+        fs::create_dir_all(store.job_dir(3)).unwrap();
+        assert_eq!(store.supervised(3), store.job_dir(3));
+        store.make_run_dir(3).unwrap();
+        assert_eq!(store.supervised(3), store.job_dir(3).join(RUN));
+        assert_eq!(
+            store.log_file(3),
+            store.job_dir(3).join(RUN).join("output.log")
+        );
+    }
+
+    #[test]
+    fn a_state_root_open_to_others_is_made_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let store = store("private");
+        fs::set_permissions(&store.root, fs::Permissions::from_mode(0o755)).unwrap();
+        store.make_private().unwrap();
+        assert_eq!(fs::metadata(&store.root).unwrap().mode() & 0o777, 0o711);
+    }
+
+    #[test]
+    fn a_state_root_that_is_a_link_is_refused() {
+        let store = store("linked");
+        let link = store.root.with_extension("link");
+        let _ = fs::remove_file(&link);
+        std::os::unix::fs::symlink(&store.root, &link).unwrap();
+        assert!(Store { root: link.clone() }.make_private().is_err());
+        fs::remove_file(&link).unwrap();
+    }
+
+    #[test]
+    fn compaction_keeps_the_newest_runs_of_each_command_and_unreadable_lines() {
+        let store = store("compact");
+        let line = |key: &str, id: u64| {
+            format!(
+                "{{\"job_id\":{id},\"key\":\"{key}\",\"finished_ms\":{id},\"wall_ms\":1,\"usage\":{{\"peak_memory\":0,\"peak_pids\":0,\"cpu_ms\":0,\"throttled_ms\":0,\"written\":0}},\"stop\":null,\"memory_limit\":0,\"succeeded\":true}}"
+            )
+        };
+        let mut text = String::new();
+        for id in 1..=5 {
+            text.push_str(&line("a", id));
+            text.push('\n');
+        }
+        text.push_str("{\"from\":\"a newer version\"}\n");
+        text.push_str(&line("b", 6));
+        text.push('\n');
+        fs::write(store.history_file(), &text).unwrap();
+        store.compact_history(2).unwrap();
+        let kept = fs::read_to_string(store.history_file()).unwrap();
+        let expected: Vec<String> = vec![
+            line("a", 4),
+            line("a", 5),
+            "{\"from\":\"a newer version\"}".to_owned(),
+            line("b", 6),
+        ];
+        assert_eq!(kept.lines().collect::<Vec<_>>(), expected);
+    }
+
     fn store(name: &str) -> Store {
         let root =
             std::env::temp_dir().join(format!("job-store-test-{}-{name}", std::process::id()));
@@ -375,11 +641,12 @@ mod tests {
     #[test]
     fn ids_are_never_reused() {
         let store = store("ids");
-        let first = store.next_id().unwrap();
-        let second = store.next_id().unwrap();
+        let mut ids = Ids::following(1, None, 0);
+        let first = ids.take(&store).unwrap();
+        let second = ids.take(&store).unwrap();
         assert_eq!(second, first + 1);
-        fs::create_dir_all(store.job_dir(second + 10)).unwrap();
-        assert_eq!(store.next_id().unwrap(), second + 11);
+        let mut ids = Ids::following(second + 1, Some(second + 10), second + 4);
+        assert_eq!(ids.take(&store).unwrap(), second + 11);
     }
 
     #[test]

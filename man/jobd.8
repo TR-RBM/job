@@ -1,4 +1,4 @@
-.Dd October 5, 2026
+.Dd October 9, 2026
 .Dt JOBD 8
 .Os
 .Sh NAME
@@ -8,17 +8,24 @@
 .Nm
 .Op Fl -system
 .Op Fl -foreground
+.Op Fl -level Cm user | system | Fl -on-demand Op Fl -start-lock-fd Ar n
+.Op Fl -ready-fd Ar n
+.Op Fl -listen-fd Ar n
 .Sh DESCRIPTION
 .Nm
 is the service behind
 .Xr job 1 .
 It accepts requests on a Unix socket, keeps the records of Jobs, Queues and
-Groups, decides which waiting Job starts, and starts one supervisor process
+Groups, admits waiting Jobs by the rules of their Queues and Groups,
+and starts one supervisor process
 for each running Job.
 It runs in the foreground, writes its log to standard error and never
 detaches; a service manager such as
 .Xr systemd 1
-or runit starts and restarts it.
+or runit starts and restarts it, or, at level 1, the first
+.Xr job 1
+command that finds no service starts it and it ends when idle; see
+.Sx SERVICE LEVELS .
 .Pp
 .Nm
 is the same program as
@@ -27,7 +34,7 @@ installed under a second name.
 Every Job runs as the Unix user that runs
 .Nm .
 The service never changes to another user.
-.Bl -tag -width "--foreground"
+.Bl -tag -width "--listen-fd n"
 .It Fl -system
 Use the system locations in
 .Sx FILES
@@ -38,7 +45,194 @@ to 1 has the same effect and also selects the system service for a client.
 .It Fl -foreground
 Accepted for service scripts.
 The foreground is the only mode.
+.It Fl -level Cm user | system
+Name the level the service runs at, for
+.Cm job host ,
+.Cm job doctor
+and the metrics: 2 for a user service, 3 for a system service.
+The shipped definitions for service managers pass it.
+A service started without it is reported as started directly; either way
+it never ends when idle.
+.It Fl -on-demand
+Run at level 1: end when idle, see
+.Sx SERVICE LEVELS .
+A client or a supervisor passes it together with the socket, a readiness
+descriptor and the start lock; the socket unit
+.Pa jobd-on-demand.service
+passes it alone.
+.It Fl -start-lock-fd Ar n
+The open descriptor of
+.Pa start.lock
+that the starter holds, inherited so that the service holds the lock until
+it answers.
+Only with
+.Fl -on-demand .
+.It Fl -ready-fd Ar n
+Write
+.Li READY=1
+and a newline to the open descriptor
+.Ar n ,
+and close it, once the socket answers and every unfinished Job has been
+read.
+A start that fails closes the descriptor without writing to it; the reason
+is in the log.
+This is the readiness protocol of s6 and dinit.
+.It Fl -listen-fd Ar n
+Serve the listening Unix stream socket on the open descriptor
+.Ar n
+instead of binding one, as with
+.Ev LISTEN_FDS .
 .El
+.Sh SERVICE LEVELS
+A client is at level 1 when it finds no configuration file, as on a fresh
+installation, or when
+.Cm level
+under
+.Cm [service]
+in
+.Xr job.conf 5
+is
+.Cm on-demand ;
+a configuration file without
+.Cm level
+means a managed service, and a client of the system service never starts
+one either.
+At level 1 a client that finds no service at its socket, nor at the socket
+recorded in
+.Pa service.json ,
+starts one:
+.Bl -enum
+.It
+it waits at most 15 seconds for
+.Pa start.lock
+in the state directory, longer than the drain bound below, and names the
+command that holds it when that is
+.Cm job state ;
+.It
+under the lock it tries
+.Pa daemon.lock :
+when a service holds it, it connects to that service; otherwise it releases
+it at once;
+.It
+it binds its socket, connects to it, starts
+.Nm
+.Fl -on-demand
+in a session of its own, in
+.Pa / ,
+with an environment cut down to the locations of job and the user's
+basic variables and its standard streams on
+.Pa service.log
+in the state directory, and hands it the socket, a readiness descriptor
+and its open
+.Pa start.lock ;
+.It
+it writes its request and waits up to 60 seconds for readiness.
+A start that fails is reported with the service's own error lines from
+.Pa service.log ,
+and exit status 125.
+.El
+.Pp
+The first start prints one line on standard error, never under
+.Fl -json .
+A client inside a running Job of the same state directory never starts the
+service: it waits up to 15 seconds for one and then says the service is
+gone.
+A client that is PID 1 of its PID namespace, as in a container started
+without an init, refuses to start one, because the service would end with
+it.
+Completion never starts the service.
+.Pp
+Every start of
+.Nm ,
+by a person, a service manager or a client, takes
+.Pa start.lock
+before it touches a socket and releases it once it answers, and it binds or
+receives its socket and writes
+.Pa service.json
+before it reads the store, so connections made while it starts wait.
+Two starts at once therefore never run two services on one state directory,
+whatever their
+.Ev XDG_RUNTIME_DIR .
+.Pp
+A service started with
+.Fl -on-demand
+ends when, for the idle period
+.Pf ( Cm idle
+under
+.Cm [service] ,
+30 seconds by default), no Job waits for anything but a paused Queue or
+Group, none starts, runs, is suspended or stops, no cancellation, removal or
+resource update is pending, and no client is connected; a client-interface
+subscription is a connection.
+Held Jobs do not keep it.
+To end it takes
+.Pa start.lock
+without waiting, removes its socket, accepts what waits in its backlog and
+gives each connection 2 seconds, the drain bound, to send its request; when
+anything arrived it binds a new socket and stays.
+Otherwise it ends the Queues' shared network holders, writes
+.Pa unfinished.json ,
+removes
+.Pa service.json
+and exits with 0.
+A connection closed without an answer means the service did not act on it,
+except after a crash: a level 1 client repeats a request that only reads,
+or a submission, which it gives an idempotency key of its own, and reports
+any other request that changes something as possibly carried out.
+.Pp
+Nobody restarts a crashed level 1 service by default.
+While Jobs run, each Job's supervisor watches the process
+.Pa service.json
+names; when it has ended and
+.Pa service.json
+is still there, the supervisor starts the program recorded there, as that
+path is now, outside its own process tree and in a session of its own,
+retrying after 1 second and then twice as long each time up to 60 seconds,
+and records every failure in the Job's result.
+Jobs that were waiting, with none running, when a level 1 service crashed
+wait until a client starts it again.
+.Pp
+.Dv SIGTERM ,
+.Dv SIGINT
+and
+.Cm job service stop
+stop the service on purpose and remove
+.Pa service.json ;
+supervisors then leave it stopped, and running Jobs go on without time
+limits or watching until a client starts the service again.
+.Cm job service stop
+names those Jobs, and
+.Cm job doctor
+names them while no service runs.
+.Pp
+A level 1 service refuses to start with
+.Cm listen
+under
+.Cm [metrics]
+or
+.Cm group
+under
+.Cm [socket] ,
+which need a service that keeps running.
+It lives in its starter's cgroup and watches processes instead of enforcing
+limits, unless
+.Cm root
+under
+.Cm [cgroup]
+names a delegated cgroup prepared for it.
+A login manager that ends a session's processes at logout ends it too.
+.Pp
+On a host with systemd,
+.Pa jobd-on-demand.socket
+and
+.Pa jobd-on-demand.service
+for the user manager give the same behaviour with the manager holding the
+socket; they are installed and not enabled.
+A service started with
+.Fl -level
+or by hand never ends when idle; on a host whose clients are at level 1 the
+configuration should name the managed level, or clients start a service
+whenever the managed one is down.
 .Sh USER AND SYSTEM SERVICE
 A user service belongs to one login account.
 It keeps its files below that account's home directory, and its socket is
@@ -74,7 +268,43 @@ The cgroup the service manages, see
 Defaults of a user service.
 .It Ev LC_ALL , LC_MESSAGES , LANG
 Language of messages; German is selected by a value beginning with de.
+.It Ev NOTIFY_SOCKET
+A datagram socket, a path or an abstract name beginning with @, to which
+the service sends
+.Li STATUS=
+while it reads its records,
+.Li READY=1
+with
+.Li MAINPID=
+once it answers, and
+.Li STOPPING=1
+when it begins to stop, as systemd's
+.Cm Type=notify
+expects.
+.It Ev LISTEN_FDS , LISTEN_PID , LISTEN_FDNAMES
+A listening socket passed by a service manager, used only when
+.Ev LISTEN_PID
+names this process.
+With one descriptor it is descriptor 3; with several, the one named
+.Li job
+in
+.Ev LISTEN_FDNAMES ,
+and the others are closed.
+The descriptor must be a listening Unix stream socket bound to a path whose
+directory belongs to the service user; the service then gives the directory
+and the socket the modes of
+.Sx ACCESS ,
+as for a socket it binds.
 .El
+.Pp
+The service removes
+.Ev NOTIFY_SOCKET ,
+.Ev LISTEN_FDS ,
+.Ev LISTEN_PID
+and
+.Ev LISTEN_FDNAMES
+from its environment and marks the descriptors it was given close-on-exec
+before it starts anything, so no supervisor or Job inherits them.
 .Sh FILES
 .Bl -column "Runtime socket" "$XDG_RUNTIME_DIR/job/job.sock" "/var/cache/job"
 .It Sy Purpose Ta Sy User service Ta Sy System service
@@ -99,9 +329,19 @@ The state directory holds records, retained output, the working directories of
 remote Jobs, the terminal sockets of running Jobs, the audit journal in
 .Pa audit/ ,
 the lifecycle event journal in
-.Pa events/
-and the lock
-.Pa daemon.lock .
+.Pa events/ ,
+the locks
+.Pa daemon.lock
+and
+.Pa start.lock ,
+.Pa service.json ,
+which names the running service's socket, process, binary and level, the
+log of a service started on demand in
+.Pa service.log
+.Pq and one older Pa service.log.1 ,
+and after a clean stop
+.Pa unfinished.json ,
+the index of the Jobs that had not ended.
 It is created with mode 0700.
 When a socket group is configured, terminal sockets are placed in
 .Pa terminals/
@@ -253,7 +493,7 @@ in the
 .Cm [cgroup]
 table of
 .Xr job.conf 5
-decides whether that is allowed.
+sets whether that is allowed.
 With
 .Cm required = true
 the service refuses to start without a usable delegated cgroup and names what
@@ -289,11 +529,38 @@ each, the effective
 and the service's own resource limits.
 Limits that cannot be read are reported as not discoverable.
 .Sh SIGNALS AND RESTART
-.Dv SIGTERM ,
-.Dv SIGINT
+.Dv SIGTERM
 and
-.Dv SIGKILL
-end the service at once.
+.Dv SIGINT
+stop the service cleanly: it stops accepting, removes the socket it bound,
+answers every request it has read within 5 seconds, flushes the audit and
+event journals, writes
+.Pa unfinished.json ,
+keeps only the ten newest runs of each command in the estimate history,
+and exits with 0.
+A request read after those 5 seconds is closed without an answer.
+A second
+.Dv SIGTERM
+or
+.Dv SIGINT ,
+during a stop or during a start that has not yet answered, ends the
+service at once with 128 plus the signal's number, 143 or 130, without
+flushing anything or writing
+.Pa unfinished.json ;
+its last log line says so and carries no time, because it is written from
+the signal handler.
+No Job is cancelled, signalled or suspended by a stop.
+A socket received from a service manager is not removed; connections made
+while the service is down wait in its backlog for the next start.
+.Pp
+.Dv SIGHUP
+does what
+.Cm job config reload
+does, with the same refusals, and the log says whether the configuration was
+reloaded.
+.Pp
+.Dv SIGKILL ,
+a crash or a loss of power end the service at once.
 It holds no state that is not already on disk.
 Supervisors are separate processes in their own sessions and keep running.
 A service that starts again takes the lock, reads the records, finds the
@@ -301,7 +568,31 @@ supervisors that still run by their process handles and boot identity, and
 collects the results of those that ended meanwhile.
 A reboot ends every supervisor; such attempts are recorded as lost.
 .Pp
-A service manager decides what a stop does to the other processes.
+After a clean stop or a migration the next start reads only the records that
+.Pa unfinished.json
+names, removes the file before anything changes, and reads the records of
+ended Jobs in the background once it answers.
+The listing, counting and subscription requests of the client interface,
+.Cm job host ,
+.Cm job metrics
+and
+.Cm job queue show
+wait until that is done.
+A record found then that has not ended is adopted, and a record that cannot
+be read is named in the log and left out.
+Requests that name one Job read its record as before.
+The file is trusted only when the audit and event journals and
+.Pa next-id
+are as the clean stop left them; after any other end, or when another
+version changed the state in between, the start reads every record, and its
+start line says why.
+A record that cannot be read stops a start that reads every record, with
+status 78, naming the Job and the file, because it may belong to a running
+Job; after a clean stop it is only named in the log.
+.Cm job state validate
+still reads every record.
+.Pp
+What a stop does to the other processes depends on the service manager.
 The supplied systemd units set
 .Cm KillMode=process ,
 so a stop or restart ends the service only, and
@@ -311,13 +602,21 @@ Stopping the unit therefore does not stop Jobs; cancel them first with
 .Xr job 1 .
 The runit example behaves the same way.
 .Pp
-There is no reload signal.
 .Cm job config reload
-rereads the configuration while no Job is active or waiting.
+and
+.Dv SIGHUP
+reread the configuration while no Job is active or waiting.
 The service profile, the socket group and the cgroup root change only by a
 restart.
 .Sh LOGGING
 The service writes one line per event to standard error.
+Each line begins with the time in UTC to the millisecond, as in
+.Li 2026-10-08T14:29:17.281Z ,
+and a level,
+.Li info ,
+.Li warning
+or
+.Li error .
 Under systemd this goes to the journal; under runit to the service's log
 script.
 The output of Jobs is not part of this log: it is kept in the state
@@ -367,10 +666,52 @@ Clients of an earlier version do not find a socket bound in a runtime
 directory; replace them together with the service.
 .Sh EXIT STATUS
 .Nm
-runs until it is ended.
-It exits with 125 when it cannot start, after naming the reason on standard
+runs until it is stopped, and names the reason for any other end on standard
 error.
+.Bl -tag -width Ds
+.It 0
+Stopped by
+.Dv SIGTERM
+or
+.Dv SIGINT .
+.It 2
+Wrong options.
+Starting again does not help.
+.It 70
+A thread of the service panicked; the service ended rather than go on without
+it.
+Starting again is safe.
+.It 75
+Another service holds the runtime directory.
+Starting again succeeds only after it has ended.
+.It 78
+The configuration, the state directory or a descriptor handed to the service
+cannot be used by this version.
+Starting again does not help until it is corrected.
+.It 125
+Another service holds the state directory, which may be a service started
+on demand that ends when idle, or any other failure, for example of the file
+system.
+Starting again may succeed.
+.It 130 , 143
+A second
+.Dv SIGINT
+or
+.Dv SIGTERM
+ended the service during a stop or a start; nothing was flushed and the
+next start reads every record.
+Starting again is safe.
+.El
+.Pp
+A service manager should not restart after 2, 75 or 78, and should restart
+after 70 and 125 with a growing delay.
 .Sh EXAMPLES
+Let the first command start the service, and stop it on purpose:
+.Bd -literal -offset indent
+job run -- make
+job service stop
+.Ed
+.Pp
 Run a user service in a terminal:
 .Bd -literal -offset indent
 jobd
@@ -380,6 +721,7 @@ Enable the supplied units:
 .Bd -literal -offset indent
 systemctl --user enable --now jobd
 systemctl enable --now jobd
+systemctl --user enable --now jobd-on-demand.socket
 .Ed
 .Pp
 Check a host before or after starting the service:

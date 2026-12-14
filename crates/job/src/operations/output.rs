@@ -60,8 +60,8 @@ pub enum Feed {
     Served(Served),
 }
 
-fn state_readable(store: &Store) -> bool {
-    std::ffi::CString::new(store.root.join("jobs").as_os_str().as_encoded_bytes())
+fn state_readable(store: &Store, id: u64) -> bool {
+    std::ffi::CString::new(store.job_dir(id).as_os_str().as_encoded_bytes())
         .is_ok_and(|path| unsafe { libc::access(path.as_ptr(), libc::R_OK | libc::X_OK) } == 0)
 }
 
@@ -190,7 +190,7 @@ impl Served {
 impl Feed {
     pub fn open(id: u64, attempt: Option<u64>, follow: bool) -> Result<Self, String> {
         let store = store()?;
-        if !state_readable(&store) {
+        if !state_readable(&store, id) {
             return Served::open(id, attempt, follow).map(Self::Served);
         }
         let mut reader = Reader::open(&store, id, attempt).map_err(|error| error.to_string())?;
@@ -366,6 +366,14 @@ fn selected(store: &Store, id: u64, attempt: Option<u64>) -> Result<crate::model
     }
 }
 
+pub fn job_of(request: &Request) -> Option<u64> {
+    match request {
+        Request::Versioned { request, .. } => job_of(request),
+        Request::Output { id, .. } | Request::LogQuery { id, .. } => Some(*id),
+        _ => None,
+    }
+}
+
 pub fn wanted(request: &Request) -> bool {
     match request {
         Request::Versioned { request, .. } => wanted(request),
@@ -404,7 +412,7 @@ pub fn log_command(rest: &[String]) -> Result<ExitCode, String> {
     } else {
         (None, &rest[1..])
     };
-    let text = if state_readable(&store) {
+    let text = if state_readable(&store, id) {
         crate::query::run(&selected(&store, id, attempt)?, query)?
     } else {
         let mut stream = connect(&Request::LogQuery {

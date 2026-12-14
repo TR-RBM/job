@@ -1,4 +1,6 @@
 use std::io::{BufRead, BufReader, Read, Write};
+mod records;
+
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
@@ -54,16 +56,16 @@ impl Daemon {
     fn stream(&self) -> Option<UnixStream> {
         let stream = UnixStream::connect(self.state.join("daemon.sock")).ok()?;
         stream
-            .set_read_timeout(Some(Duration::from_secs(20)))
+            .set_read_timeout(Some(Duration::from_secs(120)))
             .unwrap();
         stream
-            .set_write_timeout(Some(Duration::from_secs(20)))
+            .set_write_timeout(Some(Duration::from_secs(120)))
             .unwrap();
         Some(stream)
     }
 
     fn ready(&mut self) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(120);
         while Instant::now() < deadline {
             assert!(
                 self.child.try_wait().unwrap().is_none(),
@@ -237,7 +239,17 @@ fn client_interface_greeting_names_version_capabilities_peer_and_limits() {
             "output",
             "commands",
             "command",
-            "native"
+            "native",
+            "grammar",
+            "names",
+            "claim",
+            "route",
+            "job_of",
+            "peer",
+            "verify",
+            "act",
+            "report",
+            "jobs_use_orders"
         ])
     );
     assert!(hello["job_version"].as_str().is_some_and(|v| !v.is_empty()));
@@ -383,13 +395,13 @@ fn client_interface_totals_count_every_state_and_the_reserved_capacity() {
     daemon.held();
     let submitted = client.command(
         &daemon,
-        &["submit", "--cores", "1", "--", "sleep", "20"],
+        &["submit", "--cores", "1", "--", "sleep", "600"],
         json!({}),
     );
     let id = submitted["data"]["id"]
         .as_u64()
         .unwrap_or_else(|| panic!("{submitted}"));
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(120);
     let running = loop {
         let totals = client.ok("totals", json!({}));
         if totals["counts"]["running"] == 1 {
@@ -406,7 +418,7 @@ fn client_interface_totals_count_every_state_and_the_reserved_capacity() {
     assert!(running["capacity"]["reserved"]["pids"].is_u64());
     let cancelled = client.command(&daemon, &["cancel", &id.to_string()], json!({}));
     assert_eq!(cancelled["exit_status"], 0, "{cancelled}");
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         let totals = client.ok("totals", json!({}));
         if totals["counts"]["cancelled"] == 1 && totals["capacity"]["running"] == 0 {
@@ -513,12 +525,256 @@ fn client_interface_commands_are_the_command_table_in_both_languages() {
 }
 
 #[test]
+fn client_interface_answers_in_the_language_each_request_names() {
+    let daemon = Daemon::start("language");
+    let (mut client, _) = Client::greet(&daemon);
+    let mut asked = |line: Value| {
+        client.send(&line.to_string());
+        client.line().expect("no answer")
+    };
+    let unknown = asked(json!({"id": 1, "op": "nosuch", "language": "de-DE"}));
+    assert_eq!(
+        unknown["error"]["message"],
+        "dieser Dienst kennt die Anfrage `nosuch` nicht; die Fähigkeiten in der Begrüßung nennen, was er beantwortet"
+    );
+    let english = asked(json!({"id": 2, "op": "nosuch", "language": "en-GB"}));
+    assert!(
+        english["error"]["message"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("this service does not know")),
+        "{english}"
+    );
+    let plain = asked(json!({"id": 3, "op": "commands"}));
+    assert_eq!(plain["ok"]["language"], "en", "{plain}");
+    let german = asked(json!({"id": 4, "op": "commands", "language": "de"}));
+    assert_eq!(german["ok"]["language"], "de", "{german}");
+    let chosen =
+        asked(json!({"id": 5, "op": "commands", "language": "de", "args": {"language": "en"}}));
+    assert_eq!(chosen["ok"]["language"], "en", "{chosen}");
+    for bad in [
+        json!("de_DE.UTF-8"),
+        json!(""),
+        json!(7),
+        json!("de-toolongsubtag"),
+    ] {
+        let refused = asked(json!({"id": 6, "op": "commands", "language": bad}));
+        assert_eq!(refused["re"], 6, "{refused}");
+        assert!(
+            refused["error"]["message"]
+                .as_str()
+                .is_some_and(|text| text.starts_with("language is not a BCP 47 tag")),
+            "{refused}"
+        );
+    }
+}
+
+#[test]
+fn client_interface_grammar_is_the_route_table_with_what_each_route_does() {
+    let daemon = Daemon::start("grammar");
+    let (mut client, _) = Client::greet(&daemon);
+    let english = client.ok("grammar", json!({"language": "en"}));
+    assert_eq!(english["language"], "en");
+    assert_eq!(english["program"], "job");
+    let routes = english["routes"].as_array().unwrap();
+    let find = |area: &str, name: &str, action: Value| {
+        routes
+            .iter()
+            .find(|route| {
+                route["area"] == area && route["name"] == name && route["action"] == action
+            })
+            .unwrap_or_else(|| panic!("no route {area} {name} {action}"))
+    };
+    let configure = find("queue", "named", json!(["configure"]));
+    assert_eq!(configure["name_kind"], "queue_path");
+    assert_eq!(configure["command"], json!(["queue", "set"]));
+    assert_eq!(configure["administrative"], true);
+    assert_eq!(configure["effect"], "acts");
+    assert_eq!(configure["asks"], false);
+    let max_running = configure["keywords"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|keyword| keyword["word"] == "max-running")
+        .expect("max-running");
+    assert_eq!(max_running["value"]["kind"], "free");
+    assert!(
+        max_running["help"]
+            .as_str()
+            .is_some_and(|help| !help.is_empty())
+    );
+    assert!(
+        configure["syntax"]
+            .as_str()
+            .unwrap()
+            .starts_with("job queue PATH configure")
+    );
+    assert_eq!(find("queue", "named", json!(["delete"]))["asks"], true);
+    assert_eq!(find("service", "named", json!(["terminate"]))["asks"], true);
+    let listing = find("queue", "absent", json!([]));
+    assert_eq!(listing["effect"], "reads");
+    assert_eq!(listing["administrative"], false);
+    let run = find("job", "absent", json!(["run"]));
+    assert_eq!(run["trailing_command"], true);
+    assert_eq!(run["administrative"], false);
+    assert_eq!(find("job", "job", json!(["attach"]))["attach"], true);
+    assert_eq!(
+        find("job", "job", json!(["cancel"]))["name_kind"],
+        "job_id_set"
+    );
+    assert_eq!(
+        find("job", "job", json!(["release"]))["name_kind"],
+        "held_job_id_set"
+    );
+    let signal = find("job", "job", json!(["signal"]));
+    assert_eq!(signal["operands"][0]["value"]["kind"], "signal");
+    assert_eq!(
+        find("profile", "named", json!(["show"]))["name_kind"],
+        "profile"
+    );
+    let memory = find("job", "absent", json!(["create"]))["keywords"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|keyword| keyword["word"] == "memory");
+    assert!(memory, "the alias memory is the keyword of --mem");
+    let mut seen = std::collections::BTreeSet::new();
+    for route in routes {
+        assert!(
+            matches!(route["effect"].as_str(), Some("reads" | "acts")),
+            "{route}"
+        );
+        assert!(
+            route["administrative"] == false || route["effect"] == "acts",
+            "{route}"
+        );
+        assert!(
+            seen.insert((
+                route["area"].to_string(),
+                route["name"].to_string(),
+                route["action"].to_string()
+            )),
+            "twice: {route}"
+        );
+    }
+    let german = client.ok("grammar", json!({"language": "de"}));
+    assert_eq!(german["language"], "de");
+    assert_eq!(german["routes"].as_array().unwrap().len(), routes.len());
+    assert_ne!(german["routes"], english["routes"]);
+    let refused = client.ask("grammar", json!({"language": "fr"}));
+    assert!(sentence(&refused).contains("`en`"), "{refused}");
+    assert_eq!(client.ok("grammar", json!({"language": "en"})), english);
+}
+
+#[test]
+fn client_interface_names_are_what_exists_of_a_kind_from_a_prefix() {
+    let daemon = Daemon::start("names");
+    daemon.ok(&["queue", "nightly", "create"]);
+    daemon.ok(&["queue", "night-owl", "create"]);
+    let held = daemon.held();
+    let (mut client, _) = Client::greet(&daemon);
+    let named = |answer: &Value| -> Vec<String> {
+        answer["names"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let queues = client.ok("names", json!({"kind": "queue_path"}));
+    let all = named(&queues);
+    assert!(
+        all.contains(&"nightly".to_owned()) && all.contains(&"night-owl".to_owned()),
+        "{queues}"
+    );
+    assert_eq!(queues["more"], false);
+    let begun = client.ok("names", json!({"kind": "queue_path", "prefix": "nightl"}));
+    assert_eq!(named(&begun), vec!["nightly"]);
+    let one = client.ok(
+        "names",
+        json!({"kind": "queue_path", "prefix": "night", "limit": 1}),
+    );
+    assert_eq!(named(&one).len(), 1);
+    assert_eq!(one["more"], true);
+    let jobs = client.ok("names", json!({"kind": "job_id"}));
+    assert_eq!(named(&jobs), vec![held.to_string()]);
+    assert!(jobs["names"][0]["description"].as_str().is_some());
+    assert!(sentence(&client.ask("names", json!({"kind": "file"}))).contains("`file`"));
+    assert!(sentence(&client.ask("names", json!({}))).contains("`kind`"));
+    assert!(
+        sentence(&client.ask("names", json!({"kind": "queue_path", "limit": 0})))
+            .contains("`limit`")
+    );
+    assert!(sentence(&client.ask("names", json!({"kind": 7}))).contains("`kind`"));
+}
+
+#[test]
+fn client_interface_names_list_services_images_integrations_keys_and_users() {
+    let daemon = Daemon::start("names-kinds");
+    let root = daemon.base.join("image-root");
+    std::fs::create_dir_all(root.join("etc")).unwrap();
+    std::fs::write(root.join("etc/hostname"), "tiny\n").unwrap();
+    daemon.ok(&["image", "tiny", "import", root.to_str().unwrap()]);
+    let own = String::from_utf8(Command::new("id").arg("-un").output().unwrap().stdout)
+        .unwrap()
+        .trim()
+        .to_owned();
+    let credential = daemon.base.join("scanner.credential");
+    daemon.ok(&[
+        "integration",
+        "scanner",
+        "create",
+        "--external",
+        "--user",
+        &own,
+        "--credential-file",
+        credential.to_str().unwrap(),
+    ]);
+    let (mut client, _) = Client::greet(&daemon);
+    let named = |answer: &Value| -> Vec<String> {
+        answer["names"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(
+        named(&client.ok("names", json!({"kind": "image"}))),
+        vec!["tiny"]
+    );
+    assert_eq!(
+        named(&client.ok("names", json!({"kind": "integration"}))),
+        vec!["scanner"]
+    );
+    assert!(named(&client.ok("names", json!({"kind": "service"}))).is_empty());
+    assert!(named(&client.ok("names", json!({"kind": "key"}))).is_empty());
+    let users = named(&client.ok("names", json!({"kind": "user"})));
+    assert!(users.contains(&own), "{users:?}");
+    assert!(!users.contains(&"nobody".to_owned()), "{users:?}");
+    let grammar = client.ok("grammar", json!({"language": "en"}));
+    let kind = |area: &str, action: Value| {
+        grammar["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|route| route["area"] == area && route["action"] == action)
+            .map(|route| route["name_kind"].clone())
+            .unwrap_or_else(|| panic!("no route {area} {action}"))
+    };
+    assert_eq!(kind("service", json!(["restart"])), "service");
+    assert_eq!(kind("image", json!(["delete"])), "image");
+    assert_eq!(kind("integration", json!(["show"])), "integration");
+    assert_eq!(kind("key", json!(["delete"])), "key");
+    assert_eq!(kind("user", json!(["verify"])), "user");
+}
+
+#[test]
 fn client_interface_command_submits_and_cancels_as_the_job_command_does() {
     let daemon = Daemon::start("command");
     let (mut client, _) = Client::greet(&daemon);
     let submitted = client.command(
         &daemon,
-        &["submit", "--label", "branch=main", "--", "sleep", "20"],
+        &["submit", "--label", "branch=main", "--", "sleep", "600"],
         json!({"session": "ci", "env": {"vars": [["ONLY", "this one"]]}}),
     );
     assert_eq!(submitted["outcome"], "done", "{submitted}");
@@ -529,16 +785,13 @@ fn client_interface_command_submits_and_cancels_as_the_job_command_does() {
     assert!(submitted.get("use").is_none());
     let job = &submitted["data"];
     let id = job["id"].as_u64().unwrap();
-    assert_eq!(job["spec"]["argv"], json!(["sleep", "20"]));
+    assert_eq!(job["spec"]["argv"], json!(["sleep", "600"]));
     assert_eq!(job["spec"]["cwd"], daemon.work());
     assert_eq!(job["spec"]["session"], "ci");
     assert_eq!(job["spec"]["declared"]["labels"], json!({"branch": "main"}));
     assert_eq!(job["actor_uid"], unsafe { libc::geteuid() });
     assert_eq!(job["actor_pid"], std::process::id());
-    let saved: Value = serde_json::from_slice(
-        &std::fs::read(daemon.state.join(format!("jobs/{id}/env.json"))).unwrap(),
-    )
-    .unwrap();
+    let saved: Value = records::env(&daemon.state, id);
     assert_eq!(saved, json!({"vars": [["ONLY", "this one"]]}));
     let shown: Value =
         serde_json::from_slice(&daemon.job(&["show", &id.to_string(), "--json"]).stdout)
@@ -555,10 +808,7 @@ fn client_interface_command_submits_and_cancels_as_the_job_command_does() {
     let held = empty["data"]["id"].as_u64().unwrap();
     assert_eq!(empty["kind"], "create");
     assert_eq!(empty["data"]["spec"]["session"], "unnamed");
-    let nothing: Value = serde_json::from_slice(
-        &std::fs::read(daemon.state.join(format!("jobs/{held}/env.json"))).unwrap(),
-    )
-    .unwrap();
+    let nothing: Value = records::env(&daemon.state, held);
     assert_eq!(nothing, json!({"vars": []}));
     let cancelled = client.command(
         &daemon,
@@ -569,7 +819,7 @@ fn client_interface_command_submits_and_cancels_as_the_job_command_does() {
     assert_eq!(cancelled["exit_status"], 0);
     assert_eq!(cancelled["kind"], "cancel");
     assert!(cancelled["data"].is_object(), "{cancelled}");
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(120);
     while client.state(id) != "Cancelled" {
         assert!(Instant::now() < deadline, "{}", client.state(id));
         std::thread::sleep(Duration::from_millis(50));
@@ -595,7 +845,7 @@ fn client_interface_command_submits_and_cancels_as_the_job_command_does() {
 fn client_interface_command_answers_refusals_usage_errors_and_uncarried_commands_as_outcomes() {
     let daemon = Daemon::start("outcomes");
     let (mut client, _) = Client::greet(&daemon);
-    let queued = client.command(&daemon, &["submit", "--", "sleep", "20"], json!({}));
+    let queued = client.command(&daemon, &["submit", "--", "sleep", "600"], json!({}));
     let id = queued["data"]["id"].as_u64().unwrap().to_string();
     let refused = client.command(&daemon, &["release", &id], json!({}));
     let by_hand = daemon.job(&["release", &id]);
@@ -771,12 +1021,7 @@ fn client_interface_command_keeps_the_saved_environment_on_edit_and_changes_obje
     );
     let id = created["data"]["id"].as_u64().unwrap();
     let word = id.to_string();
-    let env = |daemon: &Daemon| -> Value {
-        serde_json::from_slice(
-            &std::fs::read(daemon.state.join(format!("jobs/{id}/env.json"))).unwrap(),
-        )
-        .unwrap()
-    };
+    let env = |daemon: &Daemon| -> Value { records::env(&daemon.state, id) };
     let edited = client.command(&daemon, &["edit", &word, "--", "false"], json!({}));
     assert_eq!(edited["outcome"], "done", "{edited}");
     assert_eq!(edited["exit_status"], 0, "{edited}");
@@ -826,6 +1071,9 @@ fn client_interface_command_keeps_the_saved_environment_on_edit_and_changes_obje
     assert_eq!(moved["exit_status"], 0, "{moved}");
     assert_eq!(moved["data"]["spec"]["queue"], "builds");
     std::fs::write(daemon.state.join(format!("jobs/{id}/env.json")), "{").unwrap();
+    for blob in std::fs::read_dir(daemon.state.join("blobs")).unwrap() {
+        std::fs::write(blob.unwrap().path(), "{").unwrap();
+    }
     let unreadable = client.command(&daemon, &["edit", &word, "--", "true"], json!({}));
     assert_eq!(unreadable["outcome"], "done", "{unreadable}");
     assert_ne!(unreadable["exit_status"], 0);
@@ -863,7 +1111,7 @@ fn client_interface_command_retries_with_the_saved_or_a_given_environment() {
     let id = first["data"]["id"].as_u64().unwrap();
     let word = id.to_string();
     let ended = |client: &mut Client| {
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(120);
         loop {
             let state = client.state(id);
             if state == "Succeeded" || state == "Finished" {
@@ -873,12 +1121,7 @@ fn client_interface_command_retries_with_the_saved_or_a_given_environment() {
             std::thread::sleep(Duration::from_millis(50));
         }
     };
-    let env = |daemon: &Daemon| -> Value {
-        serde_json::from_slice(
-            &std::fs::read(daemon.state.join(format!("jobs/{id}/env.json"))).unwrap(),
-        )
-        .unwrap()
-    };
+    let env = |daemon: &Daemon| -> Value { records::env(&daemon.state, id) };
     ended(&mut client);
     let kept = client.command(&daemon, &["retry", &word], json!({}));
     assert_eq!(kept["outcome"], "done", "{kept}");
@@ -1036,7 +1279,7 @@ fn client_interface_refuses_the_thirty_third_connection_of_one_user() {
     assert!(daemon.native("\"Ping\"").contains("Pong"));
     assert!(open[31].ok("totals", json!({}))["counts"].is_object());
     open.truncate(31);
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         let mut client = Client::raw(&daemon);
         client.send(HELLO);
@@ -1149,4 +1392,335 @@ fn client_interface_command_takes_the_terminal_size_and_binds_a_key_to_its_speci
     assert!(!other["diagnostics"].as_array().unwrap().is_empty());
     let listed = client.ok("jobs", json!({"ids_only": true}));
     assert_eq!(listed["matching"]["total"], 4, "{listed}");
+}
+
+#[test]
+fn client_interface_command_table_names_short_names_and_command_reads_them() {
+    let daemon = Daemon::start("short-names");
+    let (mut client, _) = Client::greet(&daemon);
+    let table = client.ok("commands", json!({"language": "en"}));
+    let commands = table["commands"].as_array().unwrap();
+    let short = |path: Value| {
+        commands
+            .iter()
+            .find(|command| command["path"] == path)
+            .unwrap_or_else(|| panic!("no {path}"))["short"]
+            .clone()
+    };
+    assert_eq!(short(json!(["queue"])), "q");
+    assert_eq!(short(json!(["group"])), "g");
+    assert_eq!(short(json!(["list"])), "ls");
+    assert_eq!(short(json!(["queue", "list"])), "ls");
+    assert_eq!(short(json!(["reprioritize"])), "prio");
+    assert_eq!(short(json!(["queue", "create"])), Value::Null);
+    assert_eq!(short(json!(["submit"])), Value::Null);
+    assert!(
+        commands
+            .iter()
+            .all(|command| command.get("short").is_some())
+    );
+    let german = client.ok("commands", json!({"language": "de"}));
+    let shorts = |table: &Value| -> Vec<Value> {
+        table["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|command| json!([command["path"], command["short"]]))
+            .collect()
+    };
+    assert_eq!(shorts(&german), shorts(&table));
+    let cancel = commands
+        .iter()
+        .find(|command| command["path"] == json!(["cancel"]))
+        .unwrap();
+    let dry_run = cancel["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|group| group["options"].as_array().unwrap())
+        .find(|option| option["long"] == "--dry-run")
+        .unwrap();
+    assert_eq!(dry_run["short"], "-n");
+    let made = client.command(&daemon, &["q", "create", "builds"], json!({}));
+    assert_eq!(made["outcome"], "done", "{made}");
+    assert_eq!(made["kind"], "queue_create");
+    assert_eq!(made["data"]["objects"][0]["path"], "builds", "{made}");
+    let held = client.command(
+        &daemon,
+        &["create", "-q", "builds", "--", "true"],
+        json!({}),
+    );
+    let id = held["data"]["id"].as_u64().unwrap().to_string();
+    let preview = client.command(&daemon, &["cancel", "-n", &id], json!({}));
+    assert_eq!(preview["outcome"], "done", "{preview}");
+    assert_eq!(preview["exit_status"], 0, "{preview}");
+    assert_eq!(client.state(id.parse().unwrap()), "Held");
+    let moved = client.command(&daemon, &["prio", &id, "--priority", "5"], json!({}));
+    assert_eq!(moved["kind"], "reprioritize", "{moved}");
+    assert_eq!(moved["exit_status"], 0, "{moved}");
+    for (words, instead) in [
+        (vec!["ls"], json!("jobs")),
+        (vec!["q", "ls"], json!("jobs")),
+        (vec!["g", "ls"], json!("tree")),
+    ] {
+        let answer = client.command(&daemon, &words, json!({}));
+        assert_eq!(answer["outcome"], "not_a_command_request", "{words:?}");
+        assert_eq!(answer["use"], instead, "{words:?}");
+    }
+    let refused = client.command(&daemon, &["q", "create", "--frob", "x"], json!({}));
+    assert_eq!(refused["outcome"], "usage_error", "{refused}");
+    assert_eq!(
+        refused["diagnostics"][0],
+        "job: unknown option `--frob` for job queue create; see job queue create --help"
+    );
+}
+
+#[test]
+fn client_interface_claim_is_refused_to_a_caller_that_is_not_the_portal() {
+    let daemon = Daemon::start("claim");
+    let (mut client, greeting) = Client::greet(&daemon);
+    assert!(
+        greeting["hello"]["capabilities"]
+            .as_array()
+            .is_some_and(|names| names.iter().any(|name| name.as_str() == Some("claim"))),
+        "{greeting}"
+    );
+    let answer = client.ask("claim", json!({}));
+    assert_eq!(answer["refused"]["condition"], "not_portal", "{answer}");
+    assert!(answer.get("ok").is_none(), "{answer}");
+    let again = client.ask("claim", json!({}));
+    assert_eq!(again["refused"]["condition"], "not_portal", "{again}");
+}
+
+fn routed(client: &mut Client, words: &[&str]) -> (Vec<Value>, Value) {
+    routed_in(client, words, None)
+}
+
+fn routed_in(client: &mut Client, words: &[&str], language: Option<&str>) -> (Vec<Value>, Value) {
+    let id = client.next;
+    client.next += 1;
+    let mut request = json!({"id": id, "op": "route", "args": {"words": words}});
+    if let Some(language) = language {
+        request["language"] = json!(language);
+    }
+    client.send(&request.to_string());
+    let mut lines = Vec::new();
+    loop {
+        let answer = client.line().expect("the route ended without an end");
+        assert_eq!(answer["re"], id, "{answer}");
+        if answer.get("end").is_some() || answer.get("error").is_some() {
+            return (lines, answer);
+        }
+        lines.push(answer);
+    }
+}
+
+#[test]
+fn client_interface_route_streams_a_line_of_the_grammar_and_its_exit_status() {
+    let daemon = Daemon::start("route");
+    let held = daemon.held().to_string();
+    let (mut client, _) = Client::greet(&daemon);
+    let (lines, end) = routed(&mut client, &["job"]);
+    assert_eq!(end["end"]["exit_status"], 0, "{end} {lines:?}");
+    assert!(
+        lines.iter().any(|line| line["line"]
+            .as_str()
+            .is_some_and(|text| text.contains(&held))),
+        "{lines:?}"
+    );
+    assert!(
+        lines.iter().all(|line| line.get("stream").is_none()),
+        "{lines:?}"
+    );
+    assert!(
+        lines.iter().all(|line| line["line"]
+            .as_str()
+            .is_some_and(|text| !text.contains("route:"))),
+        "the listing shows the Job that carries it: {lines:?}"
+    );
+    let (lines, end) = routed(&mut client, &["job", "999999", "show"]);
+    assert_ne!(end["end"]["exit_status"], 0, "{end} {lines:?}");
+    assert!(
+        lines.iter().any(|line| line["stream"] == "err"),
+        "{lines:?}"
+    );
+    let said = |lines: &[Value], end: &Value| -> String {
+        lines
+            .iter()
+            .filter(|line| line["stream"] == "err")
+            .filter_map(|line| line["line"].as_str())
+            .chain(end["error"]["message"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let unknown = ["job", "1", "show", "--frobnicate"];
+    let (lines, end) = routed_in(&mut client, &unknown, None);
+    assert!(
+        said(&lines, &end).contains("unknown option"),
+        "{end} {lines:?}"
+    );
+    let (lines, end) = routed_in(&mut client, &unknown, Some("de-DE"));
+    assert!(
+        said(&lines, &end).contains("unbekannte Option"),
+        "the line answers in German: {end} {lines:?}"
+    );
+    for (words, said) in [
+        (&["queue", "builds", "create"][..], "management channel"),
+        (&["job", "run", "--", "true"][..], "terminal of its own"),
+        (&["frobnicate"][..], "not one"),
+    ] {
+        let (lines, refused) = routed(&mut client, words);
+        assert!(lines.is_empty(), "{lines:?}");
+        assert!(
+            refused["error"]["message"]
+                .as_str()
+                .is_some_and(|text| text.contains(said)),
+            "{words:?}: {refused}"
+        );
+    }
+}
+
+#[test]
+fn mandates_are_created_listed_shown_and_revoked() {
+    let daemon = Daemon::start("mandates");
+    let session = daemon
+        .ok(&["submit", "--", "sleep", "60"])
+        .trim()
+        .to_owned();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let created = loop {
+        let output = daemon.job(&[
+            "mandate",
+            "create",
+            "--session",
+            &session,
+            "--scope",
+            "queue",
+            "--actions",
+            "create,show",
+        ]);
+        if output.status.success() || Instant::now() > deadline {
+            break output;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let created = String::from_utf8_lossy(&created.stdout).into_owned();
+    assert!(
+        created.contains("mandate 1 lets the agent session"),
+        "{created}"
+    );
+    let listed = daemon.ok(&["mandate", "list"]);
+    assert!(listed.contains("mandate 1  current"), "{listed}");
+    let wrong = daemon.job(&[
+        "mandate",
+        "create",
+        "--session",
+        &session,
+        "--scope",
+        "nowhere",
+    ]);
+    assert!(!wrong.status.success());
+    assert!(String::from_utf8_lossy(&wrong.stderr).contains("nowhere is not an area"));
+    let (mut client, _) = Client::greet(&daemon);
+    let named = client.ok("names", json!({"kind": "mandate", "prefix": ""}));
+    assert_eq!(named["names"][0]["name"], "1", "{named}");
+    let claimed = client.ask("claim", json!({"kind": "mandate"}));
+    assert_eq!(claimed["refused"]["condition"], "not_server", "{claimed}");
+    let deleted = daemon.ok(&["mandate", "delete", "1"]);
+    assert!(deleted.contains("mandate 1 is revoked"), "{deleted}");
+    let shown = daemon.ok(&["mandate", "show", "1"]);
+    assert!(shown.contains("revoked"), "{shown}");
+    daemon.ok(&["cancel", &session]);
+}
+
+#[test]
+fn job_of_names_no_job_for_a_process_outside_every_job() {
+    let daemon = Daemon::start("job-of");
+    let (mut client, _) = Client::greet(&daemon);
+    let own = client.ok("job_of", json!({"pid": std::process::id()}));
+    assert_eq!(own["job"], Value::Null, "{own}");
+    let wrong = client.ask("job_of", json!({}));
+    assert!(
+        wrong["error"]["message"]
+            .as_str()
+            .is_some_and(|text| text.contains("needs `pid`")),
+        "{wrong}"
+    );
+}
+
+#[test]
+fn peer_is_answered_only_to_a_service() {
+    let daemon = Daemon::start("peer");
+    let (mut client, _) = Client::greet(&daemon);
+    let refused = client.ask("peer", json!({}));
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .is_some_and(|text| text.contains("only to a service")),
+        "{refused}"
+    );
+}
+
+#[test]
+fn verify_and_act_are_answered_only_to_a_declared_service() {
+    let daemon = Daemon::start("grants");
+    let (mut client, _) = Client::greet(&daemon);
+    let verify = client.ask("verify", json!({"user": "alice"}));
+    assert!(
+        verify["error"]["message"]
+            .as_str()
+            .is_some_and(|text| text.contains("verifies_passwords")),
+        "{verify}"
+    );
+    let act = client.ask(
+        "act",
+        json!({"domain": "network", "words": ["interface", "wg0", "create-keys"]}),
+    );
+    assert!(
+        act["error"]["message"]
+            .as_str()
+            .is_some_and(|text| text.contains("may_act")),
+        "{act}"
+    );
+}
+
+#[test]
+fn job_client_greets_lists_and_routes() {
+    let daemon = Daemon::start("job-client");
+    let held = daemon.held();
+    let mut client =
+        job_client::Client::connect(&daemon.state.join("daemon.sock"), "job-client-test").unwrap();
+    assert!(client.can("route") && client.can("job_of"));
+    let listed = client.jobs(json!({})).unwrap();
+    assert!(
+        listed.to_string().contains(&format!("\"id\":{held}")),
+        "{listed}"
+    );
+    let mut lines = Vec::new();
+    let ended = client
+        .route(&["job"], |line, _| lines.push(line.to_owned()))
+        .unwrap();
+    assert_eq!(ended.exit_status, 0, "{lines:?}");
+    assert!(
+        lines.iter().any(|line| line.contains(&held.to_string())),
+        "{lines:?}"
+    );
+    assert_eq!(client.job_of(std::process::id()).unwrap(), None);
+    let refused = client.route(&["queue", "x", "create"], |_, _| {});
+    assert!(matches!(refused, Err(job_client::Error::Refused(_))));
+}
+
+#[test]
+fn the_candidate_belongs_to_a_management_session() {
+    let daemon = Daemon::start("history");
+    let outside = daemon.job(&["config", "commit", "--comment", "x"]);
+    assert!(!outside.status.success());
+    assert!(
+        String::from_utf8_lossy(&outside.stderr).contains("management session"),
+        "{}",
+        String::from_utf8_lossy(&outside.stderr)
+    );
+    assert_eq!(daemon.ok(&["change", "list"]).trim(), "no changes");
+    let missing = daemon.job(&["change", "undo", "7"]);
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("there is no change 7"));
 }

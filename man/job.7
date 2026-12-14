@@ -93,7 +93,7 @@ Each attempt keeps its own specification, result and retained output.
 .Cm cancel
 asks for a managed end: a termination signal, and a kill after a deadline.
 .Cm signal
-delivers one signal to the processes of the workload and decides nothing
+delivers one signal to the processes of the workload and does nothing
 else.
 .Cm suspend
 and
@@ -120,9 +120,10 @@ collections by requested CPU time or memory time.
 .Cm job explain
 says why a Job waits.
 .Pp
-Priority orders waiting work only.
-It never preempts a running Job and never changes how the kernel divides CPU
-or I/O between running Jobs.
+Priority orders waiting work.
+It stops a running Job only when that Job was submitted with
+.Fl -preemptible ,
+and it never changes how the kernel divides CPU or I/O between running Jobs.
 .Sh RESOURCES
 Four ideas are kept apart.
 .Bl -tag -width "request"

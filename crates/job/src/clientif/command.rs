@@ -125,6 +125,13 @@ fn asked(args: &Map<String, Value>) -> Result<Asked, String> {
         .and_then(|words| serde_json::from_value(words.clone()).ok())
         .filter(|words: &Vec<String>| !words.is_empty())
         .ok_or_else(|| message("command needs words: an array with at least one string"))?;
+    if let Some(asked) = crate::grammar::question(&words) {
+        return Err(
+            message("{line} asks before it acts; add force to act without asking")
+                .replace("{line}", &asked),
+        );
+    }
+    let words = commands::spelled_out(&crate::grammar::translated(&words)?.unwrap_or(words));
     let cwd = match args.get("cwd") {
         None => None,
         Some(Value::String(path)) if path.starts_with('/') => Some(PathBuf::from(path)),

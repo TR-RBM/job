@@ -533,18 +533,21 @@ pub fn reload(
             if crate::netsecret::take(&mut link.egress).is_some()
                 && let Err(error) = store.save_link(&link)
             {
-                eprintln!(
+                crate::service::log::warning(&format!(
                     "job daemon: {}",
                     crate::netsecret::message(
                         "cannot save network {name} without its proxy password: {error}",
                         &[("name", link.name.clone()), ("error", error.to_string())],
                     )
-                );
+                ));
             }
             if alive(&link)
                 && let Err(error) = isolate_ports(&link)
             {
-                eprintln!("job daemon: {}", unisolated_message(&link.name, &error));
+                crate::service::log::warning(&format!(
+                    "job daemon: {}",
+                    unisolated_message(&link.name, &error)
+                ));
                 unisolated.insert(link.name.clone());
             }
             (link.name.clone(), link)

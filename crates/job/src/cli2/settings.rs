@@ -11,6 +11,8 @@ const CEILINGS: &[&str] = &[
     "cores_milli",
     "memory",
     "max_running",
+    "max_running_per_user",
+    "max_waiting_per_user",
     "cpu_limit_milli",
     "memory_high",
     "memory_max",

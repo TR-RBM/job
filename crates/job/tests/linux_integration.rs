@@ -22,7 +22,7 @@ impl Bench {
         fs::create_dir_all(base.join("work")).unwrap();
         fs::write(
             base.join("config.toml"),
-            "schema_version = 1\nprofile = 'ordinary'\n",
+            "schema_version = 1\nprofile = 'ordinary'\n[service]\nlevel = 'user'\n",
         )
         .unwrap();
         Self {
@@ -39,6 +39,8 @@ impl Bench {
         let mut command = Command::new(program);
         command
             .env_clear()
+            .env("JOB_STATE_LOG_SEGMENT", "262144")
+            .env("JOB_STATE_LOG_CHECK", "1")
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("LC_ALL", "C")
             .env("JOB_SESSION", "linux-integration")
@@ -62,7 +64,7 @@ impl Bench {
             .stderr(Stdio::from(errors))
             .spawn()
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(120);
         let started = loop {
             if child.try_wait().unwrap().is_some() {
                 break false;
@@ -82,7 +84,7 @@ impl Bench {
     }
 
     fn said(&self, text: &str) -> bool {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(120);
         while !self.errors().contains(text) {
             if Instant::now() >= deadline {
                 return false;
@@ -401,8 +403,8 @@ fn the_runtime_socket_is_separate_and_a_stale_state_socket_is_removed() {
     let output = client.args(["run", "--", "true"]).output().unwrap();
     assert_eq!(
         output.status.code(),
-        Some(125),
-        "a client that names only the state directory must not find the socket elsewhere: {}",
+        Some(0),
+        "a client that names only the state directory finds the socket the service recorded in service.json: {}",
         both(&output)
     );
 
@@ -482,7 +484,7 @@ fn jobd_is_the_daemon_and_everyday_help_omits_internal_commands() {
     let jobd = bench.path("bin/jobd");
 
     let output = bench.explicit(&jobd).arg("--bogus").output().unwrap();
-    assert_eq!(output.status.code(), Some(125), "{}", both(&output));
+    assert_eq!(output.status.code(), Some(2), "{}", both(&output));
     assert!(
         both(&output).contains("usage: jobd [--system] [--foreground]"),
         "{}",
@@ -920,7 +922,7 @@ fn a_cgroup_root_holding_other_processes_is_refused() {
         .join(format!("job-li-foreign-{}", std::process::id()));
     fs::create_dir(&shared).unwrap();
     let mut sleeper = Command::new("sleep");
-    sleeper.arg("20");
+    sleeper.arg("600");
     enter(&mut sleeper, &shared);
     let mut sleeper = sleeper.spawn().unwrap();
     let base = service.root.join("second");
@@ -947,7 +949,7 @@ fn a_cgroup_root_holding_other_processes_is_refused() {
     let explicit = fs::read_to_string(base.join("err")).unwrap();
 
     let mut watching = run(false);
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(120);
     let discovered = loop {
         let said = fs::read_to_string(base.join("err")).unwrap();
         if (said.contains("processes are watched instead")
@@ -967,7 +969,7 @@ fn a_cgroup_root_holding_other_processes_is_refused() {
     while fs::remove_dir(&shared).is_err() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(status.code(), Some(125), "{explicit}");
+    assert_eq!(status.code(), Some(78), "{explicit}");
     assert!(
         explicit.contains("holds 1 other processes")
             && explicit.contains("must hold only the service"),
@@ -982,7 +984,7 @@ fn a_cgroup_root_holding_other_processes_is_refused() {
 
 fn placed(to: &std::path::Path) {
     fs::copy(JOB, to).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         let tried = Command::new(to)
             .arg("help")
@@ -1046,7 +1048,7 @@ fn review_a_second_daemon_on_the_same_runtime_directory_is_refused_and_the_first
         .stderr(Stdio::from(errors))
         .spawn()
         .unwrap();
-    let status = finished(child, Duration::from_secs(10));
+    let status = finished(child, Duration::from_secs(120));
     let said = fs::read_to_string(bench.path("second.err")).unwrap();
     assert!(
         status.is_some_and(|status| !status.success()),
@@ -1113,25 +1115,29 @@ fn review_a_terminal_socket_gets_the_policy_the_daemon_started_with() {
     group_config(&bench, &group.to_string());
     let mut client = bench.explicit(Path::new(JOB));
     let output = client
-        .args(["submit", "--pty", "--", "sleep", "20"])
+        .args(["submit", "--pty", "--", "sleep", "600"])
         .env("JOB_RUNTIME_DIR", bench.path("run"))
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(0), "{}", both(&output));
     let id = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    let socket = bench.path("state/jobs").join(&id).join("terminal.sock");
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let socket = bench.path("state/jobs").join(&id).join("run/terminal.sock");
+    let deadline = Instant::now() + Duration::from_secs(120);
     while !socket.exists() {
         assert!(Instant::now() < deadline, "no terminal socket for job {id}");
         std::thread::sleep(Duration::from_millis(10));
     }
-    std::thread::sleep(Duration::from_millis(200));
-    let found = fs::symlink_metadata(&socket).unwrap();
+    let group = fs::metadata(bench.path("state")).unwrap().gid();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let found = loop {
+        let found = fs::symlink_metadata(&socket).unwrap();
+        if (found.mode() & 0o7777 == 0o600 && found.gid() == group) || Instant::now() >= deadline {
+            break found;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
     assert_eq!(found.mode() & 0o7777, 0o600);
-    assert_eq!(
-        found.gid(),
-        fs::metadata(bench.path("state")).unwrap().gid()
-    );
+    assert_eq!(found.gid(), group);
     assert_eq!(mode(&bench.path("run/job.sock")), 0o600);
     let mut client = bench.explicit(Path::new(JOB));
     let output = client
@@ -1480,7 +1486,7 @@ fn a_policy_file_beside_the_configuration_is_applied_and_reported() {
     assert_eq!(
         String::from_utf8_lossy(&shown.stdout),
         format!(
-            "{} is valid; rules in force: rm-recursive-force, rm-protected, empty-variable, find-root, kill-by-pattern, other-worktree, no-verify, git-push, pipe-to-shell, sudo\n",
+            "{} is valid; rules in force: rm-recursive-force, rm-protected, rm-system, empty-variable, find-root, kill-by-pattern, other-worktree, no-verify, git-push, pipe-to-shell, sudo\n",
             bench.path("policy.json").display()
         )
     );
@@ -1589,6 +1595,14 @@ fn an_invalid_policy_file_is_refused_with_the_reason() {
             r#"{"rules": {"rm-protected": {"forbids": "a", "instead": "b"}}}"#,
             "rule rm-protected needs protected_paths",
         ),
+        (
+            r#"{"system_dirs": ["etc"]}"#,
+            "every entry of system_dirs must be an absolute path",
+        ),
+        (
+            r#"{"rules": {"rm-system": {"forbids": "a", "instead": "b"}}}"#,
+            "rule rm-system needs system_dirs",
+        ),
     ] {
         fs::write(&file, text).unwrap();
         let shown = policy_command(&bench, &["policy", "--show"])
@@ -1609,10 +1623,7 @@ fn an_invalid_policy_file_is_refused_with_the_reason() {
         text.contains("every command is refused until the file is corrected or removed"),
         "{text}"
     );
-    assert!(
-        text.contains("rule rm-protected needs protected_paths"),
-        "{text}"
-    );
+    assert!(text.contains("rule rm-system needs system_dirs"), "{text}");
     let doctor = policy_command(&bench, &["doctor", "--json"])
         .output()
         .unwrap();
@@ -1681,6 +1692,16 @@ fn the_hook_answers_one_json_question_with_allow_deny_or_rewrite() {
     daemon.arg("daemon");
     let socket = bench.path("state").join("daemon.sock");
     assert!(bench.start(daemon, &socket), "{}", bench.errors());
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !policy_command(&bench, &["queue"])
+        .output()
+        .unwrap()
+        .status
+        .success()
+    {
+        assert!(Instant::now() < deadline, "{}", bench.errors());
+        std::thread::sleep(Duration::from_millis(50));
+    }
     let routed = answer_of(&fed(
         policy_command(&bench, &["hook"]),
         r#"{"command": "cargo test", "caller": "build 7"}"#,

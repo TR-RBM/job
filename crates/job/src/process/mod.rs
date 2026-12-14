@@ -29,6 +29,16 @@ impl Handle {
         })
     }
 
+    pub fn adopt(fd: OwnedFd, pid: i32) -> io::Result<Self> {
+        let stat =
+            crate::procs::stat_of(pid).ok_or_else(|| io::Error::from_raw_os_error(libc::ESRCH))?;
+        Ok(Self {
+            fd,
+            pid,
+            start_ticks: stat.start_ticks,
+        })
+    }
+
     pub fn signal(&self, signal: i32) -> io::Result<()> {
         let result = unsafe {
             libc::syscall(
@@ -40,10 +50,18 @@ impl Handle {
             )
         };
         if result < 0 {
-            Err(io::Error::last_os_error())
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::EPERM) && crate::broker::active() {
+                return crate::broker::signal(self.pid, self.start_ticks, signal);
+            }
+            Err(error)
         } else {
             Ok(())
         }
+    }
+
+    pub fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        self.fd.as_raw_fd()
     }
 
     pub fn alive(&self) -> io::Result<bool> {

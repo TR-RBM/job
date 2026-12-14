@@ -35,12 +35,12 @@ pub fn record(
         security_controls: security.cloned(),
         process_controls: process.cloned(),
     };
-    let _ = crate::durability::write_in_boot(&store.job_dir(id).join(FILE), &confirmed);
+    let _ = crate::durability::write_in_boot(&store.supervised(id).join(FILE), &confirmed);
 }
 
 pub fn directory(store: &Store, job: &Job, current: bool) -> PathBuf {
     if current {
-        store.job_dir(job.id)
+        store.supervised(job.id)
     } else {
         store
             .job_dir(job.id)

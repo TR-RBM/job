@@ -11,10 +11,11 @@ extern "C" fn interrupted(signal: i32) {
 struct LocalTerminal {
     original: libc::termios,
     signals: Vec<(i32, libc::sigaction)>,
+    history: bool,
 }
 
 impl LocalTerminal {
-    fn enter() -> io::Result<Self> {
+    fn enter(history: bool) -> io::Result<Self> {
         require_terminal().map_err(io::Error::other)?;
         let mut original = unsafe { std::mem::zeroed() };
         if unsafe { libc::tcgetattr(0, &mut original) } < 0 {
@@ -23,6 +24,7 @@ impl LocalTerminal {
         let mut terminal = Self {
             original,
             signals: Vec::new(),
+            history,
         };
         INTERRUPTED.store(0, Ordering::Relaxed);
         for signal in [
@@ -45,7 +47,9 @@ impl LocalTerminal {
         if unsafe { libc::tcsetattr(0, libc::TCSANOW, &raw) } < 0 {
             return Err(io::Error::last_os_error());
         }
-        io::stdout().write_all(b"\x1b[?1049h\x1b[2J\x1b[H")?;
+        if !history {
+            io::stdout().write_all(b"\x1b[?1049h\x1b[2J\x1b[H")?;
+        }
         io::stdout().flush()?;
         Ok(terminal)
     }
@@ -53,7 +57,14 @@ impl LocalTerminal {
 
 impl Drop for LocalTerminal {
     fn drop(&mut self) {
-        let _ = io::stdout().write_all(b"\x1b[0m\x1b[?25h\x1b[?1l\x1b>\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?1049l");
+        let _ = io::stdout().write_all(
+            b"\x1b[0m\x1b[?25h\x1b[?1l\x1b>\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l",
+        );
+        let _ = io::stdout().write_all(if self.history {
+            b"\r\n".as_slice()
+        } else {
+            b"\x1b[?1049l".as_slice()
+        });
         let _ = io::stdout().flush();
         unsafe { libc::tcsetattr(0, libc::TCSANOW, &self.original) };
         for (signal, old) in &self.signals {
@@ -73,14 +84,24 @@ pub fn require_terminal() -> Result<(), String> {
     }
 }
 
-fn connect(socket: &Path, id: u64) -> Result<UnixStream, String> {
+fn connect(socket: &Path, id: u64, history: bool) -> Result<UnixStream, String> {
     loop {
-        let response =
-            crate::client::call(socket, &Request::Attach { id }).map_err(|e| e.to_string())?;
+        let response = crate::client::request(socket, &Request::Attach { id })?;
         match response {
+            Response::Attached {
+                terminal_protocol,
+                history: false,
+                ..
+            } if history && terminal_protocol == PROTOCOL => {
+                return Err(message(
+                    "the job service does not keep terminal history; attach without --history",
+                    &[],
+                ));
+            }
             Response::Attached {
                 path,
                 terminal_protocol,
+                ..
             } if terminal_protocol == PROTOCOL => match UnixStream::connect(path) {
                 Ok(stream) => return Ok(stream),
                 Err(e)
@@ -155,7 +176,12 @@ fn configured(socket: &Path) -> Option<key::DetachKey> {
     }
 }
 
-pub fn attach(socket: &Path, id: u64, detach_key: Option<&str>) -> Result<u8, String> {
+pub fn attach(
+    socket: &Path,
+    id: u64,
+    detach_key: Option<&str>,
+    history: bool,
+) -> Result<u8, String> {
     let key = key::resolve(detach_key, || configured(socket))?;
     require_terminal()?;
     eprintln!(
@@ -171,13 +197,21 @@ pub fn attach(socket: &Path, id: u64, detach_key: Option<&str>) -> Result<u8, St
             ),
         }
     );
-    let mut stream = connect(socket, id)?;
+    let mut stream = connect(socket, id, history)?;
     stream
         .set_write_timeout(Some(Duration::from_secs(2)))
         .map_err(|e| e.to_string())?;
-    let terminal = LocalTerminal::enter().map_err(|e| e.to_string())?;
-    let result = interact(&mut stream, key);
+    let terminal = LocalTerminal::enter(history).map_err(|e| e.to_string())?;
+    let result = interact(&mut stream, key, history);
     drop(terminal);
+    if let Err(e) = &result
+        && e.kind() == io::ErrorKind::Unsupported
+    {
+        return Err(message(
+            "terminal {id} was started by an earlier job service and keeps no history; attach without --history",
+            &[("id", id.to_string())],
+        ));
+    }
     match result {
         Ok(Some(code)) => Ok(code),
         Ok(None) => {
@@ -197,9 +231,13 @@ pub fn attach(socket: &Path, id: u64, detach_key: Option<&str>) -> Result<u8, St
     }
 }
 
-fn interact(stream: &mut UnixStream, key: key::DetachKey) -> io::Result<Option<u8>> {
+fn interact(stream: &mut UnixStream, key: key::DetachKey, history: bool) -> io::Result<Option<u8>> {
     let mut size = Size::current();
+    if history {
+        stream.write_all(&frame(HISTORY, &[]))?;
+    }
     send_size(stream, size)?;
+    let mut answered = false;
     let mut rx = Vec::new();
     let mut escape = Escape::new(key);
     let mut bytes = [0; 8192];
@@ -246,11 +284,15 @@ fn interact(stream: &mut UnixStream, key: key::DetachKey) -> io::Result<Option<u
         }
         if polls[1].revents != 0 {
             let n = stream.read(&mut bytes)?;
+            if n == 0 && history && !answered {
+                return Err(io::Error::from(io::ErrorKind::Unsupported));
+            }
             if n == 0 {
                 return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
             }
             rx.extend_from_slice(&bytes[..n]);
             while let Some((kind, body)) = take_frame(&mut rx)? {
+                answered = true;
                 match kind {
                     OUTPUT => {
                         io::stdout().write_all(&body)?;

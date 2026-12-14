@@ -2,6 +2,7 @@ use std::ffi::CString;
 use std::io;
 
 pub struct NoNetwork {
+    user_namespace: bool,
     uid_map: Vec<u8>,
     gid_map: Vec<u8>,
     setgroups: CString,
@@ -15,6 +16,7 @@ impl NoNetwork {
         let gid = unsafe { libc::getgid() };
         let path = |name: &str| CString::new(format!("/proc/self/{name}")).unwrap_or_default();
         NoNetwork {
+            user_namespace: unsafe { libc::geteuid() } != 0,
             uid_map: format!("{uid} {uid} 1").into_bytes(),
             gid_map: format!("{gid} {gid} 1").into_bytes(),
             setgroups: path("setgroups"),
@@ -23,7 +25,17 @@ impl NoNetwork {
         }
     }
 
+    pub fn enters_user_namespace(&self) -> bool {
+        self.user_namespace
+    }
+
     pub fn enter(&self) -> io::Result<()> {
+        if !self.user_namespace {
+            if unsafe { libc::unshare(libc::CLONE_NEWNET) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            return loopback_up();
+        }
         if unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNET) } != 0 {
             return Err(io::Error::last_os_error());
         }
@@ -138,5 +150,19 @@ impl LinkedNetwork {
         write_file(&self.setgroups, b"deny")?;
         write_file(&self.uid_path, &self.uid_map)?;
         write_file(&self.gid_path, &self.gid_map)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_unprivileged_supervisor_maps_itself_into_a_user_namespace() {
+        let isolation = NoNetwork::prepare();
+        assert_eq!(
+            isolation.enters_user_namespace(),
+            unsafe { libc::geteuid() } != 0
+        );
     }
 }

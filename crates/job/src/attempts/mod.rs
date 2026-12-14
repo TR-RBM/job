@@ -4,7 +4,7 @@ use std::os::unix::fs::{DirBuilderExt, FileTypeExt};
 use std::path::Path;
 
 use crate::model::Job;
-use crate::store::{Store, read_json};
+use crate::store::Store;
 
 fn invalid() -> io::Error {
     io::Error::other(crate::lifecycle::message("invalid attempt archive"))
@@ -33,16 +33,10 @@ pub fn list(store: &Store, id: u64) -> io::Result<Vec<Job>> {
                 {
                     return Err(invalid());
                 }
-                let mut job: Job = read_json(&entry.path().join("job.json")).ok_or_else(invalid)?;
+                let mut job: Job = store.read_attempt(id, number).ok_or_else(invalid)?;
                 for file in fs::read_dir(entry.path())? {
                     if !file?.file_type()?.is_file() {
                         return Err(invalid());
-                    }
-                }
-                for name in ["env.json", "submitted-env.json"] {
-                    if entry.path().join(name).exists() {
-                        let _: crate::model::Env =
-                            serde_json::from_slice(&fs::read(entry.path().join(name))?)?;
                     }
                 }
                 if entry.path().join("result.json").exists() {
@@ -95,14 +89,14 @@ pub fn stage(store: &Store, job: &Job, destination: &Path, retry: bool) -> io::R
         let kind = entry.file_type()?;
         if entry.file_name() == "attempts" && kind.is_dir() {
             link_archives(&entry.path(), &destination.join("attempts"))?;
+        } else if entry.file_name() == crate::store::RUN && kind.is_dir() {
+            if retry {
+                archive_run(&entry.path(), &archive)?;
+            }
         } else if kind.is_file() {
             let target = if retry { &archive } else { destination };
             fs::copy(entry.path(), target.join(entry.file_name()))?;
             fs::File::open(target.join(entry.file_name()))?.sync_all()?;
-            if retry && entry.file_name() == "submitted-env.json" {
-                fs::copy(entry.path(), destination.join(entry.file_name()))?;
-                fs::File::open(destination.join(entry.file_name()))?.sync_all()?;
-            }
         } else if !(retry && kind.is_socket() && entry.file_name() == "terminal.sock") {
             return Err(invalid());
         }
@@ -110,6 +104,17 @@ pub fn stage(store: &Store, job: &Job, destination: &Path, retry: bool) -> io::R
     if retry {
         fs::File::open(&archive)?.sync_all()?;
         fs::File::open(destination.join("attempts"))?.sync_all()?;
+    }
+    Ok(())
+}
+
+fn archive_run(run: &Path, archive: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(run)? {
+        let entry = entry?;
+        if entry.file_type()?.is_file() {
+            fs::copy(entry.path(), archive.join(entry.file_name()))?;
+            fs::File::open(archive.join(entry.file_name()))?.sync_all()?;
+        }
     }
     Ok(())
 }

@@ -1,6 +1,8 @@
 755 ./usr/bin/job
 777 ./usr/bin/jobd
 644 ./usr/lib/systemd/system/jobd.service
+644 ./usr/lib/systemd/user/jobd-on-demand.service
+644 ./usr/lib/systemd/user/jobd-on-demand.socket
 644 ./usr/lib/systemd/user/jobd.service
 644 ./usr/share/bash-completion/completions/job
 644 ./usr/share/doc/job/LICENSE

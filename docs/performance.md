@@ -7,11 +7,11 @@ This page says what was measured for this release, how to repeat it, and which t
 Read this first; it explains every number below. Six limits were measured first and then reduced by a change to how the service makes its records durable; this section says what holds now. The table under Measured values has the numbers before and after that change.
 
 - **A submission costs six synchronous writes before its answer.** One `fdatasync` for the audit intent, four `fsync` issued together for the three files of the Job and their directory, one `fsync` that makes the Job exist. On the measured disk one such call takes 11 to 14 ms and a submission about 60 ms. Clients that submit at the same time share the audit sync; the rest is done one submission at a time, so four clients got 19 submissions per second where one got 17.
-- **A launch costs three synchronous writes of the service and an end two, one Job at a time, and the supervisor of each Job makes seven of its own.** That bounds the rate at which Jobs start and end at about eight per second on this disk, with or without a concurrency limit.
+- **A launch costs three synchronous writes of the service and an end two, and the supervisor of each Job makes seven of its own; the service syncs the records of up to four starts of one pass together, and the final records of all ends it finds at once together.** On this disk Jobs without a limit started and ended at about 19 per second (2026-10-13; eight before that change), about 11 with `--max-running 4`.
 - **The service answers between two starts.** A request that lets many Jobs start returns after recording its own change. While 500 Jobs were being started, another client's `job queue show` took 80 ms at the median and 0.33 s at most. A read waits for the start or the end that is in progress.
 - **Pausing and resuming a Queue write the Queue, not its Jobs.** 0.08 s with 300 Jobs waiting.
 - **Recursive cancellation syncs each record and each Job directory it changes, 64 at a time, and nothing else on the file system; recursive removal syncs once per operation.** Both hold the service for their whole run: 1.3 s and 0.7 s for 1 000 held Jobs, 11 s and 5.1 s for 10 000.
-- **With priorities, aging or fair share switched on, every Job costs about 25 synchronous writes of the service**, most of them the scheduling ledger, which is written at every request, pass and tick. Two Jobs per second is what such a Queue did here.
+- **With priorities, aging or fair share switched on, the scheduling ledger is written at every change, start and end, and otherwise at most once a second; reads do not write it**. Before, it was written at every request, pass and tick, about 25 synchronous writes per Job and two Jobs per second in such a Queue; on 2026-10-18 waiting clients kept the service's lock in `fsync` 95 % of the time.
 - **Recorded output passes through the supervisor at about 170 MiB per second**, 210 with a small retention quota. The same writer into a plain pipe needs 0.2 seconds for 256 MiB; as a Job it needs 1.2 to 1.5 seconds. Before the recorder was changed it needed 16 to 19 seconds, 13 to 16 MiB per second, because every MiB cost three syncs. Output now reaches the disk with the kernel's writeback while the Job runs and is synced when its streams end; see [output recording](output-recording.md).
 - **`started_ms` is the start of the command.** `admitted_ms` is the time of the scheduling pass that admitted the Job. In a burst they differ by the time the Job waited for its turn to be started.
 
@@ -45,6 +45,19 @@ jq -c 'select(.record == "measurement") | {name, client_ms, completions_per_seco
 ```
 
 `--only submit|dispatch|idle|large|output` runs one group. `--backend cgroup`, inside a delegated cgroup, runs the services with cgroup enforcement.
+
+## Batched launches and ends
+
+One run, 2026-10-13, the same machine, load from other work on the same disk, `tools/bench --only dispatch`, watch backend, release build.
+
+| Measurement | Before (2850e07) | After |
+|---|---|---|
+| Dispatch, 500 `true`, no limit: completions | 8.1 per second | 18.8 per second |
+| … another client's `job queue show` meanwhile | median 74 ms, p95 209 ms, max 299 ms | median 197 ms, p95 680 ms, max 751 ms |
+| Dispatch, 500 `true`, `--max-running 4`: completions | 8.2 per second | 10.6 per second |
+| … another client's `job queue show` meanwhile | median 72 ms, max 303 ms | median 2.6 ms, p95 135 ms, max 245 ms |
+
+The longer answers during an unlimited burst come mostly from the disk, which carries more starts and supervisors at once: in a timed run of 200 Jobs the service held its lock for about a third of the time.
 
 ## Measured values
 

@@ -1,6 +1,6 @@
 # Admission ordering
 
-An empty Queue organizes Jobs without enabling priority, aging, backfill or kernel weights. Baseline dispatch considers arrival order and skips work that cannot currently start. Concurrency and resource gates apply only as configured. Priority is optional and affects waiting work; it never changes the kernel's CPU or I/O weights and never preempts running work.
+An empty Queue organizes Jobs and turns on none of priority, aging, backfill or kernel weights. Without settings, waiting Jobs start in the order they arrived, and a Job that cannot start yet is passed over. Limits on how many run at once and on resources apply only where they are set. Priority is optional and orders waiting work only: it never changes the kernel's CPU or I/O weights, and it stops a running Job only when that Job was submitted with `--preemptible`.
 
 ## Configure a policy
 
@@ -14,7 +14,7 @@ job reprioritize 42 --priority 200
 job queue unset production/builds aging
 ```
 
-Use the identifier returned by submission in place of `42`. Queue and Group `set` accept the same scheduling fields. `unset` removes the local value and reveals any inherited value. A priority default is resolved at submission, edit or retry; changing that default does not rewrite already submitted Jobs. Explicit reprioritization accepts held or queued Jobs and records the attempt, Unix actor UID, time and previous/new priority. Original submission remains intact; retry resolves the latest requested priority.
+Use the identifier returned by submission in place of `42`. Queue and Group `set` accept the same scheduling fields. `unset` removes the local value and reveals any inherited value. A priority default is resolved at submission, edit or retry; changing that default does not rewrite already submitted Jobs. `reprioritize` takes held or queued Jobs and records the attempt, the Unix user ID of the caller, the time, and the priority before and after. The submission stays as it was; a retry takes the latest requested priority.
 
 Base priority is an integer from -1000 through 1000; higher values rank first. An absent priority compares as zero but remains absent in inspection. Every ancestor's `priority-min` and `priority-max` applies independently. Children cannot widen a parent's allowed range. Tightening a bound can hold an existing queued Job until its priority or the bound is changed; it does not silently clamp values or affect a running Job.
 
@@ -39,6 +39,15 @@ With sufficient eligible waiting, a low-priority Job can outrank newly arriving 
 `--backfill off` preserves an ordered Job's opportunity by holding later competing work while it waits for capacity. Competition means positive requests for the same host resource dimension, a common reserved device, or a shared ancestor with a configured concurrency ceiling. Jobs without a shared constraint can start independently; an unrelated Queue does not inherit another Group's start barrier. Protection also applies through intermediate protected waiters with overlapping resource sets. `--backfill conservative` allows later competing work only when its planned interval leaves earlier placements feasible. The planner checks host capacity, device reservations and every ancestor's concurrency/request budget. Kernel weights and hard ceilings are separate from these request budgets.
 
 Planning uses an explicit execution time limit plus the service's termination grace and dispatch interval, or a legacy estimate where available. Without either, duration is unknown. These are predictions, not promised start times: overruns, delayed termination and external changes require replanning. An unknown end can prevent backfill. Baseline work without ordering policy retains ordinary skipping behavior; strict FIFO remains stronger than priority or backfill within its scope.
+
+## Holds
+
+```sh
+job submit --device fs:1a2b -- rsync -a src/ /mnt/backup/
+job submit --device fs:1a2b --device gpu0 -- render
+```
+
+`--device NAME` names a hold. Two Jobs that name the same hold never run at the same time: the later one waits, and `job explain` and `job status` say `waiting for NAME held by job N`. A Job may name several holds and starts only when all are free. A hold exists from the first Job that names it; no configuration lists them. A name has 1 to 64 letters, digits, dots, colons, underscores and dashes; any other name is refused when the Job is submitted. A hold orders Jobs and nothing else: it does not lock the file system or the device it is named after, so programs started outside job are not held back.
 
 ## Explain decisions
 
@@ -69,7 +78,7 @@ Requests may come from explicit per-Job declarations, resolved defaults or estim
 
 At a configured scope, prefer the competing child with the lowest cumulative service divided by weight. Recurse through nested scopes, then compare urgency/aging among the eligible Jobs in the selected branch. Unconfigured branches merge their candidates by urgency. Strict FIFO and other admission gates remain binding. Unused shares can be borrowed; weights are relative targets under contention and introduce no kernel limits, priorities or controller domains.
 
-Accounting charges retained reservations in starting, running, suspended and stopping states until the service releases them. This includes supervision/reconciliation delay, not just application CPU activity. Same-boot daemon downtime charges the last recorded reservations until recovery observes their release. A reboot retains confirmed history without inventing a cross-boot interval. Memory may remain charged while suspended; the CPU-request-time mode also charges the retained CPU reservation even when the process uses no CPU. This is explicitly reservation fairness rather than utilization fairness.
+Accounting charges retained reservations in starting, running, suspended and stopping states until the service releases them. This includes supervision/reconciliation delay, not only application CPU activity. Same-boot daemon downtime charges the last recorded reservations until recovery observes their release. A reboot retains confirmed history without inventing a cross-boot interval. Memory may remain charged while suspended; the CPU-request-time mode also charges the retained CPU reservation even when the process uses no CPU. This is explicitly reservation fairness rather than utilization fairness.
 
 The horizon is cumulative participation history, not a rolling time window. Each scope retains a monotonic minimum-service watermark. New or rejoining children enter at no less than that watermark and retain any debt above it. Idle time therefore does not accumulate an unlimited burst entitlement. Retry does not erase a Queue's or Group's past service. Names can change without resetting IDs. Moving inactive work into another scope subjects it to that scope's rejoin floor; active movement remains unsupported.
 

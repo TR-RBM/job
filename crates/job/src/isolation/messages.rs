@@ -24,7 +24,7 @@ const CATALOGUE: &[(&str, &str)] = &[
     ),
     (
         "start the command under the init",
-        "das Kommando unter dem init-Prozess starten",
+        "den Befehl unter dem init-Prozess starten",
     ),
     (
         "the network namespace is requested with --net, not with --namespaces",
@@ -189,12 +189,7 @@ const CATALOGUE: &[(&str, &str)] = &[
     ),
 ];
 pub fn message(key: &str) -> String {
-    let locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
-        .iter()
-        .filter_map(|name| std::env::var(name).ok())
-        .find(|v| !v.is_empty())
-        .unwrap_or_default();
-    if locale.starts_with("de") {
+    if crate::reader::german() {
         CATALOGUE
             .iter()
             .find(|(en, _)| *en == key)

@@ -47,14 +47,14 @@ pub fn sweep_transactions(store: &Store) -> io::Result<usize> {
 pub fn swept(result: io::Result<usize>) {
     match result {
         Ok(0) => {}
-        Ok(count) => eprintln!(
+        Ok(count) => crate::service::log::info(&format!(
             "job daemon: {}: {count}",
             message("removed leftover temporary files of the idempotency index")
-        ),
-        Err(error) => eprintln!(
+        )),
+        Err(error) => crate::service::log::warning(&format!(
             "job daemon: {}: {error}",
             message("cannot remove leftover temporary files of the idempotency index")
-        ),
+        )),
     }
 }
 
@@ -125,6 +125,8 @@ pub struct Record {
     pub admitted_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_ended: Option<exit::Exit>,
 }
 
 pub fn write_in_boot<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
@@ -134,7 +136,7 @@ pub fn write_in_boot<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
             .write(true)
             .create(true)
             .truncate(true)
-            .mode(0o600)
+            .mode(0o660)
             .custom_flags(libc::O_NOFOLLOW)
             .open(&temporary)?;
         file.write_all(&serde_json::to_vec_pretty(value)?)?;

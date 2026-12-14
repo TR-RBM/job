@@ -4,24 +4,83 @@ use crate::commands::{self, Arity, Command, Opt, Section};
 
 use super::message;
 
-fn kind(value: commands::Value) -> Value {
+fn job_id(jobs: commands::Jobs) -> &'static str {
+    use commands::Jobs;
+    match jobs {
+        Jobs::Unended => "job_id",
+        Jobs::Any => "any_job_id",
+        Jobs::Ended => "ended_job_id",
+        Jobs::Held => "held_job_id",
+        Jobs::Waiting => "waiting_job_id",
+        Jobs::Running => "running_job_id",
+        Jobs::Suspended => "suspended_job_id",
+        Jobs::Active => "active_job_id",
+        Jobs::Updatable => "updatable_job_id",
+        Jobs::Terminal => "terminal_job_id",
+    }
+}
+
+fn job_id_set(jobs: commands::Jobs) -> &'static str {
+    use commands::Jobs;
+    match jobs {
+        Jobs::Unended => "job_id_set",
+        Jobs::Any => "any_job_id_set",
+        Jobs::Ended => "ended_job_id_set",
+        Jobs::Held => "held_job_id_set",
+        Jobs::Waiting => "waiting_job_id_set",
+        Jobs::Running => "running_job_id_set",
+        Jobs::Suspended => "suspended_job_id_set",
+        Jobs::Active => "active_job_id_set",
+        Jobs::Updatable => "updatable_job_id_set",
+        Jobs::Terminal => "terminal_job_id_set",
+    }
+}
+
+pub(super) fn kind(value: commands::Value) -> Value {
     let name = match value {
-        commands::Value::JobId => "job_id",
-        commands::Value::AnyJobId => "any_job_id",
-        commands::Value::JobIdSet => "job_id_set",
-        commands::Value::EndedJobIdSet => "ended_job_id_set",
+        commands::Value::JobId(jobs) => job_id(jobs),
+        commands::Value::JobIdSet(jobs) => job_id_set(jobs),
+        commands::Value::JobOrPath(_) => "job_id_or_path",
         commands::Value::QueuePath => "queue_path",
         commands::Value::GroupPath => "group_path",
+        commands::Value::ObjectPath => "object_path",
         commands::Value::File => "file",
         commands::Value::Dir => "dir",
         commands::Value::Network => "network",
-        commands::Value::Preset => "preset",
+        commands::Value::NetworkName => "network_name",
+        commands::Value::Profile | commands::Value::Class => "preset",
         commands::Value::Signal => "signal",
         commands::Value::Program => "program",
+        commands::Value::Host => "host",
+        commands::Value::Label => "label",
+        commands::Value::Session => "session",
+        commands::Value::Device => "device",
+        commands::Value::IoDevice(_) => "io_device",
+        commands::Value::Attempt => "attempt",
+        commands::Value::Monitor => "monitor",
+        commands::Value::Operation => "operation",
+        commands::Value::Service => "service",
+        commands::Value::Image => "image",
+        commands::Value::Integration => "integration",
+        commands::Value::Key => "key",
+        commands::Value::User => "user",
+        commands::Value::Mandate => "mandate",
+        commands::Value::Change => "change",
+        commands::Value::SystemImage => "system_image",
+        commands::Value::ImagePackage => "image_package",
+        commands::Value::Partition => "partition",
+        commands::Value::Package => "package",
         commands::Value::Free => "free",
         commands::Value::Words(lists) => {
             let words: Vec<&str> = lists.iter().flat_map(|list| list.iter().copied()).collect();
             return json!({"kind": "words", "words": words});
+        }
+        commands::Value::List { alone, items, .. } => {
+            let words: Vec<&str> = alone.iter().chain(items).copied().collect();
+            return json!({"kind": "words", "words": words});
+        }
+        commands::Value::Either(words) => {
+            return json!({"kind": "free", "words": words});
         }
     };
     json!({"kind": name})
@@ -99,6 +158,7 @@ fn described(command: &Command, german: bool) -> Option<Value> {
     let section = section(command.section)?;
     Some(json!({
         "path": command.path,
+        "short": command.short,
         "section": section,
         "summary": commands::message_in(german, command.summary),
         "usage": commands::synopsis(command).first().cloned().unwrap_or_default(),

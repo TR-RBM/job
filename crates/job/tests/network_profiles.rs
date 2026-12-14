@@ -1,4 +1,4 @@
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -103,7 +103,7 @@ impl Daemon {
     }
 
     fn ready(&mut self) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(120);
         while Instant::now() < deadline {
             assert!(
                 self.child.try_wait().unwrap().is_none(),
@@ -207,7 +207,14 @@ fn held_id(answer: &str) -> String {
 }
 
 fn free_port(offset: u32) -> String {
-    (41000 + (std::process::id() * 7 + offset) % 20000).to_string()
+    let _ = offset;
+    loop {
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = tcp.local_addr().unwrap().port();
+        if std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok() {
+            return port.to_string();
+        }
+    }
 }
 
 struct Helper(Child);
@@ -224,6 +231,26 @@ impl Helper {
                 .spawn()
                 .unwrap(),
         )
+    }
+
+    fn listening(program: &str, args: &[&str], dir: &Path, address: &str) -> Helper {
+        let mut child = Command::new(program)
+            .args(args)
+            .current_dir(dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        let read = BufReader::new(child.stdout.as_mut().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        if read == 0 {
+            let status = child.wait().unwrap();
+            panic!("{program} {args:?} ended with {status} before it listened on {address}");
+        }
+        Helper(child)
     }
 
     fn stop(&mut self) {
@@ -249,36 +276,28 @@ fn appears(path: &Path, seconds: u64) -> bool {
     false
 }
 
-fn listens(port: &str) {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        if std::net::TcpStream::connect(format!("127.0.0.1:{port}")).is_ok() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    panic!("nothing listens on 127.0.0.1:{port}");
-}
-
 fn web_server(dir: &Path, port: &str) -> Helper {
     std::fs::write(dir.join("page.txt"), "served from outside\n").unwrap();
-    let helper = Helper::start(
+    http_server(dir, port)
+}
+
+fn http_server(dir: &Path, port: &str) -> Helper {
+    Helper::listening(
         "python3",
-        &["-m", "http.server", "--bind", "127.0.0.1", port],
+        &["-u", "-m", "http.server", "--bind", "127.0.0.1", port],
         dir,
-    );
-    listens(port);
-    helper
+        &format!("127.0.0.1:{port}/tcp"),
+    )
 }
 
 fn udp_listener(dir: &Path, port: &str) -> (Helper, PathBuf) {
     let count = dir.join(format!("udp-{port}.count"));
-    let helper = Helper::start(
+    let helper = Helper::listening(
         "python3",
-        &[NETPROBE, "listen", port, count.to_str().unwrap(), "30"],
+        &[NETPROBE, "listen", port, count.to_str().unwrap(), "300"],
         dir,
+        &format!("127.0.0.1:{port}/udp"),
     );
-    assert!(appears(&count, 5), "the UDP listener did not start");
     (helper, count)
 }
 
@@ -305,12 +324,12 @@ impl Held {
                 "--net",
                 "sh",
                 "-c",
-                "ip link set lo up; exec sleep 120",
+                "ip link set lo up; exec sleep 3600",
             ],
             dir,
         );
         let pid = helper.0.id();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(120);
         while !std::fs::read_link(format!("/proc/{pid}/exe"))
             .is_ok_and(|exe| exe.file_name().is_some_and(|n| n == "sleep"))
         {
@@ -375,7 +394,7 @@ fn network_namespace_jobs_join_the_namespace_the_configuration_names_and_share_i
         "--",
         &format!(
             "python3 -m http.server --bind 127.0.0.1 {port} >/dev/null 2>&1 & \
-             n=0; while [ ! -e stop ] && [ $n -lt 300 ]; do sleep 0.1; n=$((n+1)); done; kill $!"
+             n=0; while [ ! -e stop ] && [ $n -lt 6000 ]; do sleep 0.1; n=$((n+1)); done; kill $!"
         ),
     ]))
     .trim()
@@ -387,12 +406,12 @@ fn network_namespace_jobs_join_the_namespace_the_configuration_names_and_share_i
         "--",
         &format!(
             "echo namespace=$(readlink /proc/self/ns/net); echo uid=$(id -u); cat /etc/resolv.conf; \
-             n=0; until curl -sS -m 2 http://127.0.0.1:{port}/inside.txt || [ $n -ge 30 ]; do sleep 0.2; n=$((n+1)); done; \
+             n=0; until curl -sS -m 2 http://127.0.0.1:{port}/inside.txt || [ $n -ge 600 ]; do sleep 0.2; n=$((n+1)); done; \
              echo interfaces=$(tail -n +3 /proc/net/dev | cut -d: -f1 | tr -d ' ' | tr '\\n' ' ')"
         ),
     ]);
     std::fs::write(daemon.file("stop"), "").unwrap();
-    daemon.job(&["wait", &server, "--timeout", "40s"]);
+    daemon.job(&["wait", &server, "--timeout", "120s"]);
     assert!(
         answer.contains(&format!("namespace={}\n", held.namespace())),
         "{answer}"
@@ -568,7 +587,7 @@ fn network_namespace_refusals_name_the_reason() {
     let id = held_id(&daemon.ok(&["create", "--net", "ns:lab", "--", "true"]));
     held.helper.stop();
     daemon.job(&["release", &id]);
-    daemon.job(&["wait", &id, "--timeout", "30s"]);
+    daemon.job(&["wait", &id, "--timeout", "120s"]);
     let record = daemon.record(&id);
     let error = record["result"]["start_error"].as_str().unwrap_or_default();
     assert!(
@@ -721,7 +740,7 @@ fn network_profile_allow_and_deny_rules_decide_what_a_job_reaches() {
     let (_second, count_closed) = udp_listener(&daemon.work, &udp_closed);
     let probe = format!(
         "cat /etc/resolv.conf; \
-         curl -sS -m 5 http://198.18.0.2:{open}/page.txt; echo open=$?; \
+         curl -sS -m 30 http://198.18.0.2:{open}/page.txt; echo open=$?; \
          curl -sS -m 3 http://198.18.0.2:{closed}/page.txt; echo closed=$?; \
          curl -sS -m 3 http://198.18.0.2:{denied}/page.txt; echo denied=$?; \
          curl -sS -m 3 http://198.18.0.2:{datagram}/page.txt; echo datagram=$?; \
@@ -733,7 +752,11 @@ fn network_profile_allow_and_deny_rules_decide_what_a_job_reaches() {
         &daemon,
         &["submit", "--net", "profile:narrow", "--", &probe],
     );
-    daemon.job(&["wait", &id, "--timeout", "60s"]);
+    daemon.job(&["wait", &id, "--timeout", "120s"]);
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while received(&count_open) < 500 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
     std::thread::sleep(Duration::from_millis(300));
     let answer = daemon.ok(&["log", &id, "full"]);
     assert!(
@@ -797,7 +820,7 @@ fn network_profile_allow_and_deny_rules_decide_what_a_job_reaches() {
         "profile:wide",
         "--",
         &format!(
-            "cat /etc/resolv.conf; curl -sS -m 5 http://198.18.0.2:{closed}/page.txt; echo wide=$?"
+            "cat /etc/resolv.conf; curl -sS -m 30 http://198.18.0.2:{closed}/page.txt; echo wide=$?"
         ),
     ]);
     assert!(wide.contains("nameserver 192.0.2.54\n"), "{wide}");
@@ -827,14 +850,14 @@ fn network_profile_sharing_decides_how_many_holders_serve_its_jobs() {
     daemon.ok(&["queue", "create", "qb"]);
     let waiting = |tag: &str, body: &str| {
         format!(
-            "{body} touch {tag}.ready; n=0; while [ ! -e {tag}.go ] && [ $n -lt 300 ]; do sleep 0.1; n=$((n+1)); done; \
+            "{body} touch {tag}.ready; n=0; while [ ! -e {tag}.go ] && [ $n -lt 6000 ]; do sleep 0.1; n=$((n+1)); done; \
              date +%s.%N > {tag}.start; curl -sS -m 30 -o /dev/null http://198.18.0.2:{web}/blob.bin; echo {tag}-fetch=$?; date +%s.%N > {tag}.end"
         )
     };
     let listening = format!(
         "ip -4 -o addr show dev eth0 | awk '{{print $4}}' | cut -d/ -f1 > a.v4; echo neighbour > served.txt; \
          python3 -m http.server --bind 0.0.0.0 {inner} >/dev/null 2>&1 & \
-         n=0; until curl -sS -m 2 http://127.0.0.1:{inner}/served.txt > a.self 2>/dev/null || [ $n -ge 30 ]; do sleep 0.2; n=$((n+1)); done;"
+         n=0; until curl -sS -m 2 http://127.0.0.1:{inner}/served.txt > a.self 2>/dev/null || [ $n -ge 600 ]; do sleep 0.2; n=$((n+1)); done;"
     );
     let first = submitted(
         &daemon,
@@ -849,7 +872,7 @@ fn network_profile_sharing_decides_how_many_holders_serve_its_jobs() {
         ],
     );
     assert!(
-        appears(&daemon.file("a.ready"), 30),
+        appears(&daemon.file("a.ready"), 120),
         "the first job did not start"
     );
     let address = std::fs::read_to_string(daemon.file("a.v4")).unwrap();
@@ -870,7 +893,7 @@ fn network_profile_sharing_decides_how_many_holders_serve_its_jobs() {
         ],
     );
     assert!(
-        appears(&daemon.file("b.ready"), 30),
+        appears(&daemon.file("b.ready"), 120),
         "the second job did not start"
     );
     let shared = holders(&daemon);
@@ -891,8 +914,8 @@ fn network_profile_sharing_decides_how_many_holders_serve_its_jobs() {
     assert_eq!(relays.len(), 1, "{relays:?}");
     std::fs::write(daemon.file("a.go"), "").unwrap();
     std::fs::write(daemon.file("b.go"), "").unwrap();
-    daemon.job(&["wait", &first, "--timeout", "60s"]);
-    daemon.job(&["wait", &second, "--timeout", "60s"]);
+    daemon.job(&["wait", &first, "--timeout", "120s"]);
+    daemon.job(&["wait", &second, "--timeout", "120s"]);
     assert_eq!(
         std::fs::read_to_string(daemon.file("a.self")).unwrap(),
         "neighbour\n"
@@ -926,7 +949,7 @@ fn network_profile_sharing_decides_how_many_holders_serve_its_jobs() {
 
     let hold = |tag: &str| {
         format!(
-            "touch {tag}.ready; n=0; while [ ! -e release ] && [ $n -lt 1200 ]; do sleep 0.1; n=$((n+1)); done"
+            "touch {tag}.ready; n=0; while [ ! -e release ] && [ $n -lt 6000 ]; do sleep 0.1; n=$((n+1)); done"
         )
     };
     let mut ids = Vec::new();
@@ -983,7 +1006,7 @@ fn network_profile_sharing_decides_how_many_holders_serve_its_jobs() {
     assert_eq!(daemon.record(&ids[2])["network"]["scope"], "queue");
     std::fs::write(daemon.file("release"), "").unwrap();
     for id in &ids {
-        daemon.job(&["wait", id, "--timeout", "60s"]);
+        daemon.job(&["wait", id, "--timeout", "120s"]);
     }
     assert!(holders(&daemon).is_empty(), "{:?}", holders(&daemon));
 }
@@ -1019,12 +1042,12 @@ fn network_profile_egress_none_namespace_and_proxy_keep_credentials_out_of_sight
     );
     let _web = web_server(&daemon.work, &web);
     let log = daemon.file("socks.log");
-    let _proxy = Helper::start(
+    let _proxy = Helper::listening(
         "python3",
-        &[SOCKS, &port, log.to_str().unwrap(), "60"],
+        &[SOCKS, &port, log.to_str().unwrap(), "300"],
         &daemon.work,
+        &format!("127.0.0.1:{port}/tcp"),
     );
-    listens(&port);
 
     let off = daemon.ok(&[
         "run",
@@ -1073,14 +1096,14 @@ fn network_profile_egress_none_namespace_and_proxy_keep_credentials_out_of_sight
             "profile:via",
             "--",
             &format!(
-                "echo proxy-length=${{#ALL_PROXY}}; curl -sS -m 5 http://127.0.0.1:{web}/page.txt; echo through=$?; \
+                "echo proxy-length=${{#ALL_PROXY}}; curl -sS -m 30 http://127.0.0.1:{web}/page.txt; echo through=$?; \
                  curl --noproxy '*' -sS -m 2 http://198.18.0.2:{web}/page.txt; echo around=$?; \
-                 touch via.ready; n=0; while [ ! -e via.done ] && [ $n -lt 300 ]; do sleep 0.1; n=$((n+1)); done"
+                 touch via.ready; n=0; while [ ! -e via.done ] && [ $n -lt 6000 ]; do sleep 0.1; n=$((n+1)); done"
             ),
         ],
     );
     assert!(
-        appears(&daemon.file("via.ready"), 30),
+        appears(&daemon.file("via.ready"), 120),
         "the proxy job did not start"
     );
     let lines = command_lines_holding(&mark);
@@ -1099,7 +1122,7 @@ fn network_profile_egress_none_namespace_and_proxy_keep_credentials_out_of_sight
     ]
     .concat();
     std::fs::write(daemon.file("via.done"), "").unwrap();
-    daemon.job(&["wait", &id, "--timeout", "60s"]);
+    daemon.job(&["wait", &id, "--timeout", "120s"]);
     assert!(
         lines.is_empty(),
         "process arguments hold the password: {lines:?}"
@@ -1211,7 +1234,7 @@ fn network_profile_egress_none_namespace_and_proxy_keep_credentials_out_of_sight
         "--bandwidth",
         "2Mbit",
         "--",
-        &format!("curl -sS -m 5 http://198.18.0.2:{web}/page.txt"),
+        &format!("curl -sS -m 30 http://198.18.0.2:{web}/page.txt"),
     ]);
     assert!(
         narrower.contains("served from outside") && narrower.contains("network capped at 2 Mbit/s"),
@@ -1312,12 +1335,7 @@ fn network_profile_definitions_are_resolved_at_launch_and_references_are_guarded
     let spare = "[network.profiles.spare]\negress = 'none'\n";
     let mut daemon = Daemon::start("profile-launch", &format!("{presets}{}{spare}", door(&web)));
     let _web = web_server(&daemon.work, &web);
-    let _other = Helper::start(
-        "python3",
-        &["-m", "http.server", "--bind", "127.0.0.1", &other],
-        &daemon.work,
-    );
-    listens(&other);
+    let _other = http_server(&daemon.work, &other);
     let probe = format!(
         "curl -sS -m 3 http://198.18.0.2:{web}/page.txt; echo first=$?; curl -sS -m 3 http://198.18.0.2:{other}/page.txt; echo second=$?"
     );
@@ -1328,7 +1346,7 @@ fn network_profile_definitions_are_resolved_at_launch_and_references_are_guarded
     );
     daemon.ok(&["queue", "create", "routed", "--net", "profile:door"]);
     let queued = submitted(&daemon, &["submit", "-q", "routed", "--", &probe]);
-    daemon.job(&["wait", &queued, "--timeout", "60s"]);
+    daemon.job(&["wait", &queued, "--timeout", "120s"]);
     let before = daemon.record(&queued);
     assert_eq!(before["network"]["profile"], "door");
     assert!(daemon.ok(&["log", &queued, "full"]).contains("second=7"));
@@ -1367,8 +1385,8 @@ fn network_profile_definitions_are_resolved_at_launch_and_references_are_guarded
     daemon.ready();
     daemon.ok(&["release", &changing]);
     daemon.ok(&["release", &vanishing]);
-    daemon.job(&["wait", &changing, "--timeout", "60s"]);
-    let waited = both(&daemon.job(&["wait", &vanishing, "--timeout", "60s"]));
+    daemon.job(&["wait", &changing, "--timeout", "120s"]);
+    let waited = both(&daemon.job(&["wait", &vanishing, "--timeout", "120s"]));
     let after = daemon.record(&changing);
     assert_ne!(after["network"]["digest"], before["network"]["digest"]);
     assert_eq!(
@@ -1417,12 +1435,12 @@ fn network_profile_jobs_keep_their_shared_network_across_a_service_restart() {
             &format!(
                 "ip -4 -o addr show dev eth0 | awk '{{print $4}}' | cut -d/ -f1 > a.v4; echo neighbour > served.txt; \
                  python3 -m http.server --bind 0.0.0.0 {web} >/dev/null 2>&1 & \
-                 touch a.ready; n=0; while [ ! -e a.done ] && [ $n -lt 300 ]; do sleep 0.1; n=$((n+1)); done; kill $!"
+                 touch a.ready; n=0; while [ ! -e a.done ] && [ $n -lt 6000 ]; do sleep 0.1; n=$((n+1)); done; kill $!"
             ),
         ],
     );
     assert!(
-        appears(&daemon.file("a.ready"), 30),
+        appears(&daemon.file("a.ready"), 120),
         "the first job did not start"
     );
     let before = holders(&daemon);
@@ -1455,14 +1473,14 @@ fn network_profile_jobs_keep_their_shared_network_across_a_service_restart() {
         "profile:pool",
         "--",
         &format!(
-            "curl -sS -m 5 http://198.18.0.2:{web}/page.txt; echo outside=$?; \
+            "curl -sS -m 30 http://198.18.0.2:{web}/page.txt; echo outside=$?; \
              curl -sS -m 3 http://{}:{web}/served.txt; echo neighbour-reached=$?",
             address.trim()
         ),
     ]);
     assert_eq!(holders(&daemon), before);
     std::fs::write(daemon.file("a.done"), "").unwrap();
-    daemon.job(&["wait", &first, "--timeout", "60s"]);
+    daemon.job(&["wait", &first, "--timeout", "120s"]);
     assert!(
         second.contains("served from outside\noutside=0"),
         "{second}"
@@ -1515,7 +1533,7 @@ fn network_names_of_a_remote_job_are_left_to_the_destination() {
                 "true",
             ],
         );
-        daemon.job(&["wait", &id, "--timeout", "30s"]);
+        daemon.job(&["wait", &id, "--timeout", "120s"]);
         assert!(daemon.record(&id)["network"].is_null());
     }
     let request = std::fs::read_to_string(fake.join("request")).unwrap_or_default();

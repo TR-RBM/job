@@ -9,7 +9,7 @@ const CATALOGUE: &[(&str, &str)] = &[
     ),
     (
         "finish or cancel Jobs and stop network helpers under the previous service before migration",
-        "beende oder storniere die Jobs und stoppe Netzwerk-Hilfsprozesse über den bisherigen Dienst vor der Migration",
+        "beende die Jobs oder brich sie ab und stoppe Netzwerk-Hilfsprozesse über den bisherigen Dienst vor der Migration",
     ),
     (
         "network helpers of this state are still running; stop them before a backup",
@@ -17,7 +17,7 @@ const CATALOGUE: &[(&str, &str)] = &[
     ),
     (
         "Jobs recorded as starting, running, suspended or stopping: {ids}; let the service finish or cancel them, or pass --interrupted to copy these records as they are",
-        "Jobs, die als startend, laufend, angehalten oder endend eingetragen sind: {ids}; lass den Dienst sie beenden oder storniere sie, oder gib --interrupted an, um diese Einträge unverändert zu kopieren",
+        "Jobs, die als startend, laufend, angehalten oder endend eingetragen sind: {ids}; lass den Dienst sie beenden oder brich sie ab, oder gib --interrupted an, um diese Einträge unverändert zu kopieren",
     ),
     (
         "the supervisors of these Jobs are still running: {ids}; --interrupted copies only records whose processes have ended",
@@ -61,7 +61,7 @@ const CATALOGUE: &[(&str, &str)] = &[
     ),
     (
         "finish or cancel all active and queued Jobs before migration or backup",
-        "beende oder storniere alle aktiven und wartenden Jobs vor Migration oder Sicherung",
+        "beende alle aktiven und wartenden Jobs oder brich sie ab, vor Migration oder Sicherung",
     ),
     (
         "invalid Job directory name",
@@ -86,6 +86,10 @@ const CATALOGUE: &[(&str, &str)] = &[
     (
         "next Job identity does not exceed all persisted identities",
         "die nächste Job-Kennung liegt nicht über allen gespeicherten Kennungen",
+    ),
+    (
+        "next-id said {next}, below the highest Job {highest} or removed identity {removed} on disk, as a loss of power can leave it; the next Job gets {repaired}",
+        "next-id nannte {next}, weniger als der höchste Job {highest} oder die höchste entfernte Kennung {removed} auf der Platte, wie es ein Stromausfall hinterlassen kann; der nächste Job bekommt {repaired}",
     ),
     (
         "restore accepts --source and --destination only",
@@ -132,22 +136,21 @@ const CATALOGUE: &[(&str, &str)] = &[
         "Zustand ohne Versionsangabe benötigt eine explizite Offline-Migration",
     ),
     (
-        "usage: job state validate|backup|migrate|restore --source PATH [--destination PATH] [--backup PATH] [--dry-run] [--interrupted]",
-        "Aufruf: job state validate|backup|migrate|restore --source PFAD [--destination PFAD] [--backup PFAD] [--dry-run]",
+        "usage: job state validate|backup|migrate|restore|dump --source PATH [--destination PATH] [--backup PATH] [--dry-run] [--interrupted]",
+        "Aufruf: job state validate|backup|migrate|restore|dump --source PFAD [--destination PFAD] [--backup PFAD] [--dry-run]",
     ),
     (
         "versioned Job is missing its Queue identity",
         "versionierter Job hat keine Queue-Kennung",
     ),
+    (
+        "the record of Job {id} at {path} cannot be read: {error}; repair it, or restore the state from a backup",
+        "der Datensatz von Job {id} unter {path} lässt sich nicht lesen: {error}; repariere ihn oder stelle den Zustand aus einer Sicherung wieder her",
+    ),
 ];
 
 pub fn message(english: &str) -> String {
-    let locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
-        .iter()
-        .filter_map(|key| std::env::var(key).ok())
-        .find(|value| !value.is_empty())
-        .unwrap_or_default();
-    if locale.starts_with("de") {
+    if crate::reader::german() {
         CATALOGUE
             .iter()
             .find(|(key, _)| *key == english)

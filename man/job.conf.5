@@ -163,6 +163,62 @@ See
 .Cm job metrics
 in
 .Xr job 1 .
+At level 1 it is refused, see
+.Cm service.level .
+.It Cm service.level
+Optional:
+.Cm on-demand ,
+.Cm user
+or
+.Cm system .
+.Cm on-demand
+makes a client that finds no service start one, which ends when idle
+(level 1);
+.Cm user
+and
+.Cm system
+say that a service manager starts the service, and a client never does.
+Absent, the service is taken to be managed and a client never starts one;
+only with no configuration file at all, as on a fresh installation, does a
+client start the service on demand.
+A client of the system service never starts one either.
+The service itself takes its level from how it was started, not from this
+key, see
+.Xr jobd 8 .
+At level 1
+.Cm metrics.listen
+and
+.Cm socket.group
+are refused, by the service when a client starts it and by
+.Cm job config check ,
+with exit status 2, because both need a service that keeps running.
+.It Cm service.idle
+Optional duration, 30s by default, such as 10s, 2m or 1h.
+A service started on demand ends after it has had nothing to do for this
+long.
+The running service reads it again after
+.Cm job config reload .
+.It Cm management.portal
+Optional absolute path of the program that may claim the management channel
+of a login.
+Without it every claim is refused as
+.Ql not_portal .
+.It Cm management.required , Cm management.idle_minutes
+Whether a member of the admin group administers only through the management
+channel, off by default, and the idle time of a channel in minutes, 20 by
+default and 0 for never.
+.It Cm system.program
+Optional absolute path of the program that
+.Cm system slot
+runs to manage the system's partitions and images.
+Without it the request is refused.
+.It Cm system.images , Cm system.packages , Cm system.slot_parameter
+Where the images lie, one directory each, the file that names the installable
+packages, one
+.Ar name repository
+per line, and the kernel parameter that names the partition the running
+system started from.
+They only name values for completion; each left out names nothing.
 .El
 .Pp
 The ordinary profile uses only explicit resource requests for admission.
@@ -221,7 +277,7 @@ checked; the service does not read it and nothing is reloaded.
 .Pp
 The file is one JSON object.
 Every field is optional and an unknown field is an error.
-.Bl -tag -width protected_paths
+.Bl -tag -width system_dirs_except
 .It Cm rules
 Object.
 Each key is the name of a rule, each value an object with the texts
@@ -232,6 +288,12 @@ which make up the refusal.
 A rule that is not named is not in force.
 .It Cm protected_paths
 Array of strings: the operands the rule rm-protected guards.
+.It Cm system_dirs
+Array of absolute paths: the directories the rule rm-system guards,
+together with everything below them.
+.It Cm system_dirs_except
+Array of absolute paths: directories inside system_dirs that the rule
+rm-system leaves alone, together with everything below them.
 .It Cm work_root
 Absolute directory whose entries each belong to the caller of the same name.
 .It Cm repos_root
@@ -252,6 +314,12 @@ The rules are:
 rm with both a recursive and a force flag.
 .It Cm rm-protected
 A recursive rm of an operand in protected_paths.
+.It Cm rm-system
+Any rm, with or without -r, -f or -i, of an operand at or below a directory
+in system_dirs and not at or below one in system_dirs_except.
+A leading ~, $HOME or ${HOME} stands for the home directory, a relative
+operand is taken from the working directory, and . and .. are resolved
+without following links.
 .It Cm empty-variable
 A destructive command (rm, mv, truncate, shred, recursive cp, chmod and chown,
 dd of=, find -delete) whose path holds a variable or substitution not written
@@ -333,6 +401,9 @@ execution profile names a namespace or routing profile that it does not define.
 .Bd -literal -offset indent
 schema_version = 1
 profile = "ordinary"
+
+[service]
+level = "system"
 
 [socket]
 group = "jobusers"

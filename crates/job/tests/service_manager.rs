@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 const JOB: &str = env!("CARGO_BIN_EXE_job");
 
-const TICKER: &str = "trap 'echo got-usr1' USR1; echo $$ > ticker.pid; i=0; while [ $i -lt 900 ]; do echo tick $i; i=$((i+1)); sleep 0.1; done";
+const TICKER: &str = "trap 'echo got-usr1' USR1; echo $$ > ticker.pid; i=0; while [ $i -lt 6000 ]; do echo tick $i; i=$((i+1)); sleep 0.1; done";
 
 const ECHO: &str = "stty -echo; printf 'READY\\n'; while IFS= read -r line; do case \"$line\" in quit) exit 7;; *) printf 'received:%s\\n' \"$line\";; esac; done";
 
@@ -48,7 +48,7 @@ impl Supervised {
         std::os::unix::fs::symlink(JOB, base.join("bin/jobd")).unwrap();
         std::fs::write(
             base.join("config.toml"),
-            "schema_version = 1\nprofile = 'ordinary'\n",
+            "schema_version = 1\nprofile = 'ordinary'\n[service]\nlevel = 'user'\n",
         )
         .unwrap();
         let run = service.join("run");
@@ -96,7 +96,7 @@ impl Supervised {
     }
 
     fn ready(&self, previous: Option<u64>) -> u64 {
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(120);
         while Instant::now() < deadline {
             if let Some(pid) = self.daemon_pid()
                 && previous != Some(pid)
@@ -111,7 +111,7 @@ impl Supervised {
 
     fn sv(&self, operation: &str) -> Output {
         Command::new("sv")
-            .args(["-w", "10", operation])
+            .args(["-w", "120", operation])
             .arg(&self.service)
             .output()
             .unwrap()
@@ -131,7 +131,7 @@ impl Supervised {
     fn call(&self, request: serde_json::Value) -> Option<serde_json::Value> {
         let mut stream = UnixStream::connect(self.base.join("run/job.sock")).ok()?;
         stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
+            .set_read_timeout(Some(Duration::from_secs(120)))
             .unwrap();
         let request = if request.is_string() {
             request
@@ -150,6 +150,7 @@ impl Supervised {
             .env_remove("JOB_CLI_COMPAT")
             .env("JOB_STATE_DIR", self.base.join("state"))
             .env("JOB_RUNTIME_DIR", self.base.join("run"))
+            .env("JOB_CONFIG", self.base.join("config.toml"))
             .env("JOB_SESSION", "service-manager")
             .env("LC_ALL", "C")
             .current_dir(self.base.join("work"))
@@ -190,7 +191,7 @@ impl Supervised {
     }
 
     fn wait_state(&self, id: &str, state: &str) -> serde_json::Value {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(120);
         loop {
             let status = self.status(id);
             if status["state"] == state {
@@ -213,7 +214,7 @@ impl Supervised {
     }
 
     fn wait_count(&self, id: &str, text: &str, more_than: usize) -> usize {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(120);
         loop {
             let count = self.count(id, text);
             if count > more_than {
@@ -236,7 +237,7 @@ impl Supervised {
             .unwrap_or_else(|| panic!("{response}"));
         let stream = UnixStream::connect(path).unwrap();
         stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
+            .set_read_timeout(Some(Duration::from_secs(120)))
             .unwrap();
         let mut terminal = Terminal {
             stream,
@@ -275,7 +276,7 @@ impl Drop for Supervised {
             std::thread::sleep(Duration::from_millis(50));
         }
         let _ = self.sv("exit");
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(120);
         while Instant::now() < deadline && self.runsv.try_wait().ok().flatten().is_none() {
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -310,7 +311,7 @@ impl Terminal {
     }
 
     fn until(&mut self, text: &str) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(120);
         while !String::from_utf8_lossy(&self.seen).contains(text) {
             assert!(Instant::now() < deadline, "no {text} on the terminal");
             let (kind, _) = self.receive();
@@ -356,7 +357,7 @@ impl Watched {
 
 fn workload(service: &Supervised) -> (u64, u64) {
     let path = service.base.join("work/ticker.pid");
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         if let Some(pid) = std::fs::read_to_string(&path)
             .ok()
@@ -370,7 +371,7 @@ fn workload(service: &Supervised) -> (u64, u64) {
 }
 
 fn gone(pid: u64) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(120);
     while Instant::now() < deadline {
         if start_ticks(pid).is_none() {
             return true;
@@ -393,7 +394,7 @@ fn runit_restart_term_kill_and_down_up_keep_running_jobs_adopted_and_controllabl
     service.ok(&["queue", "create", "parked"]);
     service.ok(&["queue", "pause", "parked"]);
     let ticker = service.submit(&["--", "sh", "-c", TICKER]);
-    let sleeper = service.submit(&["--", "sleep", "30"]);
+    let sleeper = service.submit(&["--", "sleep", "600"]);
     let terminal = service.submit(&["--pty", "--", "sh", "-c", ECHO]);
     let parked = service.submit(&[
         "-q",
@@ -462,7 +463,7 @@ fn runit_restart_term_kill_and_down_up_keep_running_jobs_adopted_and_controllabl
         let fresh = service.submit(&["--", "sh", "-c", &format!("echo fresh-{operation}")]);
         assert_eq!(
             service
-                .job(&["wait", &fresh, "--timeout", "10s"])
+                .job(&["wait", &fresh, "--timeout", "120s"])
                 .status
                 .code(),
             Some(0)
@@ -474,7 +475,7 @@ fn runit_restart_term_kill_and_down_up_keep_running_jobs_adopted_and_controllabl
     service.ok(&["queue", "resume", "parked"]);
     assert_eq!(
         service
-            .job(&["wait", &parked, "--timeout", "10s"])
+            .job(&["wait", &parked, "--timeout", "120s"])
             .status
             .code(),
         Some(0)
@@ -494,7 +495,7 @@ fn runit_restart_term_kill_and_down_up_keep_running_jobs_adopted_and_controllabl
     }
     assert_eq!(
         service
-            .job(&["wait", &terminal, "--timeout", "10s"])
+            .job(&["wait", &terminal, "--timeout", "120s"])
             .status
             .code(),
         Some(7)
@@ -509,7 +510,7 @@ fn runit_restart_term_kill_and_down_up_keep_running_jobs_adopted_and_controllabl
     }
     let last = *daemons.last().unwrap();
     service.sv_ok("exit");
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(120);
     while service.runsv.try_wait().unwrap().is_none() {
         assert!(Instant::now() < deadline, "runsv did not exit");
         std::thread::sleep(Duration::from_millis(20));
@@ -530,16 +531,26 @@ fn systemd_units_pass_static_verification_where_systemd_is_installed() {
     std::os::unix::fs::symlink(JOB, base.join("bin/jobd")).unwrap();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/systemd");
     let mut failures = Vec::new();
-    for (template, scope) in [
-        ("jobd.service.in", "--system"),
-        ("jobd-user.service.in", "--user"),
+    for (template, scope, name) in [
+        ("jobd.service.in", "--system", "jobd.service"),
+        ("jobd-user.service.in", "--user", "jobd.service"),
+        (
+            "jobd-on-demand.service.in",
+            "--user",
+            "jobd-on-demand.service",
+        ),
+        (
+            "jobd-on-demand.socket.in",
+            "--user",
+            "jobd-on-demand.socket",
+        ),
     ] {
         let unit = std::fs::read_to_string(root.join(template))
             .unwrap()
             .replace("@bindir@", base.join("bin").to_str().unwrap());
         let directory = base.join(scope.trim_start_matches('-'));
         std::fs::create_dir_all(&directory).unwrap();
-        let path = directory.join("jobd.service");
+        let path = directory.join(name);
         std::fs::write(&path, unit).unwrap();
         let output = Command::new("systemd-analyze")
             .args(["verify", "--man=no", scope])

@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+pub mod candidates;
 pub mod capability;
 pub mod interrupt;
 pub mod labels;
@@ -11,25 +12,70 @@ pub mod settings;
 pub mod stdin;
 pub mod usage;
 
-pub use messages::message;
+pub use messages::{decimal, message};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Call {
-    List { query: listing::Query },
-    Move { id: u64, queue: String },
-    Settings { path: String, key: Option<String> },
+    List {
+        query: listing::Query,
+    },
+    Move {
+        id: u64,
+        queue: String,
+    },
+    Settings {
+        path: String,
+        key: Option<String>,
+    },
     Rows,
-    Set { call: crate::idset::Call },
+    Set {
+        call: crate::idset::Call,
+    },
     Metrics,
+    Complete {
+        query: candidates::Query,
+    },
+    Integration {
+        call: crate::integrations::call::Call,
+    },
+    Mandate {
+        call: crate::management::mandate::Call,
+    },
+    History {
+        call: crate::management::history::Call,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Answer {
-    Jobs { listing: listing::Listing },
-    Settings { explanation: settings::Explanation },
-    Rows { view: crate::model::QueueView },
-    Set { report: crate::idset::Report },
-    Metrics { text: String },
+    Jobs {
+        listing: listing::Listing,
+    },
+    Settings {
+        explanation: settings::Explanation,
+    },
+    Rows {
+        view: crate::model::QueueView,
+    },
+    Set {
+        report: crate::idset::Report,
+    },
+    Metrics {
+        text: String,
+    },
+    Candidates {
+        candidates: Vec<candidates::Candidate>,
+    },
+    Integration {
+        report: crate::integrations::call::Report,
+    },
+    Mandates {
+        shown: Vec<crate::management::mandate::Shown>,
+        line: Option<String>,
+    },
+    History {
+        lines: Vec<String>,
+    },
 }
 
 impl Call {
@@ -37,6 +83,9 @@ impl Call {
         match self {
             Call::Move { .. } => false,
             Call::Set { call } => call.read_only(),
+            Call::Integration { call } => call.read_only(),
+            Call::Mandate { call } => call.read_only(),
+            Call::History { call } => call.read_only(),
             _ => true,
         }
     }
@@ -45,6 +94,9 @@ impl Call {
         match self {
             Call::Move { id, .. } => Some(("move", id.to_string())),
             Call::Set { call } => call.audited(),
+            Call::Integration { call } => call.audited(),
+            Call::Mandate { call } => call.audited(),
+            Call::History { call } => call.audited(),
             _ => None,
         }
     }

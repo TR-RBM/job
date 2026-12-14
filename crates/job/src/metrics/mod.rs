@@ -58,16 +58,16 @@ pub fn bind(settings: &Settings) -> io::Result<Option<TcpListener>> {
         )
     })?;
     let bound = listener.local_addr()?;
-    eprintln!(
+    crate::service::log::info(&format!(
         "job daemon: {}",
         message("metrics at http://{address}/metrics").replace("{address}", &bound.to_string())
-    );
+    ));
     if !bound.ip().is_loopback() {
-        eprintln!(
+        crate::service::log::warning(&format!(
             "job daemon: {}",
             message("the metrics address {address} is not a loopback address; everyone who can reach it can read the metrics")
                 .replace("{address}", &bound.to_string())
-        );
+        ));
     }
     Ok(Some(listener))
 }

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -13,7 +13,7 @@ use crate::store::{Store, write_json};
 mod messages;
 pub use messages::message;
 
-pub const SCHEMA: u32 = 18;
+pub const SCHEMA: u32 = 19;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -34,6 +34,7 @@ impl Default for Schema {
 #[derive(Serialize)]
 pub struct Inventory {
     pub schema_version: Option<u32>,
+    pub current_schema: u32,
     pub jobs: usize,
     pub active_jobs: Vec<u64>,
     pub active_helpers: Vec<i32>,
@@ -54,7 +55,9 @@ pub struct Inventory {
 struct Validated {
     inventory: Inventory,
     graph: Graph,
-    jobs: Vec<Job>,
+    executing: Vec<Job>,
+    bound: BTreeMap<u64, u64>,
+    ids: crate::store::Ids,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,7 +120,7 @@ fn schema(store: &Store) -> io::Result<Option<Schema>> {
     };
     let value: Schema = serde_json::from_slice(&bytes)?;
     if ![
-        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, SCHEMA,
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, SCHEMA,
     ]
     .contains(&value.schema_version)
         || value.resource_vocabulary
@@ -133,6 +136,14 @@ fn schema(store: &Store) -> io::Result<Option<Schema>> {
 }
 
 fn validate(store: &Store) -> io::Result<Validated> {
+    validate_only(store, None, false)
+}
+
+fn validate_only(
+    store: &Store,
+    only: Option<&BTreeSet<u64>>,
+    repair_counter: bool,
+) -> io::Result<Validated> {
     let presets = crate::presets::Registry::load(store)?;
     crate::admission::Ledger::load(store)?;
     crate::pressure::control::Ledger::load(store)?;
@@ -156,12 +167,27 @@ fn validate(store: &Store) -> io::Result<Validated> {
     }
     let version = schema(store)?;
     let mut graph = Graph::load(store)?;
-    let mut jobs = Vec::new();
+    let mut read = 0usize;
+    let mut legacy_jobs = 0usize;
+    let mut active_jobs = Vec::new();
+    let mut executing = Vec::new();
+    let mut bound = BTreeMap::new();
     let mut unbound = Vec::new();
     let mut recovered_historical_queues = Vec::new();
-    let mut entries = fs::read_dir(store.root.join("jobs"))?.collect::<io::Result<Vec<_>>>()?;
-    entries.sort_by_key(|entry| entry.file_name());
-    for entry in entries {
+    let mut named = Vec::new();
+    let logged = store.root.join("log").is_dir();
+    if logged {
+        let ids = match only {
+            Some(only) => only.iter().copied().collect(),
+            None => store.job_ids(),
+        };
+        named.extend(ids.into_iter().map(|id| (decimal(id), id)));
+    }
+    for entry in fs::read_dir(store.root.join("jobs"))? {
+        if logged {
+            break;
+        }
+        let entry = entry?;
         if !entry.file_type()?.is_dir() {
             return Err(error("unexpected entry in the Jobs directory"));
         }
@@ -173,13 +199,59 @@ fn validate(store: &Store) -> io::Result<Validated> {
         if id == 0 || entry.file_name() != id.to_string().as_str() {
             return Err(error("invalid Job directory name"));
         }
-        let mut job: Job = serde_json::from_slice(&fs::read(entry.path().join("job.json"))?)?;
+        named.push((decimal(id), id));
+    }
+    named.sort_unstable();
+    let directories = if logged {
+        store.job_directories()
+    } else {
+        Vec::new()
+    };
+    let highest = named.iter().map(|(_, id)| *id).chain(directories).max();
+    for (_, id) in named {
+        if only.is_some_and(|only| !only.contains(&id)) {
+            continue;
+        }
+        if logged && !matches!(store.recorded(id), crate::store::Recorded::Readable) {
+            continue;
+        }
+        let path = store.job_dir(id).join("job.json");
+        let loaded = if logged {
+            store.read_job(id).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    message("the record of Job {id} in the state log cannot be read")
+                        .replace("{id}", &id.to_string()),
+                )
+            })
+        } else {
+            fs::read(&path)
+                .and_then(|bytes| serde_json::from_slice(&bytes).map_err(io::Error::from))
+        };
+        let mut job: Job = loaded
+            .map_err(|error| {
+                let status = if error.raw_os_error().is_some() {
+                    crate::service::status::Status::Failed
+                } else {
+                    crate::service::status::Status::Unusable
+                };
+                let named = io::Error::new(
+                    error.kind(),
+                    message(
+                        "the record of Job {id} at {path} cannot be read: {error}; repair it, or restore the state from a backup",
+                    )
+                    .replace("{id}", &id.to_string())
+                    .replace("{path}", &path.display().to_string())
+                    .replace("{error}", &error.to_string()),
+                );
+                crate::service::status::tagged(status, named)
+            })?;
         if job.id != id {
             return Err(error("Job directory and record identities differ"));
         }
         for attempt in crate::attempts::list(store, id)? {
             let recording = if attempt.attempt == job.attempt {
-                store.job_dir(id)
+                store.supervised(id)
             } else {
                 store
                     .job_dir(id)
@@ -236,6 +308,7 @@ fn validate(store: &Store) -> io::Result<Validated> {
                 id
             };
             job.queue_id = Some(queue_id);
+            bound.insert(id, queue_id);
         }
         let id = job.queue_id.unwrap();
         let kind = graph
@@ -252,29 +325,52 @@ fn validate(store: &Store) -> io::Result<Validated> {
         if graph.nodes.contains_key(&id) {
             job.spec.queue = Some(graph.path(id));
         }
-        if job.state.editable() {
-            let _: crate::model::Env = serde_json::from_slice(&fs::read(store.env_file(job.id))?)?;
+        if job.state.editable() && store.load_env(job.id).is_none() {
+            return Err(error("invalid environment record"));
         }
         if store.result_file(job.id).exists() {
             let _: crate::model::ShimResult =
                 serde_json::from_slice(&fs::read(store.result_file(job.id))?)?;
         }
-        jobs.push(job);
+        read += 1;
+        if job.policy.legacy() {
+            legacy_jobs += 1;
+        }
+        if !job.state.terminal() {
+            active_jobs.push(job.id);
+        }
+        if job.state.active() {
+            executing.push(job);
+        }
     }
-    jobs.sort_by_key(|job| job.id);
-    let next = match fs::read_to_string(store.root.join("next-id")) {
-        Ok(text) => text.trim().parse::<u64>().map_err(io::Error::other)?,
-        Err(e) if e.kind() == io::ErrorKind::NotFound && jobs.is_empty() => 1,
-        Err(e) => return Err(e),
+    active_jobs.sort_unstable();
+    executing.sort_by_key(|job| job.id);
+    let next = match (logged, fs::read_to_string(store.root.join("next-id"))) {
+        (true, _) => store.next_id().unwrap_or(0).max(1),
+        (false, Ok(text)) => text.trim().parse::<u64>().map_err(io::Error::other)?,
+        (false, Err(e)) if e.kind() == io::ErrorKind::NotFound && (read == 0 || repair_counter) => {
+            1
+        }
+        (false, Err(e)) => return Err(e),
     };
-    if next == 0
-        || next == u64::MAX
-        || jobs.last().is_some_and(|job| job.id >= next)
-        || crate::removal::highest_removed_id(store)? >= next
-    {
+    let removed = crate::removal::highest_removed_id(store)?;
+    let lags = highest.is_some_and(|id| id >= next) || removed >= next;
+    if next == u64::MAX || (next == 0 || lags) && !repair_counter {
         return Err(error(
             "next Job identity does not exceed all persisted identities",
         ));
+    }
+    if lags {
+        let repaired = crate::store::Ids::following(next, highest, removed).peek();
+        crate::service::log::info(
+            &self::message(
+                "next-id said {next}, below the highest Job {highest} or removed identity {removed} on disk, as a loss of power can leave it; the next Job gets {repaired}",
+            )
+            .replace("{next}", &next.to_string())
+            .replace("{highest}", &highest.map_or_else(|| "-".to_owned(), |id| id.to_string()))
+            .replace("{removed}", &removed.to_string())
+            .replace("{repaired}", &repaired.to_string()),
+        );
     }
     let mut active_helpers = std::collections::BTreeSet::new();
     let links = store.root.join("links");
@@ -309,15 +405,10 @@ fn validate(store: &Store) -> io::Result<Validated> {
             }
         }
     }
-    let active_jobs: Vec<_> = jobs
-        .iter()
-        .filter(|j| !j.state.terminal())
-        .map(|j| j.id)
-        .collect();
-    let legacy_jobs = jobs.iter().filter(|j| j.policy.legacy()).count();
     let legacy_service_required = legacy_jobs != 0 || !store.load_queues()?.is_empty();
     graph.validate().map_err(io::Error::other)?;
     match fs::read_to_string(store.history_file()) {
+        Ok(_) if only.is_some() => {}
         Ok(history) => {
             for line in history.lines().filter(|line| !line.trim().is_empty()) {
                 let _: crate::model::HistoryEntry = serde_json::from_str(line)?;
@@ -329,8 +420,9 @@ fn validate(store: &Store) -> io::Result<Validated> {
     Ok(Validated {
         inventory: Inventory {
             schema_version: version.map(|v| v.schema_version),
-            jobs: jobs.len(),
+            jobs: read,
             legacy_jobs,
+            current_schema: SCHEMA,
             queues: graph
                 .nodes
                 .values()
@@ -356,26 +448,60 @@ fn validate(store: &Store) -> io::Result<Validated> {
             leftover_temporary_files: crate::durability::idempotency::leftovers(store)?,
         },
         graph,
-        jobs,
+        executing,
+        bound,
+        ids: crate::store::Ids::following(next, highest, removed),
     })
 }
 
-pub fn validate_runtime(store: &Store) -> io::Result<()> {
-    validate(store).map(|_| ())
+fn decimal(id: u64) -> [u8; 20] {
+    let mut digits = [0u8; 20];
+    let mut rest = id;
+    let mut length = 0;
+    loop {
+        digits[length] = b'0' + (rest % 10) as u8;
+        length += 1;
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    digits[..length].reverse();
+    digits
+}
+
+pub fn validate_runtime(
+    store: &Store,
+    selection: &crate::service::unfinished::Selection,
+) -> io::Result<crate::store::Ids> {
+    use crate::service::unfinished::Selection;
+    match selection {
+        Selection::All(_) => validate_only(store, None, true).map(|validated| validated.ids),
+        Selection::Unfinished(ids) | Selection::Logged(ids) => {
+            validate_only(store, Some(ids), true).map(|validated| validated.ids)
+        }
+    }
 }
 
 fn error(message: &str) -> io::Error {
     io::Error::other(self::message(message))
 }
 
-fn source(path: &Path) -> io::Result<(Store, File)> {
+fn source(path: &Path, operation: &str) -> io::Result<(Store, (File, File))> {
     let root = fs::canonicalize(path)?;
     if fs::metadata(&root)?.uid() != unsafe { libc::geteuid() } {
         return Err(error("state must be owned by the current service user"));
     }
     let store = Store { root };
+    let mut start = crate::service::startlock::open(&store.root)?;
+    crate::service::startlock::lock(&start)?;
+    crate::service::startlock::note(
+        &mut start,
+        &format!("job state {operation} (pid {})", std::process::id()),
+    );
     let lock = crate::daemon::lock_exclusively(&store.lock())?;
-    Ok((store, lock))
+    crate::durability::failpoint::hold("state-hold", &store.root);
+    Ok((store, (start, lock)))
 }
 
 fn destination(path: &Path) -> io::Result<PathBuf> {
@@ -421,6 +547,7 @@ impl Staging {
     }
 
     fn publish(self, destination: &Path) -> io::Result<()> {
+        crate::pacing::whole(&self.0)?;
         let old = std::ffi::CString::new(self.0.as_os_str().as_encoded_bytes())?;
         let new = std::ffi::CString::new(destination.as_os_str().as_encoded_bytes())?;
         crate::rename::renameat2(&old, &new, libc::RENAME_NOREPLACE)?;
@@ -476,20 +603,26 @@ fn fingerprint(path: &Path) -> io::Result<Entry> {
 fn inventory_tree(
     root: &Path,
     directory: &Path,
-    entries: &mut BTreeMap<String, Entry>,
+    entries: &mut dyn FnMut(String, Entry),
 ) -> io::Result<()> {
     for entry in fs::read_dir(root.join(directory))? {
         let entry = entry?;
         let path = directory.join(entry.file_name());
         let kind = entry.file_type()?;
-        if (directory.as_os_str().is_empty() && path == Path::new("daemon.lock"))
+        if (directory.as_os_str().is_empty()
+            && [
+                Path::new("daemon.lock"),
+                Path::new(crate::service::startlock::FILE),
+                Path::new(crate::service::record::FILE),
+            ]
+            .contains(&path.as_path()))
             || kind.is_socket()
         {
             continue;
         }
         let key = relative(&path)?;
         if kind.is_dir() {
-            entries.insert(
+            entries(
                 key,
                 Entry {
                     bytes: 0,
@@ -499,7 +632,7 @@ fn inventory_tree(
             );
             inventory_tree(root, &path, entries)?;
         } else if kind.is_file() {
-            entries.insert(key, fingerprint(&entry.path())?);
+            entries(key, fingerprint(&entry.path())?);
         } else {
             return Err(error(
                 "state contains a symlink or unsupported special file",
@@ -511,8 +644,14 @@ fn inventory_tree(
 
 fn inventory_files(root: &Path) -> io::Result<BTreeMap<String, Entry>> {
     let mut files = BTreeMap::new();
-    inventory_tree(root, Path::new(""), &mut files)?;
+    inventory_tree(root, Path::new(""), &mut |key, entry| {
+        files.insert(key, entry);
+    })?;
     Ok(files)
+}
+
+fn readable_files(root: &Path) -> io::Result<()> {
+    inventory_tree(root, Path::new(""), &mut |_, _| {})
 }
 
 fn copy_files(
@@ -537,7 +676,7 @@ fn copy_files(
                 .open(&target)?;
             io::copy(&mut input, &mut output)?;
             output.set_permissions(fs::Permissions::from_mode(entry.mode))?;
-            output.sync_all()?;
+            crate::pacing::file(&output)?;
             if fingerprint(&target)? != *entry {
                 return Err(error("backup changed while being copied"));
             }
@@ -549,7 +688,7 @@ fn copy_files(
                 destination.join(name),
                 fs::Permissions::from_mode(entry.mode),
             )?;
-            File::open(destination.join(name))?.sync_all()?;
+            crate::pacing::directory(&destination.join(name))?;
         }
     }
     File::open(destination)?.sync_all()
@@ -611,11 +750,7 @@ fn copyable(validated: &Validated, interrupted: bool) -> io::Result<()> {
             "network helpers of this state are still running; stop them before a backup",
         ));
     }
-    let executing: Vec<&Job> = validated
-        .jobs
-        .iter()
-        .filter(|job| job.state.active())
-        .collect();
+    let executing: Vec<&Job> = validated.executing.iter().collect();
     let listed = |jobs: &[&Job]| {
         jobs.iter()
             .map(|job| job.id.to_string())
@@ -676,18 +811,42 @@ fn migrate(
         root: stage.0.clone(),
     };
     validated.graph.save(&converted)?;
-    for mut job in validated.jobs {
-        job.log = target
-            .join("jobs")
-            .join(job.id.to_string())
-            .join("output.log");
-        let mut original: serde_json::Value =
-            serde_json::from_slice(&fs::read(converted.job_file(job.id))?)?;
+    let unfinished = validated.inventory.active_jobs.clone();
+    let logged =
+        converted.root.join("log").is_dir() && validated.inventory.schema_version == Some(SCHEMA);
+    let files = if logged {
+        Vec::new()
+    } else {
+        converted.job_ids()
+    };
+    for id in files {
+        let bytes = fs::read(converted.job_file(id))?;
+        let mut job: Job = serde_json::from_slice(&bytes)?;
+        let mut original: serde_json::Value = serde_json::from_slice(&bytes)?;
+        if let Some(queue_id) = validated.bound.get(&id) {
+            job.queue_id = Some(*queue_id);
+        }
+        if let Some(queue_id) = job.queue_id
+            && validated.graph.nodes.contains_key(&queue_id)
+        {
+            job.spec.queue = Some(validated.graph.path(queue_id));
+        }
+        job.log = target.join("jobs").join(id.to_string()).join("output.log");
         original["queue_id"] = serde_json::to_value(job.queue_id)?;
         original["policy"] = serde_json::to_value(job.policy)?;
         original["log"] = serde_json::to_value(job.log)?;
         original["spec"]["queue"] = serde_json::to_value(job.spec.queue)?;
         write_json(&converted.job_file(job.id), &original)?;
+    }
+    for derived in ["log", "archive", "blobs"] {
+        if logged {
+            break;
+        }
+        match fs::remove_dir_all(converted.root.join(derived)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
     }
     write_json(&converted.root.join("schema.json"), &Schema::default())?;
     write_json(
@@ -713,7 +872,42 @@ fn migrate(
             .as_bytes(),
     )?;
     validate(&converted)?;
+    crate::service::unfinished::write(&converted, unfinished)?;
+    if !logged {
+        records_removed(&converted.root)?;
+    }
     stage.publish(target)
+}
+
+fn records_removed(root: &Path) -> io::Result<()> {
+    match fs::remove_file(root.join("next-id")) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    match fs::remove_dir_all(root.join("idempotency")) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    const RECORDS: [&str; 3] = ["job.json", "env.json", "submitted-env.json"];
+    for entry in fs::read_dir(root.join("jobs"))? {
+        let directory = entry?.path();
+        let mut places = vec![directory.clone()];
+        if let Ok(attempts) = fs::read_dir(directory.join("attempts")) {
+            places.extend(attempts.flatten().map(|attempt| attempt.path()));
+        }
+        for place in places {
+            for name in RECORDS {
+                match fs::remove_file(place.join(name)) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn restore(backup_path: &Path, target: &Path) -> io::Result<()> {
@@ -722,7 +916,7 @@ fn restore(backup_path: &Path, target: &Path) -> io::Result<()> {
     }
     let manifest: Manifest = serde_json::from_slice(&fs::read(backup_path.join("manifest.json"))?)?;
     if ![
-        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, SCHEMA,
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, SCHEMA,
     ]
     .contains(&manifest.schema_version)
     {
@@ -740,9 +934,10 @@ fn restore(backup_path: &Path, target: &Path) -> io::Result<()> {
 }
 
 pub fn command(args: &[String]) -> io::Result<()> {
+    crate::pacing::defer();
     let Some(operation) = args.first().map(String::as_str) else {
         return Err(error(
-            "usage: job state validate|backup|migrate|restore --source PATH [--destination PATH] [--backup PATH] [--dry-run] [--interrupted]",
+            "usage: job state validate|backup|migrate|restore|dump --source PATH [--destination PATH] [--backup PATH] [--dry-run] [--interrupted]",
         ));
     };
     let mut source_path = None;
@@ -770,6 +965,25 @@ pub fn command(args: &[String]) -> io::Result<()> {
         }
     }
     let source_path = source_path.ok_or_else(|| error("--source is required"))?;
+    if operation == "dump" {
+        if dry_run || backup_path.is_some() || profile.is_some() {
+            return Err(error("dump accepts --source and --destination only"));
+        }
+        let root = fs::canonicalize(source_path)?;
+        let target = destination(&target.ok_or_else(|| error("--destination is required"))?)?;
+        disjoint(&[&root, &target])?;
+        let reading = crate::statelog::reading::open(&root)?
+            .ok_or_else(|| error("the state has no state log to dump"))?;
+        fs::DirBuilder::new().mode(0o700).create(&target)?;
+        let written = reading.dump(&target)?;
+        println!(
+            "{}",
+            message("{count} Job records written to {path}")
+                .replace("{count}", &written.to_string())
+                .replace("{path}", &target.display().to_string())
+        );
+        return Ok(());
+    }
     if operation == "restore" {
         if dry_run || backup_path.is_some() || profile.is_some() {
             return Err(error("restore accepts --source and --destination only"));
@@ -780,14 +994,26 @@ pub fn command(args: &[String]) -> io::Result<()> {
         restore(&source_path, &target)?;
         return Ok(());
     }
-    let (store, _lock) = source(&source_path)?;
-    inventory_files(&store.root)?;
+    let (store, _locks) = source(&source_path, operation)?;
+    readable_files(&store.root)?;
     let mut validated = validate(&store)?;
     match operation {
         "validate"
             if target.is_none() && backup_path.is_none() && !dry_run && profile.is_none() =>
         {
             println!("{}", serde_json::to_string_pretty(&validated.inventory)?);
+            let unreadable = crate::statelog::reading::open(&store.root)?
+                .map(|reading| reading.unreadable())
+                .unwrap_or_default();
+            if !unreadable.is_empty() {
+                let ids: Vec<String> = unreadable.iter().map(u64::to_string).collect();
+                return Err(io::Error::other(
+                    message(
+                        "the archive of the state log holds records that cannot be read: Jobs {ids}",
+                    )
+                    .replace("{ids}", &ids.join(", ")),
+                ));
+            }
         }
         "backup" if backup_path.is_none() && !dry_run && profile.is_none() => {
             copyable(&validated, interrupted)?;

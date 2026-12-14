@@ -73,7 +73,10 @@ pub struct Held {
     pub backend: Backend,
 }
 
-pub fn held(seen: &Seen<'_>) -> Held {
+pub fn occupied<'a>(
+    jobs: impl Iterator<Item = &'a crate::model::Job>,
+    viewer: Option<u32>,
+) -> ([u64; 6], crate::resources::Vector) {
     use crate::model::State;
     let mut states = [0u64; 6];
     let mut reserved = crate::resources::Vector {
@@ -81,7 +84,7 @@ pub fn held(seen: &Seen<'_>) -> Held {
         memory: 0,
         pids: 0,
     };
-    for job in seen.jobs.values() {
+    for job in jobs.filter(|job| !crate::users::foreign(job.owner, viewer)) {
         let at = match job.state {
             State::Held => 0,
             State::Queued => 1,
@@ -99,6 +102,11 @@ pub fn held(seen: &Seen<'_>) -> Held {
             reserved.pids = reserved.pids.saturating_add(vector.pids);
         }
     }
+    (states, reserved)
+}
+
+pub fn held(seen: &Seen<'_>, viewer: Option<u32>) -> Held {
+    let (states, reserved) = occupied(seen.jobs.values(), viewer);
     Held {
         states,
         pool: seen.pool,
@@ -118,6 +126,17 @@ pub struct Seen<'a> {
     pub pool: crate::resources::Vector,
     pub budget: u64,
     pub backend: Backend,
+    daemon: &'a super::Daemon,
+}
+
+impl Seen<'_> {
+    pub fn running(&self) -> Vec<Subject> {
+        self.jobs
+            .values()
+            .filter(|job| job.state.active())
+            .map(|job| subject(self.daemon, job))
+            .collect()
+    }
 }
 
 pub fn seen<T>(shared: &Shared, take: impl FnOnce(&Seen<'_>) -> T) -> T {
@@ -134,6 +153,7 @@ pub fn seen<T>(shared: &Shared, take: impl FnOnce(&Seen<'_>) -> T) -> T {
         pool: daemon.pool,
         budget: daemon.config.output.budget(),
         backend: daemon.backend,
+        daemon: &daemon,
     })
 }
 
@@ -192,7 +212,7 @@ pub struct Subject {
     pub sample: Option<Sample>,
 }
 
-fn subject(daemon: &super::Daemon, job: &crate::model::Job) -> Subject {
+pub(super) fn subject(daemon: &super::Daemon, job: &crate::model::Job) -> Subject {
     Subject {
         id: job.id,
         attempt: job.attempt,
@@ -223,4 +243,31 @@ pub fn subjects(shared: &Shared, ids: &std::collections::BTreeSet<u64>) -> Vec<S
         .filter(|job| job.state.active())
         .map(|job| subject(&daemon, job))
         .collect()
+}
+
+pub fn named(
+    shared: &Shared,
+    query: &crate::cli2::candidates::Query,
+    viewer: Option<u32>,
+) -> Vec<crate::cli2::candidates::Candidate> {
+    let daemon = shared
+        .daemon
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    crate::cli2::candidates::answer(
+        query,
+        &crate::cli2::candidates::Sources {
+            jobs: &daemon.jobs,
+            store: &daemon.store,
+            objects: &daemon.objects,
+            presets: &daemon.config.presets,
+            network: &daemon.config.network,
+            devices: &daemon.devices,
+            tree: daemon.tree.as_ref(),
+            updates: &daemon.resource_updates,
+            services: &daemon.services,
+            integrations: &daemon.integrations,
+            viewer,
+        },
+    )
 }

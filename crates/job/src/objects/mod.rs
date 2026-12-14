@@ -382,7 +382,7 @@ impl Graph {
         let settings: Settings = serde_json::from_value(Value::Object(
             view.effective
                 .iter()
-                .filter(|(key, _)| key.as_str() != "max_running")
+                .filter(|(key, _)| !counted(key))
                 .map(|(key, value)| (key.clone(), value.value.clone()))
                 .collect(),
         ))
@@ -535,9 +535,12 @@ fn validate_config(config: &BTreeMap<String, Value>) -> Result<(), String> {
                 "use unset to remove a resource default",
             ));
         }
-        if key == "max_running" {
+        if counted(key) {
             if value.as_u64().is_none_or(|n| n == 0) && value != "unlimited" {
-                return Err("max-running requires a positive integer or unlimited".to_owned());
+                return Err(format!(
+                    "{} requires a positive integer or unlimited",
+                    key.replace('_', "-")
+                ));
             }
         } else if !crate::aggregate::key(key)
             && !crate::admission::key(key)
@@ -551,7 +554,7 @@ fn validate_config(config: &BTreeMap<String, Value>) -> Result<(), String> {
     let parsed = serde_json::from_value::<Settings>(Value::Object(
         config
             .iter()
-            .filter(|(key, _)| key.as_str() != "max_running")
+            .filter(|(key, _)| !counted(key))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect(),
     ))
@@ -562,6 +565,92 @@ fn validate_config(config: &BTreeMap<String, Value>) -> Result<(), String> {
     crate::streams::quota::Controls::from_settings(&parsed).validate()?;
     crate::aggregate::controls(config)?;
     Ok(())
+}
+
+pub const PER_USER: [&str; 2] = ["max_running_per_user", "max_waiting_per_user"];
+
+pub fn counted(key: &str) -> bool {
+    key == "max_running" || PER_USER.contains(&key)
+}
+
+pub(crate) fn setting_value(key: &str, value: &Value) -> String {
+    match value {
+        Value::Number(number) => match number.as_u64() {
+            Some(milli) if key.ends_with("_milli") => {
+                let whole = milli as f64 / 1000.0;
+                if key.contains("cpu") {
+                    format!("{whole} cores")
+                } else {
+                    format!("{whole}")
+                }
+            }
+            Some(bytes) if key.contains("memory") || key.ends_with("_bytes") => {
+                crate::units::format_bytes(bytes)
+            }
+            Some(ms) if key.ends_with("_ms") => format!("{ms} ms"),
+            _ => number.to_string(),
+        },
+        Value::String(text) => text.clone(),
+        Value::Bool(true) => "yes".to_owned(),
+        Value::Bool(false) => "no".to_owned(),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| setting_value("", item))
+            .collect::<Vec<_>>()
+            .join(", "),
+        Value::Object(map) => map
+            .iter()
+            .map(|(name, item)| format!("{name}={}", setting_value("", item)))
+            .collect::<Vec<_>>()
+            .join(", "),
+        Value::Null => "none".to_owned(),
+    }
+}
+
+pub(crate) fn setting_name(key: &str) -> String {
+    key.trim_end_matches("_milli")
+        .trim_end_matches("_bytes")
+        .trim_end_matches("_ms")
+        .replace('_', " ")
+}
+
+pub fn described(node: &Node, path: &str) -> Vec<String> {
+    let mut states = Vec::new();
+    if node.paused {
+        states.push("paused");
+    }
+    if node.closed {
+        states.push("closed");
+    }
+    if node.draining {
+        states.push("draining");
+    }
+    let mut lines = vec![format!(
+        "{:?} {path} (id {}){}",
+        node.kind,
+        node.id,
+        if states.is_empty() {
+            String::new()
+        } else {
+            format!(", {}", states.join(", "))
+        }
+    )];
+    if node.config.is_empty() {
+        lines.push("  no settings of its own".to_owned());
+        return lines;
+    }
+    let named: Vec<(String, String)> = node
+        .config
+        .iter()
+        .map(|(key, value)| (setting_name(key), setting_value(key, value)))
+        .collect();
+    let width = named.iter().map(|(name, _)| name.len()).max().unwrap_or(0);
+    lines.extend(
+        named
+            .into_iter()
+            .map(|(name, value)| format!("  {name:<width$}  {value}")),
+    );
+    lines
 }
 
 #[cfg(test)]
@@ -713,5 +802,27 @@ mod tests {
         std::fs::write(root.join("queues/broken.json"), b"{").unwrap();
         assert!(Graph::load(&store).is_err());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_shown_object_names_its_settings_in_words_and_units() {
+        let mut graph = Graph::fresh();
+        let mut config = BTreeMap::new();
+        config.insert("job_cpu_request_milli".to_owned(), Value::from(16000));
+        config.insert("job_memory_max".to_owned(), Value::from(21_474_836_480u64));
+        let id = graph.create("builds", Kind::Queue, config).unwrap();
+        assert_eq!(
+            described(&graph.nodes[&id], "builds"),
+            [
+                format!("Queue builds (id {id})"),
+                "  job cpu request  16 cores".to_owned(),
+                "  job memory max   20.00 GiB".to_owned(),
+            ]
+        );
+        let empty = graph.create("plain", Kind::Queue, BTreeMap::new()).unwrap();
+        assert_eq!(
+            described(&graph.nodes[&empty], "plain")[1],
+            "  no settings of its own"
+        );
     }
 }

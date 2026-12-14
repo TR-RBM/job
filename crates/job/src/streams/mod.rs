@@ -389,7 +389,7 @@ impl Writer {
         OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(0o600)
+            .mode(0o660)
             .custom_flags(libc::O_NOFOLLOW)
             .open(root.join(segment_name(number)))
     }
@@ -436,7 +436,7 @@ impl Writer {
             .write(true)
             .create(true)
             .truncate(true)
-            .mode(0o600)
+            .mode(0o660)
             .custom_flags(libc::O_NOFOLLOW)
             .open(&temporary)?;
         file.write_all(&bytes)?;
@@ -669,6 +669,10 @@ impl Recorder {
     }
 
     pub fn finish(self) -> Outcome {
+        crate::durability::failpoint::delay(
+            "recorder-finish-delay",
+            std::time::Duration::from_secs(6),
+        );
         let Self {
             legacy,
             writer,
@@ -689,6 +693,7 @@ impl Recorder {
             bytes,
             error,
             retention,
+            held_open: false,
         }
     }
 }
@@ -697,6 +702,7 @@ pub struct Outcome {
     pub bytes: u64,
     pub error: Option<String>,
     pub retention: Option<quota::Retention>,
+    pub held_open: bool,
 }
 impl Outcome {
     pub fn incomplete() -> Self {
@@ -704,6 +710,7 @@ impl Outcome {
             bytes: 0,
             error: Some(message("output recording is incomplete")),
             retention: None,
+            held_open: false,
         }
     }
 }

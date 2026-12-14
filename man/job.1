@@ -23,9 +23,20 @@
 .Cm attach
 .Ar id
 .Op Fl -detach-key Ar key | Cm none
+.Op Fl -history
 .Nm
 .Cm status
 .Ar id
+.Nm
+.Cm report
+.Op Fl -done Ar n Op Fl -total Ar n
+.Op Fl -unit Ar word
+.Op Fl -text Ar line
+.Op Fl -question Ar line Op Fl -choice Ar line ...
+.Op Fl -clear-progress
+.Op Fl -clear-question
+.Op Fl -paused | -resumed
+.Op Fl -json
 .Nm
 .Cm cancel | remove | release | retry | suspend | continue | signal | reprioritize | move | wait
 .Op Ar options
@@ -78,6 +89,8 @@
 .Op Fl -system
 .Nm
 .Cm metrics
+.Nm
+.Cm service stop
 .Nm
 .Cm audit
 .Op Fl -target Ar id | path
@@ -522,6 +535,31 @@ Ctrl-C, Ctrl-Z and Ctrl-D are forwarded to the shared terminal and follow
 its current terminal settings.
 They may affect the program for every client.
 .Pp
+The service keeps the last 2000 lines that scrolled off the top of the
+shared terminal.
+Without
+.Fl -history
+a client draws only the current screen, on the alternate screen of its own
+terminal, and its own terminal keeps nothing of it.
+With
+.Fl -history
+the client stays on the normal screen: it first receives the kept lines, as
+far as 512 KiB of output hold them, and every line that scrolls away later
+enters the scrollback of its own terminal, where it can be scrolled back,
+searched and copied.
+When a smaller client makes the shared size shrink, the rows above the
+cursor scroll away and are kept, rather than the rows at the bottom being
+cut off.
+When the program clears the scrollback, the kept lines are dropped and the
+client's terminal is told to drop its scrollback too.
+Lines that scroll away while the program uses its alternate screen, such as
+a full-screen editor, are not kept, and a client attaching meanwhile receives
+no kept lines.
+A terminal whose Job was started by an earlier version of the service keeps
+no lines;
+.Fl -history
+then fails and names this.
+.Pp
 The shared window uses the smallest attached row and column dimensions.
 With no clients the last size remains.
 A new attachment receives the current visible screen.
@@ -962,6 +1000,39 @@ and in every JSON record.
 and
 .Cm queue | group list Fl -label Ar key=value
 keep the entries that carry the label; several must all match.
+.Sh REPORTING FROM INSIDE A JOB
+.Cm report ,
+run by a process inside a running Job, tells the service how far that Job
+has come and that it waits for an answer.
+.Fl -done
+and
+.Fl -total
+count what is done and what there is in all,
+.Fl -unit
+names what is counted and
+.Fl -text
+says in one line what happens now.
+.Fl -question
+and one
+.Fl -choice
+per possible answer say that the Job waits for an answer.
+.Fl -clear-progress
+and
+.Fl -clear-question
+take either away; options left out keep what was reported before.
+.Fl -paused
+says that the program paused its own work between two steps and
+.Fl -resumed
+that it goes on; the Job keeps running and is not suspended.
+The service finds the Job from the calling process, so a process reports
+only for its own Job.
+.Cm status
+shows the report of a running Job, and every client of the service sees it
+in the Job's row.
+The service does not carry the answer: the Job takes it through a channel of
+its own and then runs
+.Cm report Fl -clear-question .
+The report is kept in the service's memory and is gone after a restart.
 .Sh LISTING JOBS
 .Cm list
 without options prints the held, queued and running Jobs as before.
@@ -977,9 +1048,31 @@ error and sets
 .Li more
 in JSON.
 With any of these options, or
-.Fl -label ,
+.Fl -label
+or
+.Fl -order ,
 the text form is a table with the columns ID, STATE, QUEUE, SESSION, EXIT,
 LABELS and COMMAND.
+.Pp
+.Fl -order Cm memory
+and
+.Fl -order Cm cpu
+list the Jobs that are starting, running, suspended or stopping on this host
+by the memory or the CPU they use, largest first and ties by ID, and every
+other Job after them by ID; a column MEMORY or CPU follows STATE, and
+.Fl -limit
+keeps the first N of the Jobs with a figure, whatever their IDs, and fills
+the rest with the most recent of the other Jobs.
+The figures are read when the listing is asked: memory.current of the Job's
+cgroup, or without one the resident memory of its processes summed; CPU as
+cores over 250 ms from usage_usec of the cgroup's cpu.stat or from the CPU
+times of the processes.
+A pass over the Jobs stops after 200 ms and leaves the rest unknown.
+A line on standard error names the source.
+With
+.Fl -format Cm tsv
+three columns follow: the figure in bytes or thousandths of a core,
+read_at_ms and source.
 .Fl -format Cm tsv
 prints a header line and one line per Job with tab-separated columns in this
 order: id, attempt, state, queue, session, priority, submitted_ms, started_ms,
@@ -1143,7 +1236,7 @@ Client and service state the request protocol range they speak.
 A request
 outside the service's range, or a changing request without a version, is
 refused; the client names both ranges and exits 125.
-The service decides from the envelope before it reads the request inside it.
+The service checks the envelope before it reads the request inside it.
 .Sh OPERATIONS
 .Cm events
 reads the journal of state changes in events/ below the state directory,
@@ -1190,7 +1283,7 @@ running, suspended and stopping, how long the oldest queued Job has waited,
 and, for the Jobs started in the last hour, their number and the median and
 longest wait.
 The wait statistics use at most the 4096 most recent starts
-the service knows.
+the service has recorded.
 .Pp
 .Cm host
 adds a health section: uptime, state schema, protocol, the number of Jobs in
@@ -1361,8 +1454,53 @@ For the textfile collector of node_exporter:
 job metrics > /var/lib/node_exporter/job.prom.$$
 mv /var/lib/node_exporter/job.prom.$$ /var/lib/node_exporter/job.prom
 .Ed
+.Sh THE SERVICE ON DEMAND
+At level 1, when there is no configuration file, as on a fresh
+installation, or the configuration says
+.Cm level = \(dqon-demand\(dq
+under
+.Cm [service] ,
+the first command that finds no service starts it, prints
+.Dl [job] started the job service on demand (level 1): state ~/.local/state/job, it ends 30s after the last Job
+on standard error, never under
+.Fl -json ,
+and the service ends when it has been idle for the configured period.
+Every command that asks the service something starts it, the listings and
+.Cm host
+included;
+.Cm doctor ,
+.Cm audit ,
+.Cm events ,
+.Cm logs
+of the service user and the
+.Cm state
+commands do not, and completion never does.
+A command run inside a Job of the same state directory never starts the
+service; it waits up to 15 seconds for one.
+A command that is PID 1 of its PID namespace refuses to start one.
+.Pp
+A connection the service closed without an answer means it did not act on
+the request, unless it crashed.
+At level 1 a command repeats a request that only reads, and a submission,
+which it gives an automatic idempotency key beginning with
+.Li auto: ;
+any other request that changes something is not repeated, and the command
+says it may have been carried out.
+.Pp
+.Cm service stop
+stops the service on purpose.
+It names the running Jobs, which go on without time limits or watching until
+a command starts the service again; supervisors do not restart a service
+stopped this way.
+See
+.Xr jobd 8 .
 .Sh STATE MAINTENANCE
 State maintenance requires the service to be stopped.
+Each
+.Cm state
+command holds the start lock of the source directory while it works, so no
+client starts a service meanwhile; a client that waits says which command
+holds it.
 .Cm state validate Fl -source Ar directory
 prints a JSON inventory and readiness report.
 .Cm state backup Fl -source Ar directory Fl -destination Ar backup
@@ -1778,7 +1916,64 @@ Without a usable tree, limits are watched rather than enforced by cgroups.
 For tests only: a comma-separated list of named points at which the service
 or a supervisor ends itself or fails one write.
 Unset, it does nothing.
+A supervisor does not pass it to a service it restarts.
+.It Ev JOB_ID , JOB_STORE
+Set by the supervisor in the environment of every Job to the Job's ID and
+the state directory it belongs to.
+A command run inside a running Job of its own state directory does not start
+the service.
 .El
+.Sh SHORT NAMES
+A few commands and options have a short name that may be written wherever
+the long one may:
+.Bl -column "reprioritize" "Short" -offset indent
+.It Sy Long Ta Sy Short
+.It Cm queue Ta Cm q
+.It Cm group Ta Cm g
+.It Cm list Ta Cm ls
+.It Cm reprioritize Ta Cm prio
+.It Fl -all Ta Fl a
+.It Fl -dry-run Ta Fl n
+.It Fl -follow Ta Fl f
+.It Fl -help Ta Fl h
+.It Fl -output Ta Fl o
+.It Fl -queue Ta Fl q
+.It Fl -recursive Ta Fl r
+.It Fl -signal Ta Fl s
+.El
+.Pp
+.Cm ls
+stands for
+.Cm list
+at every level that has one:
+.Nm Cm ls ,
+.Nm Cm q ls ,
+.Nm Cm g ls ,
+.Nm Cm net ls ,
+.Nm Cm profile ls
+and
+.Nm Cm class ls .
+A short option means the same option in every command that has it.
+.Cm rm
+is not a short name: under
+.Cm queue
+it remains the earlier spelling of
+.Cm queue remove .
+.Pp
+A short name is read as its long name before anything else happens, so
+help, errors, the audit record and structured output name the long one.
+Unique beginnings of a name are not accepted.
+Because
+.Cm ls
+under
+.Cm queue
+lists the queues, a queue named
+.Ql ls
+is shown with
+.Nm Cm queue show Ar ls ,
+as one named
+.Ql list
+already is.
 .Sh HELP AND COMPLETION
 Without arguments, and with
 .Cm help
@@ -1806,22 +2001,81 @@ and the earlier queue spellings keep their own reading of arguments.
 .Pp
 .Cm completion Cm bash | fish | zsh
 prints a completion script.
-It completes commands, options and listed values without the service.
-Job identifiers and queue and group paths are asked from the service by a
-query that gives up after about a third of a second and then offers nothing.
-Commands that act on waiting or running work are offered the held, queued and
-running jobs;
+It completes commands, options and listed values without the service, and
+comma lists after each comma, without words already named.
+Everything else is asked from the service by one query that gives up after
+about a third of a second and then offers only what is known without the
+service; at most 200 candidates are offered.
+fish and zsh show a description beside each candidate; Bash shows the
+candidates alone.
+Short names are not offered as candidates, but after one, such as
+.Nm Cm q ,
+completion goes on as after the long name.
+A value that is not a file is never completed with file names.
+After
+.Fl \-
+of
+.Cm run ,
+.Cm submit ,
+.Cm create
+and
+.Cm edit
+the command line of the job is completed as a command.
+.Pp
+Each command is offered the jobs it accepts:
+.Cm release
+held jobs;
+.Cm edit ,
+.Cm move
+and
+.Cm reprioritize
+held and queued ones;
+.Cm suspend
+running ones;
+.Cm continue
+suspended ones;
+.Cm update
+running and suspended ones;
+.Cm signal
+and
+.Cm screenshot Fl -job
+jobs whose processes exist;
+.Cm attach
+those of them started with
+.Fl -pty ;
+.Cm cancel ,
+.Cm wait
+and
+.Cm explain
+every job that has not ended;
+.Cm retry
+and
+.Cm remove
+ended ones, the most recent 200; and
 .Cm show ,
 .Cm status ,
 .Cm logs ,
 .Cm log
 and
 .Cm attempts
-are offered completed jobs as well, and
-.Cm retry
-and
-.Cm remove
-only completed ones, the most recent 200.
+every job, 200 in all.
+A job is described by its state and the start of its command.
+.Pp
+Queue and group paths, execution profiles, scheduling classes, network
+namespaces and profiles, labels, sessions, hosts for
+.Fl -on ,
+exclusive and block devices, the attempts of the job named before
+.Fl -attempt
+and pending resource updates come from the service.
+Monitors come from the X display, and further hosts from the
+.Cm Host
+lines of
+.Pa ~/.ssh/config .
+A value that cannot be listed, such as a size or a duration, is described by
+its form: zsh prints it when the value is completed, fish beside the option
+when its name is completed.
+A service of an earlier release is asked the way it can answer, so it still
+offers job identifiers and queue and group paths.
 .Pp
 .Cm list
 prints the held, queued and running jobs,

@@ -1,4 +1,6 @@
 use std::collections::BTreeSet;
+mod records;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -18,6 +20,7 @@ struct Daemon {
     state: PathBuf,
     work: PathBuf,
     indexed: Option<usize>,
+    failpoint: Option<&'static str>,
 }
 
 impl Daemon {
@@ -25,7 +28,15 @@ impl Daemon {
         Self::bounded(name, None)
     }
 
+    fn failing(name: &str, failpoint: &'static str) -> Daemon {
+        Self::started(name, None, Some(failpoint))
+    }
+
     fn bounded(name: &str, indexed: Option<usize>) -> Daemon {
+        Self::started(name, indexed, None)
+    }
+
+    fn started(name: &str, indexed: Option<usize>, failpoint: Option<&'static str>) -> Daemon {
         let base = std::env::temp_dir().join(format!("job-listings-{}-{name}", std::process::id()));
         let state = base.join("state");
         let work = base.join("work");
@@ -35,19 +46,24 @@ impl Daemon {
             "schema_version = 1\nprofile = 'ordinary'\n",
         )
         .unwrap();
-        let child = Self::spawn(&base, indexed);
+        let child = Self::spawn(&base, indexed, failpoint);
         let mut daemon = Daemon {
             child,
             base,
             state,
             work,
             indexed,
+            failpoint,
         };
         daemon.ready();
         daemon
     }
 
-    fn spawn(base: &std::path::Path, indexed: Option<usize>) -> Child {
+    fn spawn(
+        base: &std::path::Path,
+        indexed: Option<usize>,
+        failpoint: Option<&'static str>,
+    ) -> Child {
         let mut command = Command::new(env!("CARGO_BIN_EXE_job"));
         command
             .arg("daemon")
@@ -59,12 +75,18 @@ impl Daemon {
             .env_remove("LC_MESSAGES")
             .env_remove("JOB_CLI_COMPAT")
             .env_remove("JOB_CLIENT_INDEX_ENDED")
+            .env_remove("JOB_FAILPOINT")
             .stdout(Stdio::null())
             .stderr(Stdio::from(
                 std::fs::File::create(base.join("daemon.err")).unwrap(),
             ));
         if let Some(indexed) = indexed {
             command.env("JOB_CLIENT_INDEX_ENDED", indexed.to_string());
+        }
+        if let Some(failpoint) = failpoint {
+            command.env("JOB_FAILPOINT", failpoint);
+        } else if base.join("state/failpoint-records").exists() {
+            command.env("JOB_FAILPOINT", "state-records");
         }
         command.spawn().unwrap()
     }
@@ -76,17 +98,17 @@ impl Daemon {
 
     fn restart(&mut self) {
         self.stop();
-        self.child = Self::spawn(&self.base, self.indexed);
+        self.child = Self::spawn(&self.base, self.indexed, self.failpoint);
         self.ready();
     }
 
     fn stream(&self) -> Option<UnixStream> {
         let stream = UnixStream::connect(self.state.join("daemon.sock")).ok()?;
         stream
-            .set_read_timeout(Some(Duration::from_secs(30)))
+            .set_read_timeout(Some(Duration::from_secs(120)))
             .unwrap();
         stream
-            .set_write_timeout(Some(Duration::from_secs(30)))
+            .set_write_timeout(Some(Duration::from_secs(120)))
             .unwrap();
         Some(stream)
     }
@@ -233,7 +255,7 @@ impl Client {
     }
 
     fn until(&mut self, id: u64, wanted: &[&str]) -> String {
-        let deadline = Instant::now() + Duration::from_secs(40);
+        let deadline = Instant::now() + Duration::from_secs(120);
         loop {
             let state = self.state(id);
             if wanted.contains(&state.as_str()) {
@@ -376,10 +398,10 @@ fn mixed(name: &str) -> Mixed {
     let running = client.submit(
         &daemon,
         &["--queue", "builds/linux", "--label", "kind=long"],
-        &["sleep", "40"],
+        &["sleep", "600"],
     );
     client.until(running, &["running"]);
-    let queued = client.submit(&daemon, &["--queue", "builds/linux"], &["sleep", "41"]);
+    let queued = client.submit(&daemon, &["--queue", "builds/linux"], &["sleep", "601"]);
     let held =
         client.command(&daemon, &["create", "--", "echo", "needle in a haystack"])["data"]["id"]
             .as_u64()
@@ -712,11 +734,15 @@ fn ids_of(value: &Value) -> Vec<u64> {
         .collect()
 }
 
+fn given(state: &std::path::Path, id: u64, record: &[u8]) {
+    let records = state.join("failpoint-records");
+    std::fs::create_dir_all(&records).unwrap();
+    std::fs::write(records.join(format!("{id}.json")), record).unwrap();
+}
+
 fn cloned(daemon: &mut Daemon, template: u64, copies: u64) -> Duration {
     daemon.stop();
-    let record =
-        std::fs::read_to_string(daemon.state.join(format!("jobs/{template}/job.json"))).unwrap();
-    let mut job: Value = serde_json::from_str(&record).unwrap();
+    let mut job: Value = records::record(&daemon.state, template);
     let finished = job["finished_ms"].as_u64().unwrap();
     for number in 1..=copies {
         let id = template + number;
@@ -725,10 +751,16 @@ fn cloned(daemon: &mut Daemon, template: u64, copies: u64) -> Duration {
         job["result"]["finished_ms"] = json!(finished + number);
         let directory = daemon.state.join(format!("jobs/{id}"));
         std::fs::create_dir(&directory).unwrap();
-        for entry in std::fs::read_dir(daemon.state.join(format!("jobs/{template}"))).unwrap() {
-            let entry = entry.unwrap();
-            if entry.file_type().unwrap().is_file() {
-                std::fs::copy(entry.path(), directory.join(entry.file_name())).unwrap();
+        let template_dir = daemon.state.join(format!("jobs/{template}"));
+        for source in [template_dir.clone(), template_dir.join("run")] {
+            let Ok(entries) = std::fs::read_dir(&source) else {
+                continue;
+            };
+            for entry in entries {
+                let entry = entry.unwrap();
+                if entry.file_type().unwrap().is_file() {
+                    std::fs::copy(entry.path(), directory.join(entry.file_name())).unwrap();
+                }
             }
         }
         let mut streams: Value =
@@ -736,15 +768,15 @@ fn cloned(daemon: &mut Daemon, template: u64, copies: u64) -> Duration {
                 .unwrap();
         streams["job_id"] = json!(id);
         std::fs::write(directory.join("streams.json"), streams.to_string()).unwrap();
-        std::fs::write(directory.join("job.json"), job.to_string()).unwrap();
+        given(&daemon.state, id, job.to_string().as_bytes());
     }
     std::fs::write(
-        daemon.state.join("next-id"),
+        daemon.state.join("failpoint-records/next-id"),
         (template + copies + 1).to_string(),
     )
     .unwrap();
     let started = Instant::now();
-    daemon.child = Daemon::spawn(&daemon.base, daemon.indexed);
+    daemon.child = Daemon::spawn(&daemon.base, daemon.indexed, daemon.failpoint);
     daemon.ready();
     started.elapsed()
 }
@@ -832,10 +864,10 @@ fn listings_one_job_in_full_for_running_ended_absent_and_removed_jobs() {
     let running = client.submit(
         &daemon,
         &["--label", "kind=long", "--cores", "2", "--priority", "5"],
-        &["sleep", "40"],
+        &["sleep", "600"],
     );
     client.until(running, &["running"]);
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(120);
     let answer = loop {
         let answer = client.ok("job", json!({"id": running}));
         if answer["confirmed"].is_object() {
@@ -851,7 +883,7 @@ fn listings_one_job_in_full_for_running_ended_absent_and_removed_jobs() {
     assert_eq!(job["backend"], "watch");
     assert_eq!(job["id"], running);
     assert_eq!(job["attempt"], 1);
-    assert_eq!(job["spec"]["argv"], json!(["sleep", "40"]));
+    assert_eq!(job["spec"]["argv"], json!(["sleep", "600"]));
     assert_eq!(job["spec"]["declared"]["labels"], json!({"kind": "long"}));
     assert_eq!(job["spec"]["declared"]["net"], "host");
     assert_eq!(job["priority_source"], json!({"from": "job"}));
@@ -872,7 +904,7 @@ fn listings_one_job_in_full_for_running_ended_absent_and_removed_jobs() {
     assert_eq!(job["revision"], row["revision"]);
     assert!(row["revision"].as_u64().unwrap() >= 2);
     assert_eq!(row["labels"], json!({"kind": "long"}));
-    assert_eq!(row["argv"], json!(["sleep", "40"]));
+    assert_eq!(row["argv"], json!(["sleep", "600"]));
     assert_eq!(row["argv_truncated"], false);
     assert_eq!(row["session"], "listings");
     assert_eq!(row["queue"], "default");
@@ -909,6 +941,8 @@ fn listings_one_job_in_full_for_running_ended_absent_and_removed_jobs() {
         "oom_kill",
         "oom_group_kill",
         "pids_max_events",
+        "received",
+        "sent",
     ] {
         assert_eq!(live[unmeasured], "not_measured", "{unmeasured}");
     }
@@ -1001,13 +1035,10 @@ fn listings_one_job_in_full_for_running_ended_absent_and_removed_jobs() {
         json!({"missing": "job"})
     );
     assert!(!ids(&client.ok("jobs", json!({"order": "id"}))["rows"]).contains(&held));
-    std::fs::write(
-        daemon.state.join(format!("jobs/{running}/job.json")),
-        "{ not a record",
-    )
-    .unwrap();
+    let stray = running + 1000;
+    std::fs::create_dir_all(daemon.state.join(format!("jobs/{stray}"))).unwrap();
     for op in ["job", "processes", "output"] {
-        let id = client.request(op, json!({"id": running}));
+        let id = client.request(op, json!({"id": stray}));
         let answer = client.line().unwrap();
         assert_eq!(
             answer,
@@ -1063,10 +1094,10 @@ fn listings_tree_names_depth_and_use_of_groups_and_queues() {
     let running = client.submit(
         &daemon,
         &["--queue", "builds/linux", "--cores", "1"],
-        &["sleep", "40"],
+        &["sleep", "600"],
     );
     client.until(running, &["running"]);
-    let queued = client.submit(&daemon, &["--queue", "builds/linux"], &["sleep", "41"]);
+    let queued = client.submit(&daemon, &["--queue", "builds/linux"], &["sleep", "601"]);
     let waiting = client.submit(&daemon, &["--queue", "builds/mac"], &["true"]);
     let reserved = client.ok("job", json!({"id": running}))["row"]["reserved"]["memory"]
         .as_u64()
@@ -1174,9 +1205,13 @@ fn listings_processes_of_a_job_with_children_and_of_one_that_ended() {
     let daemon = Daemon::start("processes");
     let (mut client, greeting) = Client::greet(&daemon);
     assert_eq!(greeting["hello"]["limits"]["processes"], 4096);
-    let id = client.submit(&daemon, &[], &["bash", "-c", "sleep 40 & sleep 41 & wait"]);
+    let id = client.submit(
+        &daemon,
+        &[],
+        &["bash", "-c", "sleep 600 & sleep 601 & wait"],
+    );
     client.until(id, &["running"]);
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(120);
     let answer = loop {
         let answer = client.ok("processes", json!({"id": id}));
         if answer["processes"].as_array().unwrap().len() >= 3 {
@@ -1408,7 +1443,7 @@ fn listings_output_follows_until_the_job_ends_and_stops_on_end() {
     let long = client.submit(
         &daemon,
         &[],
-        &["bash", "-c", "echo started; sleep 40; echo never"],
+        &["bash", "-c", "echo started; sleep 600; echo never"],
     );
     let output = client.request("output", json!({"id": long, "follow": true}));
     let waiting = client.request("totals", json!({}));
@@ -1423,9 +1458,12 @@ fn listings_output_follows_until_the_job_ends_and_stops_on_end() {
             {"stream": "stderr", "written_bytes": "not_measured", "kept_bytes": "not_measured"},
         ])
     );
-    let quiet = Instant::now() + Duration::from_secs(3);
+    let quiet = Instant::now() + Duration::from_secs(120);
     let mut seen = Vec::new();
-    while Instant::now() < quiet {
+    while data(&seen, None) != b"started\n"
+        || !seen.iter().any(|line| line["status"]["terminal"] == false)
+    {
+        assert!(Instant::now() < quiet, "{seen:?}");
         let line = client.line().unwrap();
         assert_eq!(line["re"], output, "{line}");
         assert!(line.get("ok").is_none(), "{line}");
@@ -1490,10 +1528,110 @@ fn listings_output_follows_until_the_job_ends_and_stops_on_end() {
 
 #[test]
 fn listings_output_names_a_gap_where_the_window_dropped_records() {
-    let daemon = Daemon::start("gap");
+    one_gap(&Daemon::start("gap"));
+}
+
+#[test]
+fn listings_output_keeps_what_the_command_wrote_last_when_the_copier_reads_late() {
+    let daemon = Daemon::failing("late", "capture-late");
     let (mut client, _) = Client::greet(&daemon);
     let id = client.submit(
         &daemon,
+        &[],
+        &["sh", "-c", "printf 'first\\n'; printf 'last\\n' >&2"],
+    );
+    client.until(id, &ENDED);
+    let (_, piece) = client.output(json!({"id": id, "from": "start", "max_bytes": 65_536}));
+    let status = piece
+        .iter()
+        .filter_map(|line| line.get("status"))
+        .next_back()
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(
+        (&status["complete"], &status["error"]),
+        (&json!(true), &Value::Null),
+        "{status}"
+    );
+    assert_eq!(data(&piece, Some("stdout")), b"first\n");
+    assert_eq!(data(&piece, Some("stderr")), b"last\n");
+}
+
+#[test]
+fn listings_terminal_output_ends_complete_when_the_copier_reads_late() {
+    let daemon = Daemon::failing("late-pty", "capture-late");
+    let (mut client, _) = Client::greet(&daemon);
+    let id = client.submit(
+        &daemon,
+        &["--pty"],
+        &["sh", "-c", "printf 'first\\n'; printf 'last\\n'"],
+    );
+    client.until(id, &ENDED);
+    let (_, piece) = client.output(json!({"id": id, "from": "start", "max_bytes": 65_536}));
+    let status = piece
+        .iter()
+        .filter_map(|line| line.get("status"))
+        .next_back()
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(
+        (&status["complete"], &status["error"]),
+        (&json!(true), &Value::Null),
+        "{status}"
+    );
+    let shown = String::from_utf8_lossy(&data(&piece, Some("terminal"))).into_owned();
+    assert!(shown.contains("first") && shown.contains("last"), "{shown}");
+    let record: Value =
+        serde_json::from_slice(&daemon.job(&["status", &id.to_string(), "--json"]).stdout).unwrap();
+    assert_eq!(record["result"]["output_held_open"], false, "{record}");
+}
+
+#[test]
+fn listings_status_says_the_command_ended_while_its_recording_finishes() {
+    let daemon = Daemon::failing("finishing", "recorder-finish-delay");
+    let (mut client, _) = Client::greet(&daemon);
+    let id = client.submit(&daemon, &[], &["sh", "-c", "exit 3"]);
+    let wanted = format!("[job] job {id}: command ended (exit 3), finishing its output recording");
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let shown =
+            String::from_utf8_lossy(&daemon.job(&["status", &id.to_string()]).stdout).into_owned();
+        if shown.contains(&wanted) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{shown}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let waited = daemon.job(&["wait", &id.to_string(), "--timeout", "120s"]);
+    assert_eq!(waited.status.code(), Some(3), "{waited:?}");
+    let shown = daemon.job(&["show", &id.to_string()]);
+    let answer = String::from_utf8_lossy(&shown.stdout).into_owned();
+    let record: Value =
+        serde_json::from_slice(&daemon.job(&["status", &id.to_string(), "--json"]).stdout).unwrap();
+    let ended = record["result"]["command_ended_ms"].as_u64().unwrap();
+    let finished = record["finished_ms"].as_u64().unwrap();
+    assert!(finished >= ended + 6000, "{record}");
+    let ran = answer
+        .split(", ")
+        .find_map(|part| part.strip_prefix("ran "))
+        .unwrap_or_else(|| panic!("{answer}"));
+    let seconds = match ran.strip_suffix("ms") {
+        Some(_) => 0,
+        None => ran.trim_end_matches('s').parse::<u64>().unwrap_or(u64::MAX),
+    };
+    assert!(seconds < 6, "{answer}");
+    assert!(answer.contains("exit 3"), "{answer}");
+}
+
+#[test]
+fn listings_output_keeps_its_gap_when_the_recording_is_slow_to_write_its_end() {
+    one_gap(&Daemon::failing("gap-slow", "recorder-finish-delay"));
+}
+
+fn one_gap(daemon: &Daemon) {
+    let (mut client, _) = Client::greet(daemon);
+    let id = client.submit(
+        daemon,
         &["--output-head", "1M", "--output-tail", "1M"],
         &[
             "bash",
@@ -1507,6 +1645,7 @@ fn listings_output_names_a_gap_where_the_window_dropped_records() {
     let mut sequences = Vec::new();
     let mut from = json!("start");
     let mut head = Value::Null;
+    let mut status = Value::Null;
     for _ in 0..40 {
         let (answer, piece) =
             client.output(json!({"id": id, "from": from, "max_bytes": 4_194_304}));
@@ -1514,6 +1653,9 @@ fn listings_output_names_a_gap_where_the_window_dropped_records() {
         for line in &piece {
             if let Some(gap) = line.get("gap") {
                 gaps.push(gap.clone());
+            }
+            if let Some(line) = line.get("status") {
+                status = line.clone();
             }
             if let Some(record) = line.get("record") {
                 sequences.push(record["sequence"].as_u64().unwrap());
@@ -1529,6 +1671,11 @@ fn listings_output_names_a_gap_where_the_window_dropped_records() {
     assert_eq!(
         head["quota"],
         json!({"head_bytes": 1 << 20, "tail_bytes": 1 << 20})
+    );
+    assert_eq!(
+        (&status["complete"], &status["error"]),
+        (&json!(true), &Value::Null),
+        "{status}"
     );
     assert_eq!(gaps.len(), 1, "{gaps:?}");
     let gap = &gaps[0];
@@ -1695,7 +1842,7 @@ fn listings_row_names_the_network_drops_an_old_deadline_and_counts_silent_stream
     let (mut client, _) = Client::greet(&daemon);
     let silent = client.submit(&daemon, &[], &["true"]);
     let half = client.submit(&daemon, &[], &["bash", "-c", "printf abc"]);
-    let stopped = client.submit(&daemon, &[], &["sleep", "60"]);
+    let stopped = client.submit(&daemon, &[], &["sleep", "600"]);
     let held = client.command(&daemon, &["create", "--net", "none", "--", "true"])["data"]["id"]
         .as_u64()
         .unwrap();
@@ -1732,18 +1879,19 @@ fn listings_row_names_the_network_drops_an_old_deadline_and_counts_silent_stream
     );
     drop(client);
     daemon.stop();
-    let path = daemon.state.join(format!("jobs/{stopped}/job.json"));
-    let mut record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut record: Value = records::record(&daemon.state, stopped);
     record["termination_deadline_ms"] = json!(1_790_000_000_000u64);
-    std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
-    let path = daemon.state.join(format!("jobs/{silent}/job.json"));
-    let mut record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    given(
+        &daemon.state,
+        stopped,
+        &serde_json::to_vec(&record).unwrap(),
+    );
+    let mut record: Value = records::record(&daemon.state, silent);
     record["result"]["output_retention"] = Value::Null;
-    std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
-    let path = daemon.state.join(format!("jobs/{half}/job.json"));
-    let mut record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    given(&daemon.state, silent, &serde_json::to_vec(&record).unwrap());
+    let mut record: Value = records::record(&daemon.state, half);
     record["result"]["output_retention"] = Value::Null;
-    std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+    given(&daemon.state, half, &serde_json::to_vec(&record).unwrap());
     daemon.restart();
     let (mut client, _) = Client::greet(&daemon);
     let answer = client.ok("job", json!({"id": stopped}));

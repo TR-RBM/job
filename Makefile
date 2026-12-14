@@ -24,6 +24,8 @@ FILES = \
 	$(zshdir)/_job \
 	$(unitdir)/system/jobd.service \
 	$(unitdir)/user/jobd.service \
+	$(unitdir)/user/jobd-on-demand.socket \
+	$(unitdir)/user/jobd-on-demand.service \
 	$(docdir)/LICENSE \
 	$(docdir)/administration.md \
 	$(docdir)/migration.md \
@@ -52,6 +54,10 @@ install:
 	chmod 0644 $(DESTDIR)$(unitdir)/system/jobd.service
 	sed 's|@bindir@|$(bindir)|g' deploy/systemd/jobd-user.service.in > $(DESTDIR)$(unitdir)/user/jobd.service
 	chmod 0644 $(DESTDIR)$(unitdir)/user/jobd.service
+	sed 's|@bindir@|$(bindir)|g' deploy/systemd/jobd-on-demand.socket.in > $(DESTDIR)$(unitdir)/user/jobd-on-demand.socket
+	chmod 0644 $(DESTDIR)$(unitdir)/user/jobd-on-demand.socket
+	sed 's|@bindir@|$(bindir)|g' deploy/systemd/jobd-on-demand.service.in > $(DESTDIR)$(unitdir)/user/jobd-on-demand.service
+	chmod 0644 $(DESTDIR)$(unitdir)/user/jobd-on-demand.service
 	sed 's|@bindir@|$(bindir)|g' deploy/runit/job/run.in > $(DESTDIR)$(docdir)/runit/run
 	chmod 0755 $(DESTDIR)$(docdir)/runit/run
 	$(INSTALL) -m 0644 LICENSE $(DESTDIR)$(docdir)/LICENSE

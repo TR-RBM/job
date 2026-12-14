@@ -53,7 +53,7 @@ const CATALOGUE: &[(&str, &str)] = &[
     ),
     ("exit status", "Rückgabewert"),
     ("cancelled", "abgebrochen"),
-    ("stopping", "wird angehalten"),
+    ("stopping", "endend"),
     ("already ended", "schon beendet"),
     ("no such Job", "kein solcher Job"),
     ("removed", "entfernt"),
@@ -77,12 +77,7 @@ const CATALOGUE: &[(&str, &str)] = &[
 ];
 
 pub fn message(key: &str) -> String {
-    let locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
-        .iter()
-        .filter_map(|name| std::env::var(name).ok())
-        .find(|v| !v.is_empty())
-        .unwrap_or_default();
-    if locale.starts_with("de") {
+    if crate::reader::german() {
         CATALOGUE
             .iter()
             .find(|(en, _)| *en == key)

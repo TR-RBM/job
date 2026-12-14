@@ -251,3 +251,7 @@ pub fn socket_beside(state: &Path) -> PathBuf {
 pub fn enter_system_mode() {
     unsafe { std::env::set_var("JOB_SYSTEM", "1") };
 }
+
+pub fn enter_user_mode() {
+    unsafe { std::env::set_var("JOB_SYSTEM", "0") };
+}

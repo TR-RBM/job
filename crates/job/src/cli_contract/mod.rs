@@ -44,6 +44,25 @@ pub fn argv(
     Ok(words.to_vec())
 }
 
+const SHELL_SYNTAX: &[char] = &['&', '|', ';', '<', '>', '(', ')', '$', '`'];
+
+pub fn shell_line(argv: &[String], cwd: &std::path::Path) -> Result<(), String> {
+    let Some(program) = argv.first() else {
+        return Ok(());
+    };
+    if !program.contains(|c: char| c.is_whitespace() || SHELL_SYNTAX.contains(&c))
+        || cwd.join(program).is_file()
+    {
+        return Ok(());
+    }
+    Err(format!(
+        "{}: {program}",
+        message(
+            "the program after -- is a shell line, not a program; give a shell with --shell bash or write -- bash -c '...'"
+        )
+    ))
+}
+
 pub fn exit_status(job: &Job) -> u8 {
     if job.state == State::Lost || job.result.as_ref().is_some_and(|r| r.start_error.is_some()) {
         return 125;
@@ -172,5 +191,64 @@ impl WaitOptions {
             summary,
             compatibility,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn words(list: &[&str]) -> Vec<String> {
+        list.iter().map(|word| (*word).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_shell_line_given_as_the_program_is_refused_before_it_is_queued() {
+        let cwd = std::env::temp_dir();
+        for line in [
+            "cd /tmp && tools/merge agent/x/y",
+            "cargo test | tail",
+            "a; b",
+            "VAR=x cargo build",
+            "make > log",
+            "echo $(date)",
+        ] {
+            let refused = shell_line(&words(&[line]), &cwd).unwrap_err();
+            assert!(refused.contains("bash -c"), "{refused}");
+            assert!(refused.ends_with(line), "{refused}");
+        }
+    }
+
+    #[test]
+    fn a_program_with_its_arguments_or_an_explicit_shell_is_left_alone() {
+        let cwd = std::env::temp_dir();
+        assert!(shell_line(&words(&["cargo", "test", "--", "a && b"]), &cwd).is_ok());
+        assert!(shell_line(&words(&["bash", "-c", "cd /tmp && make"]), &cwd).is_ok());
+        assert!(
+            shell_line(
+                &argv(&words(&["cd /tmp && make"]), Some("bash"), false).unwrap(),
+                &cwd
+            )
+            .is_ok()
+        );
+        assert!(
+            shell_line(
+                &argv(&words(&["cd /tmp && make"]), None, true).unwrap(),
+                &cwd
+            )
+            .is_ok()
+        );
+        assert!(shell_line(&[], &cwd).is_ok());
+    }
+
+    #[test]
+    fn a_program_whose_file_name_has_a_space_still_runs() {
+        let dir = std::env::temp_dir().join(format!("job-shell-line-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("my tool"), "#!/bin/sh\n").unwrap();
+        assert!(shell_line(&words(&["./my tool", "x"]), &dir).is_ok());
+        assert!(shell_line(&words(&["./my tool && x"]), &dir).is_err());
+        std::fs::remove_file(dir.join("my tool")).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
     }
 }

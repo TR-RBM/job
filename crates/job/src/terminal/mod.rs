@@ -24,10 +24,14 @@ const MAX_FRAME: usize = 1024 * 1024;
 const MAX_PENDING: usize = 2 * MAX_FRAME;
 const MAX_INPUT: usize = 64 * 1024;
 const MAX_CLIENTS: usize = 64;
+const HELD_BYTES: usize = 1024 * 1024;
+const HISTORY_ROWS: usize = 2000;
+const PARSE_STEP: usize = 512;
 const INPUT: u8 = 1;
 const RESIZE: u8 = 2;
 const OUTPUT: u8 = 3;
 const EXIT: u8 = 4;
+const HISTORY: u8 = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Size {
@@ -152,22 +156,19 @@ impl Pty {
     pub fn serve(mut self, log: Recorder, ended: Receiver<i32>) -> crate::streams::Outcome {
         let log = OutputLog::start(log);
         drop(self.slave.take());
-        let mut parser = vt100::Parser::new_with_callbacks(
-            self.size.rows,
-            self.size.cols,
-            0,
-            Replies::default(),
-        );
+        let mut screens = Screens::new(self.size);
         let mut clients: Vec<Peer> = Vec::new();
         let mut input = VecDeque::new();
         let mut ending = None;
         let mut closed = false;
         let mut buffer = [0u8; 8192];
+        crate::durability::failpoint::pause("capture-late");
         loop {
             if ending.is_none()
                 && let Ok(code) = ended.try_recv()
             {
                 ending = Some((code, Instant::now() + Duration::from_secs(1)));
+                crate::durability::failpoint::pause("capture-late");
             }
             if ending.is_none() {
                 for _ in 0..MAX_CLIENTS {
@@ -197,6 +198,9 @@ impl Pty {
                         }
                     };
                     match message {
+                        (HISTORY, bytes) if bytes.is_empty() && peer.size.is_none() => {
+                            peer.history = true;
+                        }
                         (RESIZE, bytes) if bytes.len() == 4 => {
                             let size = Size {
                                 rows: u16::from_be_bytes([bytes[0], bytes[1]]),
@@ -207,7 +211,12 @@ impl Pty {
                                 break;
                             }
                             if peer.size.is_none() {
-                                peer.send(OUTPUT, &parser.screen().state_formatted());
+                                if peer.history {
+                                    let lines =
+                                        history_lines(screens.parser.screen_mut(), screens.kept);
+                                    peer.send(OUTPUT, &history_bytes(&lines, size.rows));
+                                }
+                                peer.send(OUTPUT, &screens.visible.screen().state_formatted());
                             }
                             peer.size = Some(size);
                         }
@@ -233,9 +242,10 @@ impl Pty {
                     cols: sizes.iter().map(|s| s.cols).min().unwrap(),
                 };
                 if size != self.size && size.apply(self.master.as_raw_fd()).is_ok() {
+                    lift(&mut screens, self.size, size, &mut clients);
                     self.size = size;
-                    parser.screen_mut().set_size(size.rows, size.cols);
-                    broadcast(&mut clients, &parser.screen().state_formatted());
+                    screens.set_size(size);
+                    broadcast(&mut clients, &screens.visible.screen().state_formatted());
                 }
             }
             if !input.is_empty() {
@@ -253,13 +263,11 @@ impl Pty {
                 Ok(0) => closed = true,
                 Ok(n) => {
                     log.write(&buffer[..n]);
-                    let previous = parser.screen().clone();
-                    parser.process(&buffer[..n]);
-                    let replies = std::mem::take(&mut parser.callbacks_mut().bytes);
+                    show(&mut screens, &buffer[..n], &mut clients);
+                    let replies = std::mem::take(&mut screens.parser.callbacks_mut().bytes);
                     if input.len() + replies.len() <= MAX_INPUT {
                         input.extend(replies);
                     }
-                    broadcast(&mut clients, &parser.screen().state_diff(&previous));
                 }
                 Err(e) if e.raw_os_error() == Some(libc::EIO) => closed = true,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
@@ -269,6 +277,7 @@ impl Pty {
                 if peer.flush().is_err() {
                     peer.dead = true;
                 }
+                catch_up(peer, &mut screens.parser, false);
             }
             clients.retain(|peer| {
                 !peer.dead
@@ -277,7 +286,22 @@ impl Pty {
             if let Some((code, deadline)) = ending
                 && (closed || Instant::now() >= deadline)
             {
+                let mut taken = 0;
+                while !closed && taken <= HELD_BYTES {
+                    match self.master.read(&mut buffer) {
+                        Ok(0) => closed = true,
+                        Ok(n) => {
+                            taken += n;
+                            log.write(&buffer[..n]);
+                            show(&mut screens, &buffer[..n], &mut clients);
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(_) => closed = true,
+                    }
+                }
                 for peer in &mut clients {
+                    catch_up(peer, &mut screens.parser, true);
                     peer.send(EXIT, &code.to_be_bytes());
                 }
                 let deadline = Instant::now() + Duration::from_millis(200);
@@ -310,7 +334,9 @@ impl Pty {
             }));
             unsafe { libc::poll(polls.as_mut_ptr(), polls.len() as _, 20) };
         }
-        log.finish()
+        let mut outcome = log.finish();
+        outcome.held_open = !closed;
+        outcome
     }
 }
 
@@ -364,9 +390,165 @@ fn own_user(stream: &UnixStream) -> bool {
     crate::service::access::shared().admits(stream).is_some()
 }
 
+fn history_len(screen: &mut vt100::Screen) -> usize {
+    screen.set_scrollback(usize::MAX);
+    let len = screen.scrollback();
+    screen.set_scrollback(0);
+    len
+}
+
+struct Screens {
+    parser: vt100::Parser<Replies>,
+    visible: vt100::Parser,
+    kept: usize,
+}
+
+impl Screens {
+    fn new(size: Size) -> Self {
+        Self {
+            parser: vt100::Parser::new_with_callbacks(
+                size.rows,
+                size.cols,
+                HISTORY_ROWS,
+                Replies::default(),
+            ),
+            visible: vt100::Parser::new(size.rows, size.cols, 0),
+            kept: 0,
+        }
+    }
+
+    fn set_size(&mut self, size: Size) {
+        self.parser.screen_mut().set_size(size.rows, size.cols);
+        self.visible.screen_mut().set_size(size.rows, size.cols);
+    }
+}
+
+fn show(screens: &mut Screens, bytes: &[u8], clients: &mut [Peer]) {
+    let previous = screens.visible.screen().clone();
+    screens.visible.process(bytes);
+    let diff = screens.visible.screen().state_diff(&previous);
+    let parser = &mut screens.parser;
+    let kept = &mut screens.kept;
+    let mut scrolled = 0;
+    let mut cleared = false;
+    for step in bytes.chunks(PARSE_STEP) {
+        let alternate = parser.screen().alternate_screen();
+        let before = history_len(parser.screen_mut());
+        if before > 0 {
+            parser.screen_mut().set_scrollback(1);
+        }
+        parser.process(step);
+        let pushed = if parser.screen().alternate_screen() != alternate {
+            0
+        } else if before > 0 {
+            parser.screen().scrollback().saturating_sub(1)
+        } else {
+            history_len(parser.screen_mut())
+        };
+        parser.screen_mut().set_scrollback(0);
+        if std::mem::take(&mut parser.callbacks_mut().cleared) {
+            cleared = true;
+            scrolled = 0;
+            *kept = 0;
+        } else {
+            scrolled = (scrolled + pushed).min(HISTORY_ROWS);
+            *kept = (*kept + pushed).min(HISTORY_ROWS);
+        }
+    }
+    for peer in clients.iter_mut() {
+        if peer.size.is_none() {
+            continue;
+        }
+        if peer.history {
+            if cleared {
+                peer.wiped = true;
+                peer.owed = 0;
+            }
+            peer.owed = (peer.owed + scrolled).min(HISTORY_ROWS);
+            if peer.owed > 0 || peer.wiped || (peer.stale && !diff.is_empty()) {
+                peer.stale = true;
+                catch_up(peer, parser, false);
+                continue;
+            }
+        }
+        if !diff.is_empty() {
+            peer.send(OUTPUT, &diff);
+        }
+    }
+}
+
+fn catch_up(peer: &mut Peer, parser: &mut vt100::Parser<Replies>, force: bool) {
+    let Some(size) = peer.size else {
+        return;
+    };
+    if !peer.stale || (!force && peer.tx.len() > MAX_PENDING / 4) {
+        return;
+    }
+    let mut bytes = if peer.wiped {
+        b"\x1b[3J".to_vec()
+    } else {
+        Vec::new()
+    };
+    if peer.owed > 0 {
+        bytes.extend(history_bytes(
+            &history_lines(parser.screen_mut(), peer.owed),
+            size.rows,
+        ));
+    }
+    if !bytes.is_empty() {
+        peer.send(OUTPUT, &bytes);
+    }
+    peer.send(OUTPUT, &parser.screen().state_formatted());
+    peer.owed = 0;
+    peer.wiped = false;
+    peer.stale = false;
+}
+
+fn lift(screens: &mut Screens, from: Size, to: Size, clients: &mut [Peer]) {
+    let (row, col) = screens.visible.screen().cursor_position();
+    if screens.visible.screen().alternate_screen() || row < to.rows {
+        return;
+    }
+    let rows = row + 1 - to.rows;
+    let mut bytes = format!("\x1b[{};1H", from.rows).into_bytes();
+    bytes.extend(std::iter::repeat_n(b'\n', usize::from(rows)));
+    bytes.extend(format!("\x1b[{};{}H", row - rows + 1, col + 1).bytes());
+    show(screens, &bytes, clients);
+}
+
+fn history_lines(screen: &mut vt100::Screen, count: usize) -> Vec<Vec<u8>> {
+    let count = count.min(history_len(screen));
+    let (_, cols) = screen.size();
+    let mut lines = Vec::new();
+    let mut size = 0;
+    for back in 1..=count {
+        screen.set_scrollback(back);
+        let line = screen.rows_formatted(0, cols).next().unwrap_or_default();
+        size += line.len() + 16;
+        if size > MAX_FRAME / 2 {
+            break;
+        }
+        lines.push(line);
+    }
+    screen.set_scrollback(0);
+    lines.reverse();
+    lines
+}
+
+fn history_bytes(lines: &[Vec<u8>], rows: u16) -> Vec<u8> {
+    let mut out = Vec::new();
+    for line in lines {
+        out.extend_from_slice(b"\x1b[m\x1b[H\x1b[K");
+        out.extend_from_slice(line);
+        out.extend_from_slice(format!("\x1b[m\x1b[{rows};1H\n").as_bytes());
+    }
+    out
+}
+
 #[derive(Default)]
 struct Replies {
     bytes: Vec<u8>,
+    cleared: bool,
 }
 
 impl vt100::Callbacks for Replies {
@@ -378,10 +560,14 @@ impl vt100::Callbacks for Replies {
         params: &[&[u16]],
         c: char,
     ) {
+        let first = params.first().and_then(|p| p.first()).copied().unwrap_or(0);
+        if (i1, c, first) == (None, 'J', 3) {
+            self.cleared = true;
+            return;
+        }
         if self.bytes.len() > MAX_INPUT {
             return;
         }
-        let first = params.first().and_then(|p| p.first()).copied().unwrap_or(0);
         match (i1, c, first) {
             (None, 'n', 5) => self.bytes.extend(b"\x1b[0n"),
             (None, 'n', 6) => {
@@ -399,6 +585,10 @@ impl vt100::Callbacks for Replies {
 struct Peer {
     stream: UnixStream,
     size: Option<Size>,
+    history: bool,
+    owed: usize,
+    wiped: bool,
+    stale: bool,
     rx: Vec<u8>,
     tx: VecDeque<u8>,
     dead: bool,
@@ -410,6 +600,10 @@ impl Peer {
         Self {
             stream,
             size: None,
+            history: false,
+            owed: 0,
+            wiped: false,
+            stale: false,
             rx: Vec::new(),
             tx: VecDeque::new(),
             dead: false,

@@ -55,6 +55,15 @@ pub struct Config {
     pub network: crate::netpolicy::Network,
     #[serde(default, skip_serializing_if = "crate::metrics::Settings::unset")]
     pub metrics: crate::metrics::Settings,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::service::level::Settings::unset"
+    )]
+    pub service: crate::service::level::Settings,
+    #[serde(default, skip_serializing_if = "crate::management::Settings::unset")]
+    pub management: crate::management::Settings,
+    #[serde(default, skip_serializing_if = "crate::slots::Settings::unset")]
+    pub system: crate::slots::Settings,
 }
 
 impl Default for Config {
@@ -72,6 +81,9 @@ impl Default for Config {
             events: Default::default(),
             network: Default::default(),
             metrics: Default::default(),
+            service: Default::default(),
+            management: Default::default(),
+            system: Default::default(),
         }
     }
 }
@@ -104,6 +116,7 @@ impl Config {
         config.events.validate().map_err(io::Error::other)?;
         config.network.validate().map_err(io::Error::other)?;
         config.metrics.validate().map_err(io::Error::other)?;
+        config.service.validate().map_err(io::Error::other)?;
         config
             .network
             .validate_presets(&config.presets)

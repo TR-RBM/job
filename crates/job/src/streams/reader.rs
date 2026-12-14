@@ -60,16 +60,24 @@ fn directory(store: &Store, id: u64, attempt: u64) -> io::Result<(File, Job)> {
             result => result?,
         };
         let path = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
-        let mut bytes = Vec::new();
-        regular(&path.join("job.json"))?
-            .take(16_777_217)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() > 16_777_216 {
-            return Err(invalid());
-        }
-        let job: Job = serde_json::from_slice(&bytes)?;
+        let job = if current.attempt == attempt {
+            current.clone()
+        } else {
+            store.read_attempt(id, attempt).ok_or_else(invalid)?
+        };
         if job.id == id && job.attempt == attempt {
-            return Ok((dir, job));
+            if current.attempt != attempt {
+                return Ok((dir, job));
+            }
+            return match OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(path.join(crate::store::RUN))
+            {
+                Ok(run) => Ok((run, job)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok((dir, job)),
+                Err(error) => Err(error),
+            };
         }
     }
     Err(invalid())

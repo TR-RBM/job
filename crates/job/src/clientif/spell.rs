@@ -25,6 +25,9 @@ pub fn stop(kind: StopKind) -> &'static str {
         StopKind::WorkingDirectoryGone => "working_directory_gone",
         StopKind::LimitChanged => "limit_changed",
         StopKind::DaemonLost => "daemon_lost",
+        StopKind::GuardRefused => "guard_refused",
+        StopKind::GuardUnavailable => "guard_unavailable",
+        StopKind::Shutdown => "shutdown",
     }
 }
 

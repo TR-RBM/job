@@ -87,7 +87,7 @@ pub fn pump(id: u64) {
     let path = crate::store::Store {
         root: crate::store::Store::default_root(),
     }
-    .job_dir(id)
+    .supervised(id)
     .join(SOCKET);
     std::thread::spawn(move || {
         let mut stream = loop {

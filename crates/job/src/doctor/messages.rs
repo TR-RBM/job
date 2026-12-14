@@ -162,8 +162,8 @@ const CATALOGUE: &[(&str, &str)] = &[
         "no_new_privs lässt sich abfragen; bei diesem Befehl ist es {state}",
     ),
     (
-        "the kernel knows capabilities 0 to {last}",
-        "der Kernel kennt die Capabilities 0 bis {last}",
+        "the kernel supports capabilities 0 to {last}",
+        "der Kernel unterstützt die Capabilities 0 bis {last}",
     ),
     (
         "process file descriptors work",
@@ -356,19 +356,101 @@ const CATALOGUE: &[(&str, &str)] = &[
         "loginctl enable-linger {user}",
     ),
     (
-        "usage: job doctor [--json] [--system]",
-        "Aufruf: job doctor [--json] [--system]",
+        "usage: job doctor [--json] [--system] [--user]",
+        "Aufruf: job doctor [--json] [--system] [--user]",
     ),
     ("Do:", "Zu tun:"),
+    ("level 1 (on demand)", "Stufe 1 (bei Bedarf)"),
+    ("level 2 (user service)", "Stufe 2 (Benutzerdienst)"),
+    ("level 3 (system service)", "Stufe 3 (Systemdienst)"),
+    (
+        "the service runs at {level}",
+        "der Dienst läuft auf {level}",
+    ),
+    (
+        "the service was started directly, without --level",
+        "der Dienst wurde direkt gestartet, ohne --level",
+    ),
+    (
+        "not available at this level: {features}",
+        "auf dieser Stufe nicht verfügbar: {features}",
+    ),
+    (
+        "{detail}; no service runs, and these Jobs run without time limits or watching: {ids}",
+        "{detail}; kein Dienst läuft, und diese Jobs laufen ohne Zeitgrenzen und ohne Überwachung: {ids}",
+    ),
+    (
+        "start the service with any job command, for example job list",
+        "starte den Dienst mit einem beliebigen job-Befehl, zum Beispiel job list",
+    ),
+    (
+        "a running service started with --level",
+        "ein laufender Dienst, gestartet mit --level",
+    ),
+    (
+        "add {line} under [service] in the configuration",
+        "füge {line} unter [service] in die Konfiguration ein",
+    ),
+    (
+        "{detail}; {sessions} sets KillUserProcesses=yes, so a service started on demand and its Jobs end at logout",
+        "{detail}; {sessions} setzt KillUserProcesses=yes, also enden ein bei Bedarf gestarteter Dienst und seine Jobs beim Abmelden",
+    ),
+    (
+        "run the service at level 2 (a user service with lingering) where work must outlive a login",
+        "lass den Dienst auf Stufe 2 laufen (ein Benutzerdienst mit Lingering), wo Arbeit eine Anmeldung überdauern muss",
+    ),
+    (
+        "no service runs; at level 1 the next job command starts one, and it ends when it has been idle",
+        "kein Dienst läuft; auf Stufe 1 startet der nächste job-Befehl einen, und er endet, wenn er untätig war",
+    ),
+    (
+        "no socket at {path} ({error}); path chosen by {rule}; a client starting the service binds it",
+        "kein Socket unter {path} ({error}); Pfad gewählt durch {rule}; ein Client, der den Dienst startet, bindet ihn",
+    ),
+    (
+        "this client is at {chosen}",
+        "dieser Client ist auf {chosen}",
+    ),
+    (
+        "this client is at {chosen}, because there is no configuration file",
+        "dieser Client ist auf {chosen}, weil es keine Konfigurationsdatei gibt",
+    ),
+    (
+        "this client never starts the service, because the configuration {path} names no level under [service]; a service manager is taken to start it",
+        "dieser Client startet den Dienst nie, weil die Konfiguration {path} keine Stufe unter [service] nennt; es wird angenommen, dass ein Dienstverwalter ihn startet",
+    ),
+    (
+        "{detail}; a service manager runs or has enabled jobd ({what}), but this client starts a service on demand whenever the managed one is down",
+        "{detail}; ein Dienstverwalter führt jobd aus oder hat ihn aktiviert ({what}), aber dieser Client startet bei Bedarf einen Dienst, wann immer der verwaltete nicht läuft",
+    ),
+    (
+        "the kernel names the peer of a socket by a pidfd (SO_PEERPIDFD)",
+        "der Kernel benennt die Gegenseite eines Sockets durch einen pidfd (SO_PEERPIDFD)",
+    ),
+    (
+        "the kernel cannot name the peer of a socket by a pidfd (SO_PEERPIDFD)",
+        "der Kernel kann die Gegenseite eines Sockets nicht durch einen pidfd benennen (SO_PEERPIDFD)",
+    ),
+    (
+        "external integrations need Linux 6.5 or later",
+        "externe Integrationen brauchen Linux 6.5 oder neuer",
+    ),
+    (
+        "{path} can be reached by the users of the integrations {names}",
+        "{path} ist für die Benutzer der Integrationen {names} erreichbar",
+    ),
+    (
+        "the integrations {names} run as other users, who cannot reach {path} in a directory closed to them",
+        "die Integrationen {names} laufen unter anderen Benutzern, die {path} in einem für sie verschlossenen Verzeichnis nicht erreichen",
+    ),
+    (
+        "run the system service, whose runtime directory other users can pass through, or let those integrations run as the service's user",
+        "lass den Systemdienst laufen, dessen Laufzeitverzeichnis andere Benutzer durchqueren dürfen, oder lass diese Integrationen unter dem Benutzer des Dienstes laufen",
+    ),
 ];
 
 pub fn message(english: &str, values: &[(&str, String)]) -> String {
-    let locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
-        .iter()
-        .filter_map(|key| std::env::var(key).ok())
-        .find(|value| !value.is_empty())
-        .unwrap_or_default();
-    let template = if locale.starts_with("de") {
+    let template = if crate::reader::german() {
         CATALOGUE
             .iter()
             .find(|(key, _)| *key == english)

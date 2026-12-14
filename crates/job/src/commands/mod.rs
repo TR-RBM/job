@@ -8,24 +8,72 @@ pub mod output;
 mod sets;
 mod table;
 
-pub use help::synopsis;
+pub use help::{synopsis, table};
 pub use messages::{german, message, message_in};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Jobs {
+    Unended,
+    Any,
+    Ended,
+    Held,
+    Waiting,
+    Running,
+    Suspended,
+    Active,
+    Updatable,
+    Terminal,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Io {
+    Max,
+    Weight,
+    BfqWeight,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Value {
-    JobId,
-    AnyJobId,
-    JobIdSet,
-    EndedJobIdSet,
+    JobId(Jobs),
+    JobIdSet(Jobs),
+    JobOrPath(Jobs),
     QueuePath,
     GroupPath,
+    ObjectPath,
     File,
     Dir,
     Words(&'static [&'static [&'static str]]),
+    List {
+        kind: &'static str,
+        alone: &'static [&'static str],
+        items: &'static [&'static str],
+    },
+    Either(&'static [&'static str]),
     Network,
-    Preset,
+    NetworkName,
+    Profile,
+    Class,
     Signal,
     Program,
+    Host,
+    Label,
+    Session,
+    Device,
+    IoDevice(Io),
+    Attempt,
+    Monitor,
+    Operation,
+    Service,
+    Image,
+    Integration,
+    Key,
+    User,
+    Mandate,
+    Change,
+    SystemImage,
+    ImagePackage,
+    Partition,
+    Package,
     Free,
 }
 
@@ -83,6 +131,7 @@ pub enum Check {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Command {
     pub path: &'static [&'static str],
+    pub short: Option<&'static str>,
     pub section: Section,
     pub summary: &'static str,
     pub groups: &'static [Group],
@@ -100,6 +149,18 @@ pub struct Command {
 impl Command {
     pub fn name(&self) -> String {
         self.path.join(" ")
+    }
+
+    pub fn short_name(&self) -> Option<String> {
+        let words: Vec<&str> = (1..=self.path.len())
+            .map(|depth| {
+                all()
+                    .find(|known| known.path == &self.path[..depth])
+                    .and_then(|known| known.short)
+                    .unwrap_or(self.path[depth - 1])
+            })
+            .collect();
+        (words != self.path).then(|| words.join(" "))
     }
 
     pub fn groups(&self) -> Vec<&'static Group> {
@@ -149,6 +210,7 @@ pub fn all() -> impl Iterator<Item = &'static Command> {
         .chain(table::QUEUE.iter())
         .chain(table::GROUP.iter())
         .chain(table::PRESETS.iter())
+        .chain(table::INTEGRATION.iter())
 }
 
 pub fn resolve(words: &[String]) -> Option<&'static Command> {
@@ -162,6 +224,68 @@ pub fn resolve(words: &[String]) -> Option<&'static Command> {
                     .all(|(name, word)| name == word)
         })
         .max_by_key(|command| command.path.len())
+}
+
+fn named(words: &[String], depth: usize, word: &str) -> Option<&'static Command> {
+    let below = |command: &&'static Command| {
+        command.path.len() == depth + 1
+            && command
+                .path
+                .iter()
+                .zip(&words[..depth])
+                .all(|(name, word)| name == word)
+    };
+    all()
+        .filter(below)
+        .find(|command| command.path[depth] == word)
+        .or_else(|| {
+            all()
+                .filter(below)
+                .find(|command| command.short == Some(word))
+        })
+}
+
+fn canonical(words: &[String]) -> Vec<String> {
+    let mut words = words.to_vec();
+    let mut depth = 0;
+    while depth < words.len() {
+        let Some(command) = named(&words, depth, &words[depth]) else {
+            break;
+        };
+        words[depth] = command.path[depth].to_owned();
+        depth += 1;
+    }
+    words
+}
+
+pub fn spelled_out(words: &[String]) -> Vec<String> {
+    let mut words = canonical(words);
+    let Some(command) = resolve(&words) else {
+        return words;
+    };
+    let start = command.path.len();
+    if command.check != Check::None {
+        let long: Vec<(usize, &'static str)> = scan(command, &words[start..], true)
+            .into_iter()
+            .filter_map(|token| match token {
+                Token::Option { option, at, .. }
+                    if option.short == Some(words[start + at].as_str()) =>
+                {
+                    Some((start + at, option.long))
+                }
+                _ => None,
+            })
+            .collect();
+        for (at, name) in long {
+            words[at] = name.to_owned();
+        }
+    }
+    if command.path == ["help"] {
+        let asked = canonical(&words[start..]);
+        words.truncate(start);
+        words.extend(asked);
+    }
+    words
 }
 
 enum Token<'a> {
@@ -446,14 +570,30 @@ pub fn arguments() -> Vec<String> {
     output::arguments().to_vec()
 }
 
+fn scope(word: &str) -> Option<bool> {
+    match word {
+        "--system" => Some(true),
+        "--user" => Some(false),
+        _ => None,
+    }
+}
+
 fn global(args: &mut Vec<String>) {
-    while args.first().is_some_and(|word| {
-        table::GLOBAL
-            .options
-            .iter()
-            .any(|option| option.long == word)
-    }) {
+    let mut chosen = None;
+    while let Some(system) = args.first().and_then(|word| scope(word)) {
         args.remove(0);
+        if chosen.is_some_and(|earlier| earlier != system) {
+            eprintln!("job: {}", message("--user and --system exclude each other"));
+            std::process::exit(i32::from(crate::EXIT_SERVICE_ERROR));
+        }
+        chosen = Some(system);
+    }
+    match chosen {
+        Some(true) => crate::paths::enter_system_mode(),
+        Some(false) => crate::paths::enter_user_mode(),
+        None => {}
+    }
+    if std::env::var_os("JOB_SYSTEM").is_none() && crate::services::root_under_job_init() {
         crate::paths::enter_system_mode();
     }
 }
@@ -461,6 +601,52 @@ fn global(args: &mut Vec<String>) {
 fn rewritten() -> (Vec<String>, Option<&'static str>) {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     global(&mut args);
+    if let Some(answer) = crate::grammar::help_request(&args) {
+        match answer {
+            Ok(text) => {
+                println!("{text}");
+                std::process::exit(0);
+            }
+            Err(refusal) => {
+                eprintln!("{}: {refusal}", crate::grammar::program());
+                std::process::exit(i32::from(crate::EXIT_SERVICE_ERROR));
+            }
+        }
+    }
+    if let Some(asked) = crate::grammar::question(&args) {
+        let refused = |text: String| -> ! {
+            eprintln!("{}: {text}", crate::grammar::program());
+            std::process::exit(i32::from(crate::EXIT_SERVICE_ERROR));
+        };
+        if unsafe { libc::isatty(0) } != 1 {
+            refused(
+                message("{line} asks before it acts; add force to act without asking")
+                    .replace("{line}", &asked),
+            );
+        }
+        eprint!(
+            "{} ",
+            message("{line}: type yes to go on:").replace("{line}", &asked)
+        );
+        let mut answer = String::new();
+        if std::io::stdin().read_line(&mut answer).is_err() || answer.trim_end() != "yes" {
+            eprintln!(
+                "{}: {}",
+                crate::grammar::program(),
+                message("nothing was done")
+            );
+            std::process::exit(1);
+        }
+    }
+    let args = match crate::grammar::translated(&args) {
+        Ok(Some(earlier)) => earlier,
+        Ok(None) => args,
+        Err(refusal) => {
+            eprintln!("{}: {refusal}", crate::grammar::program());
+            std::process::exit(i32::from(crate::EXIT_SERVICE_ERROR));
+        }
+    };
+    let mut args = spelled_out(&args);
     let Some(command) = resolve(&args) else {
         return (args, None);
     };
@@ -534,5 +720,17 @@ pub fn dispatch(args: &[String]) -> Result<Option<ExitCode>, String> {
         ["explain"] => inspect::explained(command, rest),
         ["queue", "list"] | ["group", "list"] => inspect::objects(command, rest),
         _ => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scope;
+
+    #[test]
+    fn only_the_two_service_words_choose_a_service() {
+        assert_eq!(scope("--system"), Some(true));
+        assert_eq!(scope("--user"), Some(false));
+        assert_eq!(scope("list"), None);
     }
 }

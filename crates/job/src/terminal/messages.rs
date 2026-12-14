@@ -36,8 +36,16 @@ const CATALOGUE: &[(&str, &str)] = &[
         "die Trenntaste `{key}` ist weder ctrl-BUCHSTABE, ctrl-], ctrl-\\, ctrl-^, ctrl-_ noch none",
     ),
     (
-        "usage: job attach ID [--detach-key KEY|none]",
-        "Aufruf: job attach ID [--detach-key KEY|none]",
+        "the job service does not keep terminal history; attach without --history",
+        "der job-Dienst hebt keinen Terminalverlauf auf; verbinde dich ohne --history",
+    ),
+    (
+        "terminal {id} was started by an earlier job service and keeps no history; attach without --history",
+        "Terminal {id} wurde von einem früheren job-Dienst gestartet und hebt keinen Verlauf auf; verbinde dich ohne --history",
+    ),
+    (
+        "usage: job attach ID [--detach-key KEY|none] [--history]",
+        "Aufruf: job attach ID [--detach-key KEY|none] [--history]",
     ),
     (
         "Terminal detach key: job attach ID --detach-key KEY|none; environment JOB_DETACH_KEY; service configuration [terminal] detach_key",
@@ -95,12 +103,7 @@ pub fn help() -> String {
 }
 
 pub fn message(english: &str, values: &[(&str, String)]) -> String {
-    let locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
-        .iter()
-        .filter_map(|key| std::env::var(key).ok())
-        .find(|v| !v.is_empty())
-        .unwrap_or_default();
-    translate(english, values, locale.starts_with("de"))
+    translate(english, values, crate::reader::german())
 }
 
 fn translate(english: &str, values: &[(&str, String)], german: bool) -> String {

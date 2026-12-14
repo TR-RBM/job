@@ -8,7 +8,7 @@ The conversion is tested on constructed stores of every earlier schema. A conver
 
 This release writes state schema 18 and speaks protocol 20.
 
-- The `job` command and the service must come from the same release. The service speaks protocol 20 only. A command of another protocol is refused with both ranges and exit status 125, and the service decides that before it reads the request. A command older than this negotiation cannot read the refusal and reports an unreadable answer.
+- The `job` command and the service must come from the same release. The service speaks protocol 20 only. A command of another protocol is refused with both ranges and exit status 125, and the service checks that before it reads the request. A command older than this negotiation cannot read the refusal and reports an unreadable answer.
 - Between two hosts, `--on` is refused when the remote protocols differ, and the message names both.
 - The offline commands `job state validate`, `backup`, `migrate` and `restore` read schemas 1 through 18 and unversioned stores of the earlier tool. The service itself starts only on schema 18.
 - An earlier program cannot use a schema 18 directory. To go back, restore the backup that the conversion made; see [Back up and restore](#back-up-and-restore).
@@ -19,9 +19,12 @@ This release writes state schema 18 and speaks protocol 20.
 - **The socket moved.** It is `job.sock` in a runtime directory where one exists: `$XDG_RUNTIME_DIR/job/` for a user service, `/run/job/` for a system service, or the directory named by `JOB_RUNTIME_DIR`. A service without a runtime directory, such as one started by runit without a login session, and a service whose state directory is named by `JOB_STATE_DIR`, still bind `daemon.sock` in the state directory, and clients look there too. The service and its clients must see the same variables. The service holds a lock on `job.lock` beside `job.sock` while it runs, so that a second service cannot take over the same runtime directory. The complete rules are in the [administration guide](administration.md#3-the-service-and-its-delegated-cgroup).
 - **Nothing is reserved or limited by default** in the `ordinary` service profile. The `legacy` profile, chosen at conversion, keeps estimates, backfill, the default process limit and the emergency stop.
 - **A Queue made without a ceiling has none.** `job queue add NAME` without `--parallel` used to create a Queue that ran one Job at a time. It now creates a Queue without a ceiling, as `job queue create NAME` does. Write `--parallel 1` or `--max-running 1` where a new Queue must run its Jobs one after another. Queues that existed before the conversion keep one at a time as an explicit `max-running` of one.
+- **Service levels.** An installation that has a configuration file without `level` under `[service]` stays as it was: a service manager, or a person, starts the service, and clients never start one. Add `level = "user"` or `level = "system"` to say so, which `job doctor` suggests, or `level = "on-demand"` to let clients start the service themselves and have it end when idle. Only a fresh installation, without a configuration file, starts the service on demand. Service definitions should pass `--level user` or `--level system` as the shipped ones do; a `jobd` started without it still never ends when idle. The state directory gains `start.lock`, `service.json` and, at level 1, `service.log`; `job state` commands take `start.lock`, and backups leave out the locks and `service.json`.
 - **Arguments are literal and `wait` is quiet.** See the [release notes](release-notes.md#what-changed-incompatibly).
 
 ## What the state directory holds
+
+Schema 19 keeps the Jobs' records in the state log instead of files: `log/` (the log's segments and its snapshot with the index of unfinished Jobs), `archive/` (the records of ended attempts), `blobs/` (the stored environments) and `store.secret` (the key that names them). `jobs/ID/` no longer holds `job.json`, `env.json` or `submitted-env.json`, and `jobs/ID/attempts/N/` holds an earlier attempt's output only. The next Job ID and the idempotency keys are in the log too: there is no `next-id` and no `idempotency/` in a schema 19 directory. `job state migrate` takes the files of a schema 18 directory into the log of the converted one and leaves them out of it; `job state dump --source PATH --destination PATH` writes the records back as those files into a new directory, for a person to read, and the service never reads them.
 
 Beside the records an earlier store had (`jobs/ID/job.json`, `result.json`, `output.log`, the saved environments, `objects.json`, `links/`, `history.jsonl`, `next-id`, `schema.json`), a schema 18 directory can hold:
 
@@ -39,6 +42,9 @@ Beside the records an earlier store had (`jobs/ID/job.json`, `result.json`, `out
 | `jobs/ID/attempts/N/` | archived earlier attempts |
 | `scheduling.json`, `pressure.json`, `presets.json` | the scheduling ledger, pressure controller state and the archive of profile revisions |
 | `cancellations/`, `removals/`, `resource-updates/` | journals of operations that span several records |
+| `start.lock` | taken by every start of the service and by `job state`; names its last holder |
+| `service.json` | the running service's socket, process, binary and level; removed when it stops on purpose |
+| `service.log`, `service.log.1` | the log of a service started on demand |
 
 All of them are optional: a store without them is complete, and a converted store gains them as the service works. All of them are part of a backup. The runtime directory holds `job.sock`, `job.lock` and, with a socket group, `terminals/`; these are not state and are not backed up.
 

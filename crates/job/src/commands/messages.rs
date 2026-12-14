@@ -1,5 +1,9 @@
 const CATALOGUE: &[(&str, &str)] = &[
     (
+        "--on needs USER@HOST or HOST, not beginning with a dash and without spaces or control characters",
+        "--on braucht USER@HOST oder HOST, ohne Bindestrich am Anfang und ohne Leerzeichen oder Steuerzeichen",
+    ),
+    (
         "also copy records of Jobs that were executing when their processes ended; the restored service records them as lost",
         "auch Einträge von Jobs kopieren, die ausgeführt wurden, als ihre Prozesse endeten; der wiederhergestellte Dienst trägt sie als verloren ein",
     ),
@@ -34,6 +38,7 @@ const CATALOGUE: &[(&str, &str)] = &[
     ("Usage:", "Aufruf:"),
     ("Commands:", "Befehle:"),
     ("Earlier spellings:", "Frühere Schreibweisen:"),
+    ("Short form:", "Kurzform:"),
     ("Operands:", "Operanden:"),
     ("Exit status:", "Rückgabewert:"),
     ("Exit status", "Rückgabewert"),
@@ -258,15 +263,19 @@ const CATALOGUE: &[(&str, &str)] = &[
     ),
     (
         "bytes kept from the start of each output stream",
-        "Bytes, die vom Anfang jedes Ausgabestroms behalten werden",
+        "Bytes, die vom Anfang jedes Ausgabe-Streams behalten werden",
     ),
     (
         "bytes kept from the end of each output stream",
-        "Bytes, die vom Ende jedes Ausgabestroms behalten werden",
+        "Bytes, die vom Ende jedes Ausgabe-Streams behalten werden",
     ),
     (
         "the key that, followed by d, leaves the terminal",
         "die Taste, mit der du, gefolgt von d, das Terminal verlässt",
+    ),
+    (
+        "show the lines that scrolled away and keep new ones in this terminal's own scrollback",
+        "die weggescrollten Zeilen zeigen und neue im eigenen Verlauf dieses Terminals behalten",
     ),
     (
         "Detach with the detach key, Ctrl-] unless set otherwise, then d; the Job goes on.",
@@ -356,12 +365,23 @@ const CATALOGUE: &[(&str, &str)] = &[
     ),
     (
         "create held work without starting it",
-        "angehaltene Arbeit anlegen, ohne sie zu starten",
+        "zurückgehaltene Arbeit anlegen, ohne sie zu starten",
     ),
-    ("create the attempt held", "den Versuch angehalten anlegen"),
+    (
+        "create the attempt held",
+        "den Versuch zurückgehalten anlegen",
+    ),
     (
         "each of its Jobs unless a Job says --bandwidth",
         "jeder ihrer Jobs, sofern ein Job nicht --bandwidth angibt",
+    ),
+    (
+        "how many of one user's Jobs run at once",
+        "wie viele Jobs eines Benutzers zugleich laufen",
+    ),
+    (
+        "how many of one user's Jobs may wait; more are refused",
+        "wie viele Jobs eines Benutzers warten dürfen; weitere werden abgelehnt",
     ),
     (
         "earlier spelling of --max-running",
@@ -423,11 +443,11 @@ const CATALOGUE: &[(&str, &str)] = &[
     ),
     (
         "hold the waiting Jobs below a Group",
-        "die wartenden Jobs unter einer Gruppe anhalten",
+        "die wartenden Jobs unter einer Gruppe zurückhalten",
     ),
     (
         "hold the waiting Jobs of a Queue",
-        "die wartenden Jobs einer Queue anhalten",
+        "die wartenden Jobs einer Queue zurückhalten",
     ),
     (
         "how long run waits before it returns 75",
@@ -436,6 +456,82 @@ const CATALOGUE: &[(&str, &str)] = &[
     (
         "how long to wait, for example 30s",
         "wie lange gewartet wird, zum Beispiel 30s",
+    ),
+    (
+        "with --image: show a host path at INSIDE, read-only unless :rw",
+        "mit --image: einen Pfad des Hosts unter INSIDE zeigen, nur lesbar außer mit :rw",
+    ),
+    (
+        "run inside an image's root file system; what it changes is kept apart",
+        "im Wurzeldateisystem eines Images laufen; was es ändert, bleibt getrennt",
+    ),
+    (
+        "the Job they end with, instead of $JOB_ID",
+        "der Job, mit dem sie enden, statt $JOB_ID",
+    ),
+    (
+        "stop it at this time, such as +2h or 2026-10-14T03:00:00Z, and do not start it after",
+        "es zu dieser Zeit beenden, etwa +2h oder 2026-10-14T03:00:00Z, und danach nicht mehr starten",
+    ),
+    (
+        "let a waiting Job of the same Queue with a higher priority stop it; it is then retried",
+        "einem wartenden Job derselben Queue mit höherer Priorität erlauben, ihn zu beenden; er wird dann wiederholt",
+    ),
+    (
+        "cancel it when that Job ends, such as the login session in $JOB_ID",
+        "es abbrechen, wenn jener Job endet, etwa die Sitzung in $JOB_ID",
+    ),
+    (
+        "start it again, up to N more times, when an attempt fails; not when it is cancelled",
+        "es bis zu N weitere Male neu starten, wenn ein Versuch misslingt; nicht nach einem Abbruch",
+    ),
+    (
+        "start only after these Jobs succeeded; if one fails, this one fails without starting",
+        "erst starten, wenn diese Jobs gelungen sind; misslingt einer, endet dieser ohne Start",
+    ),
+    (
+        "start only after these Jobs ended, however they ended",
+        "erst starten, wenn diese Jobs geendet haben, gleich wie",
+    ),
+    (
+        "run under a uid of its own that owns none of your files, or as the account NAME (root and wheel, system service)",
+        "unter einer eigenen UID laufen, der keine deiner Dateien gehört, oder als Konto NAME (root und wheel, Systemdienst)",
+    ),
+    (
+        "have the kernel check every block it reads; on btrfs this turns the file system's verity feature on for good",
+        "den Kernel jeden gelesenen Block prüfen lassen; auf btrfs schaltet das die Verity-Funktion des Dateisystems dauerhaft ein",
+    ),
+    (
+        "the recipe, a TOML file with from, fetch and run",
+        "das Rezept, eine TOML-Datei mit from, fetch und run",
+    ),
+    (
+        "a name that points at the image",
+        "ein Name, der auf das Image zeigt",
+    ),
+    (
+        "check that every record continues the one before it, instead of listing them",
+        "prüfen, dass jeder Eintrag den vorigen fortsetzt, statt sie aufzulisten",
+    ),
+    (
+        "with --verify: a key the service printed at its start, which the records after HEAD must carry the tags of",
+        "mit --verify: ein Schlüssel, den der Dienst beim Start ausgab und dessen Marken die Einträge nach HEAD tragen müssen",
+    ),
+    (
+        "with --verify: the head after record SEQ, kept elsewhere, which the journal must still have",
+        "mit --verify: der anderswo aufbewahrte Kopf nach Eintrag SEQ, den das Journal noch haben muss",
+    ),
+    (
+        "a PKCS#8 P-256 private key in PEM",
+        "ein privater P-256-Schlüssel als PKCS#8 in PEM",
+    ),
+    (
+        "the manifest's number, higher than the last one",
+        "die Nummer des Manifests, höher als die letzte",
+    ),
+    (
+        "the tree to sign instead of /, such as an image being built",
+        "der zu signierende Baum statt /, etwa ein Image im Bau",
     ),
     (
         "how many of its Jobs run at once",
@@ -524,7 +620,7 @@ const CATALOGUE: &[(&str, &str)] = &[
     ),
     (
         "list held, queued and running Jobs",
-        "angehaltene, wartende und laufende Jobs auflisten",
+        "zurückgehaltene, wartende und laufende Jobs auflisten",
     ),
     (
         "list or show versioned execution profiles",
@@ -658,7 +754,7 @@ const CATALOGUE: &[(&str, &str)] = &[
     ("refuse new submissions", "neue Einreichungen ablehnen"),
     (
         "release held work for scheduling",
-        "angehaltene Arbeit zur Einplanung freigeben",
+        "zurückgehaltene Arbeit zur Einplanung freigeben",
     ),
     (
         "reload the same profile while the service is drained",
@@ -682,7 +778,7 @@ const CATALOGUE: &[(&str, &str)] = &[
     ),
     (
         "replace the command and environment of held or queued work",
-        "Befehl und Umgebung angehaltener oder wartender Arbeit ersetzen",
+        "Befehl und Umgebung zurückgehaltener oder wartender Arbeit ersetzen",
     ),
     (
         "restore a backup into a new directory",
@@ -949,6 +1045,14 @@ const CATALOGUE: &[(&str, &str)] = &[
         "den Systemdienst verwenden, wie JOB_SYSTEM=1",
     ),
     (
+        "use your own service, not the system service; the opposite of --system",
+        "deinen eigenen Dienst verwenden statt des Systemdiensts; das Gegenteil von --system",
+    ),
+    (
+        "--user and --system exclude each other",
+        "--user und --system schließen einander aus",
+    ),
+    (
         "Written before the command, as in `job --system status 7`.",
         "Steht vor dem Befehl, wie in `job --system status 7`.",
     ),
@@ -975,7 +1079,7 @@ const CATALOGUE: &[(&str, &str)] = &[
     ),
     (
         "list Jobs; held, queued and running ones unless asked otherwise",
-        "Jobs auflisten; gehaltene, wartende und laufende, sofern nichts anderes verlangt ist",
+        "Jobs auflisten; zurückgehaltene, wartende und laufende, sofern nichts anderes verlangt ist",
     ),
     ("include completed Jobs", "beendete Jobs einschließen"),
     ("only Jobs in these states", "nur Jobs in diesen Zuständen"),
@@ -984,8 +1088,16 @@ const CATALOGUE: &[(&str, &str)] = &[
         "höchstens N Jobs auflisten, die neuesten; ohne Angabe 200",
     ),
     (
-        "With --all, --state, --label, --limit, --id or --format tsv the listing is a table with one line per Job.",
-        "Mit --all, --state, --label, --limit, --id oder --format tsv ist die Liste eine Tabelle mit einer Zeile je Job.",
+        "With --all, --state, --label, --limit, --id, --order or --format tsv the listing is a table with one line per Job.",
+        "Mit --all, --state, --label, --limit, --id, --order oder --format tsv ist die Liste eine Tabelle mit einer Zeile je Job.",
+    ),
+    (
+        "With --order the figures are read when the listing is asked: memory from the Job's cgroup, or the resident memory of its processes without one; CPU over a quarter of a second. --limit then keeps the first N Jobs with a figure and fills the rest with the most recent others, and the tsv columns end with the figure, read_at_ms and source.",
+        "Mit --order werden die Zahlen gelesen, wenn die Liste angefragt wird: Speicher aus der Cgroup des Jobs, ohne eine aus dem residenten Speicher seiner Prozesse; CPU über eine Viertelsekunde. --limit behält dann die ersten N Jobs mit einer Zahl und füllt den Rest mit den neuesten übrigen, und die tsv-Spalten enden mit der Zahl, read_at_ms und source.",
+    ),
+    (
+        "list running Jobs by memory in use or by CPU in use, largest first, and the rest after them by ID",
+        "laufende Jobs nach genutztem Speicher oder genutzter CPU auflisten, die größten zuerst, und die übrigen danach nach ID",
     ),
     (
         "The tsv columns are id, attempt, state, queue, session, priority, submitted_ms, started_ms, finished_ms, exit_status, labels and command; labels and command are JSON.",
@@ -993,7 +1105,7 @@ const CATALOGUE: &[(&str, &str)] = &[
     ),
     (
         "move a held or queued Job into another Queue",
-        "einen gehaltenen oder wartenden Job in eine andere Queue verschieben",
+        "einen zurückgehaltenen oder wartenden Job in eine andere Queue verschieben",
     ),
     (
         "The Job keeps its number, its submission time and its waiting credit. The destination must exist and be open, and its constraints and priority bounds are checked again.",
@@ -1049,7 +1161,7 @@ const CATALOGUE: &[(&str, &str)] = &[
     ),
     (
         "bytes it may write before the service stops it; not a file system quota",
-        "Bytes, die er schreiben darf, bevor der Dienst ihn anhält; kein Dateisystemkontingent",
+        "Bytes, die er schreiben darf, bevor der Dienst ihn beendet; kein Dateisystemkontingent",
     ),
     (
         "earlier spelling of --write-budget",
@@ -1069,7 +1181,7 @@ const CATALOGUE: &[(&str, &str)] = &[
     ),
     (
         "--json prints a stream of records, one JSON object per line, and takes no --format json envelope.",
-        "--json gibt einen Strom von Einträgen aus, ein JSON-Objekt je Zeile, und nimmt keinen Umschlag von --format json an.",
+        "--json gibt einen Stream von Einträgen aus, ein JSON-Objekt je Zeile, und nimmt keinen Umschlag von --format json an.",
     ),
     (
         "pass the standard input of this command to the Job and close it at its end",
@@ -1103,15 +1215,124 @@ const CATALOGUE: &[(&str, &str)] = &[
         "only these Jobs, in every state unless --state says otherwise",
         "nur diese Jobs, in jedem Zustand, wenn --state nichts anderes sagt",
     ),
+    (
+        "stop the service on purpose",
+        "den Dienst absichtlich beenden",
+    ),
+    (
+        "stop the service on purpose; running Jobs go on, unwatched until a client starts the service again",
+        "den Dienst absichtlich beenden; laufende Jobs gehen weiter, unbeobachtet, bis ein Client den Dienst wieder startet",
+    ),
+    (
+        "The service answers what it has read, removes service.json and ends; a supervisor does not restart a service that was stopped this way.",
+        "Der Dienst beantwortet, was er gelesen hat, entfernt service.json und endet; ein Supervisor startet einen so beendeten Dienst nicht neu.",
+    ),
+    (
+        "a named set of rights, stored expanded",
+        "eine benannte Menge von Rechten, ausgeschrieben gespeichert",
+    ),
+    (
+        "action rights, separated by commas",
+        "Handlungsrechte, durch Kommas getrennt",
+    ),
+    (
+        "admit an integration's connections again",
+        "die Verbindungen einer Integration wieder zulassen",
+    ),
+    (
+        "ask the integration before a Job in scope starts",
+        "die Integration fragen, bevor ein Job in ihrem Bereich startet",
+    ),
+    (
+        "close an integration's connections and refuse new ones",
+        "die Verbindungen einer Integration schließen und neue ablehnen",
+    ),
+    (
+        "draw a new credential and write it to the file",
+        "einen neuen Berechtigungsnachweis ziehen und in die Datei schreiben",
+    ),
+    (
+        "give an integration named rights on a Queue or Group",
+        "einer Integration benannte Rechte an einer Queue oder Gruppe geben",
+    ),
+    (
+        "give the credential file to this user; only root can",
+        "die Datei des Berechtigungsnachweises diesem Benutzer geben; das kann nur root",
+    ),
+    (
+        "group:PATH, queue:PATH or root",
+        "group:PFAD, queue:PFAD oder root",
+    ),
+    (
+        "how long a guard is given to answer, 1s to 1h; no default",
+        "wie lange ein Wächter Zeit zum Antworten hat, 1s bis 1h; ohne Vorgabe",
+    ),
+    (
+        "it is started by its own service manager",
+        "sie wird von ihrem eigenen Dienstverwalter gestartet",
+    ),
+    (
+        "list the registered integrations",
+        "die eingetragenen Integrationen auflisten",
+    ),
+    (
+        "override the hold one guard set on this Job; audited",
+        "das Zurückhalten durch einen Wächter bei diesem Job übergehen; wird protokolliert",
+    ),
+    (
+        "read rights, separated by commas: lifecycle, spec, metrics, processes",
+        "Leserechte, durch Kommas getrennt: lifecycle, spec, metrics, processes",
+    ),
+    (
+        "register an integration that runs as its own user",
+        "eine Integration eintragen, die als eigener Benutzer läuft",
+    ),
+    (
+        "register programs that watch Jobs, and the rights they hold",
+        "Programme eintragen, die Jobs beobachten, und die Rechte, die sie haben",
+    ),
+    (
+        "remove an integration that has no bindings",
+        "eine Integration ohne Bindungen entfernen",
+    ),
+    (
+        "remove one binding of an integration",
+        "eine Bindung einer Integration entfernen",
+    ),
+    (
+        "replace an integration's credential",
+        "den Berechtigungsnachweis einer Integration ersetzen",
+    ),
+    (
+        "show one integration with its bindings",
+        "eine Integration mit ihren Bindungen zeigen",
+    ),
+    (
+        "the Unix user it runs as",
+        "der Unix-Benutzer, als der sie läuft",
+    ),
+    ("the binding, such as scan/1", "die Bindung, etwa scan/1"),
+    (
+        "the file the credential is written to, an absolute path",
+        "die Datei, in die der Berechtigungsnachweis geschrieben wird, ein absoluter Pfad",
+    ),
+    ("the name of the integration", "der Name der Integration"),
+    (
+        "the mode of the credential file, 400 or 600; 400 unless given",
+        "der Modus der Datei des Berechtigungsnachweises, 400 oder 600; 400, wenn nichts angegeben ist",
+    ),
+    (
+        "unanswered requests at most, 16 unless given, at most 256",
+        "höchstens so viele unbeantwortete Anfragen, 16, wenn nichts angegeben ist, höchstens 256",
+    ),
+    (
+        "what a guard's silence means; no default",
+        "was das Schweigen eines Wächters bedeutet; ohne Vorgabe",
+    ),
 ];
 
 pub fn german() -> bool {
-    ["LC_ALL", "LC_MESSAGES", "LANG"]
-        .iter()
-        .filter_map(|name| std::env::var(name).ok())
-        .find(|value| !value.is_empty())
-        .unwrap_or_default()
-        .starts_with("de")
+    crate::reader::german()
 }
 
 pub fn translated(key: &str) -> bool {

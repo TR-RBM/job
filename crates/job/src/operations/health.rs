@@ -96,17 +96,18 @@ pub const STATES: [&str; 10] = [
 pub fn report(store: &Store, live: &BTreeMap<u64, Job>, backend: Backend) -> Health {
     let mut health = fixed(store, backend);
     let jobs = &mut health.jobs;
-    for id in store.job_ids() {
-        let state = live
-            .get(&id)
-            .map(|job| job.state.clone())
-            .or_else(|| journal::known_state(id))
-            .or_else(|| store.load_job(id).map(|job| job.state));
-        if let Some(state) = state {
-            *jobs
-                .entry(journal::state_name(&state).to_owned())
-                .or_default() += 1;
+    let mut count = |state: &crate::model::State| {
+        *jobs
+            .entry(journal::state_name(state).to_owned())
+            .or_default() += 1;
+    };
+    journal::each_known(|id, state| {
+        if !live.contains_key(&id) {
+            count(state);
         }
+    });
+    for job in live.values() {
+        count(&job.state);
     }
     health
 }

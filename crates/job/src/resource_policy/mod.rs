@@ -257,6 +257,7 @@ pub fn for_remote(declared: &Declared, sources: &BTreeMap<String, Origin>) -> De
     let mut declared = declared.clone();
     declared.execution_profile = None;
     declared.scheduling_class = None;
+    declared.identity = None;
     let mut fields = declared.resources.fields();
     for (field, origin) in sources {
         if *origin == Origin::Compatibility {

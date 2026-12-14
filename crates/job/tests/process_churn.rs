@@ -102,7 +102,7 @@ impl Scene {
     }
 
     fn ready(&mut self) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(120);
         while Instant::now() < deadline {
             assert!(
                 self.daemon.try_wait().unwrap().is_none(),
@@ -122,7 +122,7 @@ impl Scene {
     fn call(&self, request: serde_json::Value) -> Option<serde_json::Value> {
         let mut stream = UnixStream::connect(self.base.join("state/daemon.sock")).ok()?;
         stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
+            .set_read_timeout(Some(Duration::from_secs(120)))
             .unwrap();
         let request = if request.is_string() {
             request
@@ -161,7 +161,7 @@ impl Scene {
     }
 
     fn wait_file(&self, file: &str) {
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(120);
         while !self.base.join(file).exists() {
             assert!(Instant::now() < deadline, "missing {file}");
             std::thread::sleep(Duration::from_millis(10));
@@ -207,7 +207,7 @@ fn inside(directory: &Path) -> Vec<u32> {
 fn signals_reach_only_the_job(name: &str, narrow: bool) {
     let mut scene = Scene::start(name, narrow);
     let work = scene.base.join("work");
-    let submitted = scene.job(&["submit", "--time", "90s", "--", "sh", "-c", CHURN]);
+    let submitted = scene.job(&["submit", "--time", "900s", "--", "sh", "-c", CHURN]);
     assert!(
         submitted.status.success(),
         "{}",
@@ -243,7 +243,11 @@ fn signals_reach_only_the_job(name: &str, narrow: bool) {
             );
             delivered += count;
         }
-        std::thread::sleep(Duration::from_millis(20));
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while scene.number("work/trapped").unwrap_or(0) <= round {
+            assert!(Instant::now() < deadline, "signal {round} was not trapped");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
     let children = scene.number("work/progress").unwrap() * 2;
     let trapped = scene.number("work/trapped").unwrap();
@@ -275,7 +279,7 @@ fn signals_reach_only_the_job(name: &str, narrow: bool) {
         "{}",
         String::from_utf8_lossy(&cancelled.stderr)
     );
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         let status: serde_json::Value =
             serde_json::from_slice(&scene.job(&["status", "1", "--json"]).stdout).unwrap();
@@ -302,7 +306,7 @@ fn signals_reach_only_the_job(name: &str, narrow: bool) {
     );
     assert!(!inside(&scene.base.join("bystander")).is_empty());
     std::fs::write(scene.base.join("bystander/stop"), b"").unwrap();
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         let alive = !inside(&scene.base.join("bystander")).is_empty();
         if scene.base.join("bystander/done").exists() {

@@ -14,10 +14,11 @@ pub fn opened(
     config: &crate::config::Config,
     graph: &crate::objects::Graph,
     ledger: &crate::pressure::control::Ledger,
+    selection: &crate::service::unfinished::Selection,
 ) -> std::io::Result<()> {
     health::started();
     health::cgroup_required(config.cgroup.required);
-    journal::open(store, &config.events, graph, ledger)
+    journal::open(store, &config.events, graph, ledger, selection)
 }
 
 pub fn render_host(info: &crate::model::HostInfo) -> Vec<String> {

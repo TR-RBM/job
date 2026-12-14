@@ -29,8 +29,10 @@ pub(crate) const GRACE_MS: u64 = 10_000;
 const PRESSURE_LIMIT_PERCENT: f64 = 60.0;
 const PRESSURE_DURATION_MS: u64 = 30_000;
 const RESULT_POLL_MS: u64 = 250;
+const ORDERING_WRITE_EVERY: Duration = Duration::from_secs(1);
 const REMOTE_PIDS: u64 = 64;
 const OWN_IMAGE: &str = "/proc/self/exe";
+const ENDED_PER_LOCK: usize = 64;
 
 #[derive(Default)]
 struct Watched {
@@ -41,15 +43,26 @@ struct Watched {
 }
 
 pub struct Daemon {
+    candidates: BTreeMap<String, Vec<crate::management::history::Staged>>,
+    confirm_due: Option<u64>,
+    candidate_base: BTreeMap<String, crate::objects::Graph>,
+    confirm_started: bool,
+    domain_candidates: BTreeMap<String, Vec<crate::management::history::DomainStaged>>,
+    domain_rollbacks: Vec<management_service::Rollback>,
     boot_id: String,
     supervisors: HashMap<u64, crate::process::Handle>,
     config: crate::config::Config,
     config_source: Option<PathBuf>,
     objects: crate::objects::Graph,
+    integrations: crate::integrations::Registry,
+    level: crate::service::level::Level,
     ordering: crate::admission::Ledger,
     ordering_error: Option<String>,
+    ordering_written: Option<std::time::Instant>,
+    ordering_unwritten: bool,
     pressure_control: crate::pressure::control::Controller,
     store: Store,
+    ids: crate::store::Ids,
     backend: Backend,
     tree: Option<Tree>,
     cores: u64,
@@ -62,7 +75,7 @@ pub struct Daemon {
     queues: BTreeMap<String, Queue>,
     links: BTreeMap<String, crate::link::Link>,
     unisolated_links: std::collections::BTreeSet<String>,
-    history: HashMap<String, Vec<HistoryEntry>>,
+    history: std::cell::OnceCell<HashMap<String, Vec<HistoryEntry>>>,
     watched: HashMap<u64, Watched>,
     limits: HashMap<u64, Limits>,
     terminating: HashMap<u64, u64>,
@@ -72,8 +85,11 @@ pub struct Daemon {
     host_cores_written: Option<Option<u64>>,
     launches: crate::pacing::Launches,
     pass_memory: std::cell::Cell<Option<host::MemInfo>>,
-    trims: crate::pacing::Trims,
     cancel_retries: crate::pacing::Retries,
+    services: crate::services::Manager,
+    submitting_service: bool,
+    machine_ending: bool,
+    elevating: bool,
 }
 
 #[path = "cli2/service.rs"]
@@ -82,10 +98,65 @@ mod cli2_service;
 pub mod client_service;
 #[path = "idset/service.rs"]
 mod idset_service;
+#[path = "integrations/connection.rs"]
+pub mod integrations_connection;
+#[path = "integrations/files.rs"]
+mod integrations_files;
+#[path = "integrations/service.rs"]
+mod integrations_service;
+#[path = "management/domains.rs"]
+pub mod management_domains;
+#[path = "management/service.rs"]
+mod management_service;
+
+pub(crate) struct JobFacts {
+    pub queue: Option<String>,
+    pub labels: BTreeMap<String, String>,
+    pub session: String,
+    pub verifies_passwords: bool,
+    pub may_act: Vec<crate::services::domain::Grant>,
+}
 
 pub struct Shared {
     daemon: Mutex<Daemon>,
     changed: Condvar,
+    claimed: Mutex<std::collections::BTreeSet<u64>>,
+}
+
+pub struct Claimed {
+    pub job: u64,
+    pub person: String,
+    pub session: String,
+    pub uid: u32,
+    pub label: String,
+    pub mandate: Option<u64>,
+}
+
+fn add(sum: [u128; 3], need: crate::resources::Vector) -> [u128; 3] {
+    [
+        sum[0].saturating_add(need.cores_milli as u128),
+        sum[1].saturating_add(need.memory as u128),
+        sum[2].saturating_add(need.pids as u128),
+    ]
+}
+
+fn directory_gone(path: &Path) -> bool {
+    match std::fs::metadata(path) {
+        Ok(found) => !found.is_dir(),
+        Err(error) => error.kind() != io::ErrorKind::PermissionDenied,
+    }
+}
+
+fn session_uid(job: &Job) -> Option<u32> {
+    let declared = &job.spec.declared;
+    if !declared
+        .labels
+        .contains_key(crate::management::SESSION_LABEL)
+        || declared.console.is_none()
+    {
+        return None;
+    }
+    declared.identity.as_ref().map(|identity| identity.uid)
 }
 
 fn cgroup_of(tree: &Option<Tree>, job: &Job) -> Option<PathBuf> {
@@ -95,11 +166,41 @@ fn cgroup_of(tree: &Option<Tree>, job: &Job) -> Option<PathBuf> {
 
 impl Daemon {
     fn checkpoint_ordering(&mut self) -> io::Result<()> {
-        let result =
-            self.ordering
-                .checkpoint(&self.store, &self.objects, &self.jobs, &self.boot_id);
+        let result = self.ordering.checkpoint(
+            &self.store,
+            &self.objects,
+            &self.jobs,
+            &self.boot_id,
+            self.ordering_unwritten,
+        );
         self.ordering_error = result.as_ref().err().map(ToString::to_string);
-        result
+        if result.as_ref().is_ok_and(|written| *written) {
+            self.ordering_written = Some(std::time::Instant::now());
+            self.ordering_unwritten = false;
+        }
+        result.map(|_| ())
+    }
+
+    fn catch_up_ordering(&mut self) -> io::Result<()> {
+        let result = self
+            .ordering
+            .catch_up(&self.objects, &self.jobs, &self.boot_id);
+        match &result {
+            Ok(advanced) => self.ordering_unwritten |= advanced,
+            Err(error) => self.ordering_error = Some(error.to_string()),
+        }
+        result.map(|_| ())
+    }
+
+    fn refresh_ordering(&mut self) -> io::Result<()> {
+        if self
+            .ordering_written
+            .is_some_and(|written| written.elapsed() < ORDERING_WRITE_EVERY)
+        {
+            self.catch_up_ordering()
+        } else {
+            self.checkpoint_ordering()
+        }
     }
 
     fn ordered_plan(&self, now: u64) -> Vec<crate::admission::planner::Decision> {
@@ -129,9 +230,25 @@ impl Daemon {
             snapshot.network = job.network.clone();
             return snapshot;
         }
-        let queue = job.queue_id.unwrap_or(crate::objects::DEFAULT_QUEUE);
         let plan = self.ordered_plan(now_ms());
-        let decision = plan.iter().find(|d| d.id == job.id);
+        self.explain_planned(job, plan.iter().find(|d| d.id == job.id))
+    }
+
+    fn explain_planned(
+        &self,
+        job: &Job,
+        decision: Option<&crate::admission::planner::Decision>,
+    ) -> crate::admission::Explanation {
+        if !job.state.editable()
+            && let Some(mut snapshot) = job.admission_snapshot.clone()
+        {
+            snapshot.state = job.state.clone();
+            snapshot.blocking_reason = None;
+            snapshot.fifo_predecessor = None;
+            snapshot.network = job.network.clone();
+            return snapshot;
+        }
+        let queue = job.queue_id.unwrap_or(crate::objects::DEFAULT_QUEUE);
         crate::admission::Explanation {
             schema_version: 1,
             id: job.id,
@@ -289,6 +406,7 @@ impl Daemon {
         {
             let store = self.store.clone();
             self.resource_worker = Some(std::thread::spawn(move || {
+                crate::service::access::enter_service();
                 let mut operation = operation;
                 if let Err(error) = crate::resource_update::execute(&store, &mut operation) {
                     let mut saved = crate::resource_update::load(&store)?
@@ -326,22 +444,33 @@ impl Daemon {
         }
     }
 
-    pub fn new(store: Store, tree: Option<Tree>) -> io::Result<Daemon> {
+    #[cfg(test)]
+    pub fn new(
+        store: Store,
+        tree: Option<Tree>,
+        selection: &crate::service::unfinished::Selection,
+    ) -> io::Result<Daemon> {
+        Self::configured(store, tree, selection, crate::config::Config::load()?)
+    }
+
+    pub fn configured(
+        store: Store,
+        tree: Option<Tree>,
+        selection: &crate::service::unfinished::Selection,
+        loaded: (crate::config::Config, Option<PathBuf>),
+    ) -> io::Result<Daemon> {
         crate::process::Handle::open(std::process::id() as i32, None)?.signal(0)?;
         let boot_id = crate::process::boot_id()?;
         crate::durability::boot::note(&store, &boot_id);
-        let (config, config_source) = crate::config::Config::load()?;
-        for id in store.job_ids() {
-            if let Some(job) = store.load_job(id)
-                && job.state.active()
-                && job.supervisor_boot_id.is_none()
-            {
+        let (config, config_source) = loaded;
+        for id in selection.ids(&store) {
+            let Some(job) = store.load_job(id) else {
+                continue;
+            };
+            if job.state.active() && job.supervisor_boot_id.is_none() {
                 return Err(io::Error::other(crate::process::missing_boot_identity()));
             }
-            if let Some(job) = store.load_job(id)
-                && !job.state.terminal()
-                && job.policy != config.profile
-            {
+            if !job.state.terminal() && job.policy != config.profile {
                 return Err(io::Error::other(crate::config::message(
                     "active Jobs use a different service policy; restart with their original profile and drain before changing it",
                     &[],
@@ -367,7 +496,7 @@ impl Daemon {
         for operation in resource_updates.values_mut() {
             crate::resource_update::publish(&store, operation)?;
         }
-        crate::migration::validate_runtime(&store)?;
+        let ids = crate::migration::validate_runtime(&store, selection)?;
         let ordering = crate::admission::Ledger::load(&store)?;
         let pressure_control = crate::pressure::control::Controller::load(&store)?;
         let cancellations = crate::cancellation::load(&store)?;
@@ -383,6 +512,7 @@ impl Daemon {
             .map_err(io::Error::other)?;
         crate::presets::Registry::enroll(&store, &config.presets)?;
         objects.save(&store)?;
+        let integrations = crate::integrations::Registry::load(&store)?;
         let cores = host::cores();
         let backend = if tree.is_some() {
             Backend::Cgroup
@@ -403,14 +533,6 @@ impl Daemon {
                 pids: host::pid_max() / 2,
             },
         };
-        let mut history: HashMap<String, Vec<HistoryEntry>> = HashMap::new();
-        for entry in store.load_history() {
-            let runs = history.entry(entry.key.clone()).or_default();
-            runs.push(entry);
-            if runs.len() > HISTORY_WINDOW {
-                runs.remove(0);
-            }
-        }
         let (links, unisolated_links) = crate::link::reload(&store);
         let queues = objects.queues();
         Ok(Daemon {
@@ -419,10 +541,15 @@ impl Daemon {
             config,
             config_source,
             objects,
+            integrations,
+            level: crate::service::level::Level::default(),
             ordering,
             ordering_error: None,
+            ordering_written: None,
+            ordering_unwritten: false,
             pressure_control,
             store,
+            ids,
             backend,
             tree,
             cores,
@@ -435,7 +562,7 @@ impl Daemon {
             links,
             unisolated_links,
             queues,
-            history,
+            history: std::cell::OnceCell::new(),
             watched: HashMap::new(),
             limits: HashMap::new(),
             terminating: HashMap::new(),
@@ -445,8 +572,17 @@ impl Daemon {
             host_cores_written: None,
             launches: Default::default(),
             pass_memory: Default::default(),
-            trims: Default::default(),
             cancel_retries: Default::default(),
+            services: Default::default(),
+            submitting_service: false,
+            candidates: BTreeMap::new(),
+            confirm_due: Some(0),
+            candidate_base: BTreeMap::new(),
+            confirm_started: false,
+            domain_candidates: BTreeMap::new(),
+            domain_rollbacks: Vec::new(),
+            machine_ending: false,
+            elevating: false,
         })
     }
 
@@ -490,140 +626,208 @@ impl Daemon {
         }
     }
 
-    pub fn recover(&mut self) -> io::Result<()> {
-        for id in self.store.job_ids() {
-            let Some(mut job) = self.store.load_job(id) else {
-                continue;
-            };
-            let queue_id = job.queue_id.or_else(|| {
-                self.objects
-                    .resolve(job.spec.queue.as_deref().unwrap_or("default"))
-                    .ok()
-            });
-            if let Some(queue_id) = queue_id {
-                job.queue_id = Some(queue_id);
-                job.spec.queue = Some(self.objects.path(queue_id));
-            }
-            crate::clientif::index::observe(&self.store, &job);
-            if !job.state.terminal()
-                && crate::netsecret::settle_record(&mut job, &self.store.job_dir(id))
-                    .map_err(io::Error::other)?
-            {
-                self.store.save_job(&job)?;
-            }
-            match job.state {
-                State::Held | State::Queued => {
-                    self.jobs.insert(id, job);
-                }
-                State::Starting | State::Running | State::Suspended | State::Stopping => {
-                    if job.state == State::Starting
-                        && crate::durability::launch::never_started(&self.store, &job)
-                    {
-                        self.jobs.insert(id, job);
-                        self.unstarted(id, &crate::durability::launch::unconfirmed(), now_ms());
-                        continue;
-                    }
-                    if job.supervisor_boot_id.as_deref() == Some(self.boot_id.as_str())
-                        && crate::durability::exit::result(&self.store, &job).is_none()
-                        && (!job.aggregate_domains.is_empty()
-                            || job.queue_id.is_some_and(|q| {
-                                !crate::aggregate::chain(&self.objects, q).is_empty()
-                            }))
-                        && (job.queue_id.is_none_or(|q| {
-                            crate::aggregate::chain(&self.objects, q) != job.aggregate_domains
-                        }) || job.workload_cgroup != cgroup_of(&self.tree, &job)
-                            || self.tree.as_ref().is_none_or(|tree| {
-                                self.changed_domains(tree, &job.aggregate_domains).is_some()
-                            }))
-                    {
-                        return Err(io::Error::other(crate::resource_policy::message(
-                            "recovery requires the original aggregate resource domains",
-                        )));
-                    }
-                    if job.spec.declared.on.is_none()
-                        && job.supervisor_boot_id.as_deref() == Some(self.boot_id.as_str())
-                        && crate::durability::exit::result(&self.store, &job).is_none()
-                        && (!job.applied_resources.is_empty()
-                            || job.resource_sources.iter().any(|(field, origin)| {
-                                *origin != crate::resource_policy::Origin::Compatibility
-                                    && crate::resource_policy::kernel_file(field).is_some()
-                            }))
-                        && (job.workload_cgroup.is_none()
-                            || job.workload_cgroup != cgroup_of(&self.tree, &job)
-                            || self.tree.as_ref().is_none_or(|tree| {
-                                job.applied_resources
-                                    .keys()
-                                    .any(|file| !tree.supports(file))
-                                    || job.resource_sources.iter().any(|(field, origin)| {
-                                        *origin != crate::resource_policy::Origin::Compatibility
-                                            && crate::resource_policy::kernel_file(field)
-                                                .is_some_and(|file| !tree.supports(file))
-                                    })
-                            }))
-                    {
-                        return Err(io::Error::other(crate::resource_policy::message(
-                            "recovery requires the original resource-control backend",
-                        )));
-                    }
-                    if job.supervisor_boot_id.as_deref() == Some(self.boot_id.as_str())
-                        && crate::durability::exit::result(&self.store, &job).is_none()
-                        && (job.suspension.requested
-                            || job.suspension.pending
-                            || job.state == State::Suspended)
-                        && (job.workload_cgroup.is_none()
-                            || job.workload_cgroup != cgroup_of(&self.tree, &job)
-                            || crate::freezer::observed(job.workload_cgroup.as_ref().unwrap())
-                                .is_err())
-                    {
-                        return Err(io::Error::other(crate::freezer::message(
-                            "recovery requires the original cgroup backend for suspended work",
-                        )));
-                    }
-                    if job.state == State::Stopping {
-                        self.terminating.insert(
-                            id,
-                            job.termination_deadline_ms
-                                .unwrap_or_else(|| now_ms().saturating_add(GRACE_MS)),
-                        );
-                    }
-                    if job.supervisor_boot_id.as_deref() == Some(self.boot_id.as_str())
-                        && let Some((pid, ticks)) = shim_of(&job)
-                    {
-                        match crate::process::Handle::open(pid, Some(ticks)) {
-                            Ok(handle) => {
-                                self.supervisors.insert(id, handle);
-                            }
-                            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {}
-                            Err(error) => return Err(error),
-                        }
-                    }
-                    if let Some(tree) = &self.tree {
-                        let path = crate::aggregate::leaf(tree, &job.aggregate_domains, id);
-                        let limits = Limits::for_job(&job).with_recorded(&job.applied_resources)?;
-                        if job.supervisor_boot_id.as_deref() == Some(self.boot_id.as_str())
-                            && crate::durability::exit::result(&self.store, &job).is_none()
-                            && (Tree::is_populated(&path)
-                                || self
-                                    .supervisors
-                                    .get(&id)
-                                    .is_some_and(|handle| handle.alive().unwrap_or(true)))
-                            && let Some((file, _, actual)) = self.changed_limits(&path, &limits)
-                        {
-                            return Err(io::Error::other(format!(
-                                "{}: {file}: {actual}",
-                                crate::resource_policy::message(
-                                    "recovery requires the original resource-control backend"
-                                )
-                            )));
-                        }
-                        self.limits.insert(id, limits);
-                    }
-                    self.jobs.insert(id, job);
-                }
-                _ => {}
-            }
+    pub fn recover(&mut self, selection: &crate::service::unfinished::Selection) -> io::Result<()> {
+        for id in selection.ids(&self.store) {
+            self.recover_job(id)?;
         }
         Ok(())
+    }
+
+    fn recover_job(&mut self, id: u64) -> io::Result<()> {
+        let Some(mut job) = self.store.load_job(id) else {
+            return Ok(());
+        };
+        let queue_id = job.queue_id.or_else(|| {
+            self.objects
+                .resolve(job.spec.queue.as_deref().unwrap_or("default"))
+                .ok()
+        });
+        if let Some(queue_id) = queue_id {
+            job.queue_id = Some(queue_id);
+            job.spec.queue = Some(self.objects.path(queue_id));
+        }
+        crate::clientif::index::observe(&self.store, &job);
+        if !job.state.terminal()
+            && crate::netsecret::settle_record(&mut job, &self.store.job_dir(id))
+                .map_err(io::Error::other)?
+        {
+            self.store.save_job(&job)?;
+        }
+        match job.state {
+            State::Held | State::Queued => {
+                self.jobs.insert(id, job);
+            }
+            State::Starting | State::Running | State::Suspended | State::Stopping => {
+                if job.state == State::Starting
+                    && crate::durability::launch::never_started(&self.store, &job)
+                {
+                    self.jobs.insert(id, job);
+                    self.unstarted(
+                        id,
+                        &crate::durability::launch::unconfirmed_saying(&self.store, id),
+                        now_ms(),
+                    );
+                    return Ok(());
+                }
+                if job.supervisor_boot_id.as_deref() == Some(self.boot_id.as_str())
+                    && crate::durability::exit::result(&self.store, &job).is_none()
+                    && (!job.aggregate_domains.is_empty()
+                        || job
+                            .queue_id
+                            .is_some_and(|q| !crate::aggregate::chain(&self.objects, q).is_empty()))
+                    && (job.queue_id.is_none_or(|q| {
+                        crate::aggregate::chain(&self.objects, q) != job.aggregate_domains
+                    }) || job.workload_cgroup != cgroup_of(&self.tree, &job)
+                        || self.tree.as_ref().is_none_or(|tree| {
+                            self.changed_domains(tree, &job.aggregate_domains).is_some()
+                        }))
+                {
+                    return Err(io::Error::other(crate::resource_policy::message(
+                        "recovery requires the original aggregate resource domains",
+                    )));
+                }
+                if job.spec.declared.on.is_none()
+                    && job.supervisor_boot_id.as_deref() == Some(self.boot_id.as_str())
+                    && crate::durability::exit::result(&self.store, &job).is_none()
+                    && (!job.applied_resources.is_empty()
+                        || job.resource_sources.iter().any(|(field, origin)| {
+                            *origin != crate::resource_policy::Origin::Compatibility
+                                && crate::resource_policy::kernel_file(field).is_some()
+                        }))
+                    && (job.workload_cgroup.is_none()
+                        || job.workload_cgroup != cgroup_of(&self.tree, &job)
+                        || self.tree.as_ref().is_none_or(|tree| {
+                            job.applied_resources
+                                .keys()
+                                .any(|file| !tree.supports(file))
+                                || job.resource_sources.iter().any(|(field, origin)| {
+                                    *origin != crate::resource_policy::Origin::Compatibility
+                                        && crate::resource_policy::kernel_file(field)
+                                            .is_some_and(|file| !tree.supports(file))
+                                })
+                        }))
+                {
+                    return Err(io::Error::other(crate::resource_policy::message(
+                        "recovery requires the original resource-control backend",
+                    )));
+                }
+                if job.supervisor_boot_id.as_deref() == Some(self.boot_id.as_str())
+                    && crate::durability::exit::result(&self.store, &job).is_none()
+                    && (job.suspension.requested
+                        || job.suspension.pending
+                        || job.state == State::Suspended)
+                    && (job.workload_cgroup.is_none()
+                        || job.workload_cgroup != cgroup_of(&self.tree, &job)
+                        || crate::freezer::observed(job.workload_cgroup.as_ref().unwrap()).is_err())
+                {
+                    return Err(io::Error::other(crate::freezer::message(
+                        "recovery requires the original cgroup backend for suspended work",
+                    )));
+                }
+                if job.state == State::Stopping {
+                    self.terminating.insert(
+                        id,
+                        job.termination_deadline_ms
+                            .unwrap_or_else(|| now_ms().saturating_add(GRACE_MS)),
+                    );
+                }
+                if job.supervisor_boot_id.as_deref() == Some(self.boot_id.as_str())
+                    && let Some((pid, ticks)) = shim_of(&job)
+                {
+                    match crate::process::Handle::open(pid, Some(ticks)) {
+                        Ok(handle) => {
+                            self.supervisors.insert(id, handle);
+                        }
+                        Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                if let Some(tree) = &self.tree {
+                    let path = crate::aggregate::leaf(tree, &job.aggregate_domains, id);
+                    let limits = Limits::for_job(&job).with_recorded(&job.applied_resources)?;
+                    if job.supervisor_boot_id.as_deref() == Some(self.boot_id.as_str())
+                        && crate::durability::exit::result(&self.store, &job).is_none()
+                        && (Tree::is_populated(&path)
+                            || self
+                                .supervisors
+                                .get(&id)
+                                .is_some_and(|handle| handle.alive().unwrap_or(true)))
+                        && let Some((file, _, actual)) = self.changed_limits(&path, &limits)
+                    {
+                        return Err(io::Error::other(format!(
+                            "{}: {file}: {actual}",
+                            crate::resource_policy::message(
+                                "recovery requires the original resource-control backend"
+                            )
+                        )));
+                    }
+                    self.limits.insert(id, limits);
+                }
+                self.jobs.insert(id, job);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn learn_ended(
+        &mut self,
+        id: u64,
+        read: Option<Job>,
+        starts: &mut Vec<(u64, crate::operations::journal::Start)>,
+    ) -> bool {
+        if self.jobs.contains_key(&id) {
+            return false;
+        }
+        let known = self.store.recorded(id);
+        let Some(job) = read.filter(|_| known != crate::store::Recorded::Absent) else {
+            if known != crate::store::Recorded::Absent {
+                crate::service::log::warning(&format!(
+                    "job daemon: {}",
+                    crate::service::message(
+                        "the record of Job {id} in the archive cannot be read; the service leaves it out until it is repaired",
+                        &[("id", id.to_string())],
+                    )
+                ));
+            }
+            return false;
+        };
+        starts.extend(crate::operations::journal::learn(&job));
+        if job.state.terminal() {
+            crate::clientif::index::learn(&self.store, &job);
+            return false;
+        }
+        crate::service::log::warning(&format!(
+            "job daemon: {}",
+            crate::service::message(
+                "Job {id} is not ended but was missing from the index of unfinished Jobs; it is adopted now",
+                &[("id", id.to_string())],
+            )
+        ));
+        if let Err(error) = self.recover_job(id) {
+            crate::service::log::error(&format!(
+                "job daemon: {}",
+                crate::service::message(
+                    "Job {id} could not be adopted: {error}",
+                    &[("id", id.to_string()), ("error", error.to_string())],
+                )
+            ));
+        }
+        true
+    }
+
+    fn history(&self) -> &HashMap<String, Vec<HistoryEntry>> {
+        self.history.get_or_init(|| {
+            let mut history: HashMap<String, Vec<HistoryEntry>> = HashMap::new();
+            for entry in self.store.load_history() {
+                let runs = history.entry(entry.key.clone()).or_default();
+                runs.push(entry);
+                if runs.len() > HISTORY_WINDOW {
+                    runs.remove(0);
+                }
+            }
+            history
+        })
     }
 
     fn disk_context(&self, cwd: &Path) -> (u64, Option<PathBuf>) {
@@ -698,7 +902,7 @@ impl Daemon {
         let suffix = format!(" @ {}", estimate::repository_of(&spec.cwd).display());
         let own_cargo = estimate::cargo_rule(&spec.argv);
         let mut repository_cargo: Vec<HistoryEntry> = self
-            .history
+            .history()
             .iter()
             .filter(|(k, _)| {
                 **k != key
@@ -717,7 +921,7 @@ impl Daemon {
             cargo_build_jobs,
             pool: self.pool,
         };
-        let history = self.history.get(&key).map(Vec::as_slice).unwrap_or(&[]);
+        let history = self.history().get(&key).map(Vec::as_slice).unwrap_or(&[]);
         let mut reservation = estimate::estimate(spec, history, &context);
         if spec.declared.on.is_some()
             || spec
@@ -998,6 +1202,150 @@ impl Daemon {
         idempotency: Option<crate::durability::idempotency::Key>,
     ) -> Response {
         let previous = existing_id.and_then(|id| self.load(id));
+        let actor = crate::service::access::actor_uid();
+        let role = crate::users::role(actor);
+        if spec.declared.identity.is_some()
+            && !self.submitting_service
+            && !(retry
+                && previous
+                    .as_ref()
+                    .is_some_and(|job| job.spec.declared.identity == spec.declared.identity))
+        {
+            return Response::Error {
+                message: crate::services::message(
+                    "a Job runs as another user only when a service declaration in /etc/job/services says so",
+                ),
+            };
+        }
+        if let Some(bound) = spec.declared.bound_to
+            && !self
+                .jobs
+                .get(&bound)
+                .is_some_and(|other| !other.state.terminal())
+        {
+            return Response::Error {
+                message: format!(
+                    "--bound-to names Job {bound}, which is not held, queued or running"
+                ),
+            };
+        }
+        if spec.declared.state_directory.is_some() && !self.submitting_service {
+            return Response::Error {
+                message: "a state directory is given only by a service declaration".to_owned(),
+            };
+        }
+        if spec.declared.runtime_directory.is_some() && !self.submitting_service {
+            return Response::Error {
+                message: "a runtime directory is given only by a service declaration".to_owned(),
+            };
+        }
+        if !spec.declared.listen.is_empty() && !self.submitting_service {
+            return Response::Error {
+                message: "sockets to listen on are given only by a service declaration".to_owned(),
+            };
+        }
+        if spec.declared.console.is_some()
+            && !self.submitting_service
+            && !(retry
+                && previous
+                    .as_ref()
+                    .is_some_and(|job| job.spec.declared.console == spec.declared.console))
+        {
+            return Response::Error {
+                message: crate::services::message(
+                    "a Job takes a terminal device only as a login service declared in /etc/job/services or as the session it opens",
+                ),
+            };
+        }
+        if spec.declared.run_as.is_some()
+            && let Some(message) = crate::isolation::subordinate::refusal(&spec.declared)
+        {
+            return Response::Error {
+                message: message.to_owned(),
+            };
+        }
+        if spec.declared.run_as.is_some()
+            && crate::isolation::kernel::hidden_by_containment(&spec.cwd)
+        {
+            return Response::Error {
+                message: format!(
+                    "a dynamic Job has /tmp, /var/tmp and /dev/shm of its own, which hide the working directory {}; choose one outside them",
+                    spec.cwd.display()
+                ),
+            };
+        }
+        if let Some(missing) = spec.declared.after.iter().find(|dependency| {
+            Some(dependency.id) == existing_id
+                || (!self.jobs.contains_key(&dependency.id) && self.load(dependency.id).is_none())
+        }) {
+            return Response::Error {
+                message: format!(
+                    "--after names Job {}, which this service does not have",
+                    missing.id
+                ),
+            };
+        }
+        if let Some(message) = crate::images::views_refusal(&spec.declared) {
+            return Response::Error {
+                message: message.to_owned(),
+            };
+        }
+        if spec.declared.image.is_some()
+            && let Some(message) = crate::images::refusal(&spec.declared)
+        {
+            return Response::Error {
+                message: message.to_owned(),
+            };
+        }
+        if let Some(name) = spec
+            .declared
+            .as_user
+            .clone()
+            .filter(|_| !(retry && spec.declared.identity.is_some()))
+        {
+            if !crate::broker::active() && unsafe { libc::geteuid() } != 0 {
+                return Response::Error {
+                    message: "--as NAME needs the system service; your own service runs everything as you".to_owned(),
+                };
+            }
+            if matches!(role, crate::users::Role::User(_)) && !self.elevating {
+                return Response::Error {
+                    message: format!(
+                        "{} is not a member of {}; only root and its members run Jobs as another account, others with --elevated where a rule in /etc/job/rules.toml names the account",
+                        crate::users::describe(actor),
+                        crate::users::ADMIN_GROUP
+                    ),
+                };
+            }
+            if spec.declared.run_as.is_some() || spec.declared.identity.is_some() {
+                return Response::Error {
+                    message: "--as NAME is not combined with --as dynamic or a service identity"
+                        .to_owned(),
+                };
+            }
+            match crate::services::identity::resolve(Path::new("/"), &name, &[]) {
+                Ok(mut identity) => {
+                    let admins = crate::users::group_id(crate::users::ADMIN_GROUP);
+                    identity.groups.retain(|group| Some(*group) != admins);
+                    spec.declared.identity = Some(Box::new(identity));
+                }
+                Err(message) => return Response::Error { message },
+            }
+        }
+        if !self.submitting_service
+            && !self.elevating
+            && role != crate::users::Role::System
+            && spec.declared.identity.is_none()
+        {
+            match crate::services::identity::resolve_uid(std::path::Path::new("/"), actor) {
+                Ok(mut identity) => {
+                    let admins = crate::users::group_id(crate::users::ADMIN_GROUP);
+                    identity.groups.retain(|group| Some(*group) != admins);
+                    spec.declared.identity = Some(Box::new(identity));
+                }
+                Err(message) => return Response::Error { message },
+            }
+        }
         if existing_id.is_some()
             && !previous.as_ref().is_some_and(|job| {
                 if retry {
@@ -1068,6 +1416,9 @@ impl Daemon {
                     view.closed_by.join(", ")
                 ),
             };
+        }
+        if let Some(message) = self.waiting_full(queue_id, actor, existing_id) {
+            return Response::Error { message };
         }
         spec.queue = Some(self.objects.path(queue_id));
         let mut resource_sources =
@@ -1186,7 +1537,7 @@ impl Daemon {
                 message: "the command is empty".to_string(),
             };
         }
-        if !spec.cwd.is_absolute() || !spec.cwd.is_dir() {
+        if !spec.cwd.is_absolute() || directory_gone(&spec.cwd) {
             return Response::Error {
                 message: format!(
                     "the working directory {} does not exist",
@@ -1198,15 +1549,12 @@ impl Daemon {
             .declared
             .devices
             .iter()
-            .find(|d| !self.devices.contains(d))
+            .find(|d| !crate::resources::hold_name(d))
         {
-            let known = if self.devices.is_empty() {
-                "none".to_string()
-            } else {
-                self.devices.join(", ")
-            };
             return Response::Error {
-                message: format!("this host has no device named {device}; its devices: {known}"),
+                message: format!(
+                    "`{device}` is not the name of a hold: use 1 to 64 letters, digits, dots, colons, underscores and dashes"
+                ),
             };
         }
         if let Some(name) = &spec.queue {
@@ -1251,6 +1599,24 @@ impl Daemon {
                 }
             }
         }
+        for (key, need, cap) in [
+            (
+                "cores_milli",
+                reservation.vector.cores_milli,
+                self.pool.cores_milli,
+            ),
+            ("memory", reservation.vector.memory, self.pool.memory),
+            ("pids", reservation.vector.pids, self.pool.pids),
+        ] {
+            if need > cap {
+                return Response::Error {
+                    message: format!(
+                        "{}: {key} {need} > {cap}",
+                        crate::admission::message("the request exceeds the pool")
+                    ),
+                };
+            }
+        }
         if let Some(declared) = spec.declared.disk.filter(|_| spec.declared.on.is_none()) {
             let (room, mount) = self.disk_context(&spec.cwd);
             if declared > room {
@@ -1274,7 +1640,7 @@ impl Daemon {
                 ),
             };
         }
-        let id = match existing_id.map_or_else(|| self.store.next_id(), Ok) {
+        let id = match existing_id.map_or_else(|| self.ids.take(&self.store), Ok) {
             Ok(id) => id,
             Err(e) => {
                 return Response::Error {
@@ -1287,7 +1653,14 @@ impl Daemon {
             spec.declared.net_secret_file = Some(path.clone());
             requested.declared.net_secret_file = Some(path);
         }
+        let preempted_attempts = previous.as_ref().map_or(0, |job| {
+            job.preempted_attempts + u64::from(job.preempted_for.is_some())
+        });
         let job = Job {
+            preempted_for: None,
+            preempted_attempts,
+            owner: Some(actor),
+            dynamic: None,
             durability: crate::durability::idempotency::record(
                 idempotency.as_ref(),
                 previous.as_ref(),
@@ -1298,6 +1671,8 @@ impl Daemon {
                 crate::streams::Mode::Pipe
             }),
             preset_snapshot,
+            guard: Vec::new(),
+            marks: Vec::new(),
             priority_source,
             admission_snapshot: None,
             priority_changes: previous
@@ -1462,7 +1837,7 @@ impl Daemon {
         job.suspension.requested = frozen;
         job.suspension.pending = true;
         job.suspension.error = None;
-        job.suspension.actor_uid = Some(crate::durability::peer::actor_uid());
+        job.suspension.actor_uid = Some(crate::service::access::actor_uid());
         self.store.save_job(&job).map_err(|e| e.to_string())?;
         self.jobs.insert(id, job);
         self.reconcile_freezer(id, now_ms());
@@ -1556,7 +1931,116 @@ impl Daemon {
         }
     }
 
+    fn waiting_full(&self, queue_id: u64, owner: u32, replaced: Option<u64>) -> Option<String> {
+        self.objects
+            .ancestors(queue_id)
+            .into_iter()
+            .find_map(|ancestor| {
+                let cap = self.objects.nodes[&ancestor]
+                    .config
+                    .get("max_waiting_per_user")
+                    .and_then(|v| v.as_u64())?;
+                let waiting = self
+                    .jobs
+                    .values()
+                    .filter(|j| {
+                        Some(j.id) != replaced
+                            && matches!(j.state, State::Queued | State::Held)
+                            && j.owner == Some(owner)
+                            && j.queue_id.is_some_and(|q| self.objects.within(q, ancestor))
+                    })
+                    .count() as u64;
+                (waiting >= cap).then(|| {
+                format!(
+                    "{} already holds {waiting} waiting Jobs of {}; max-waiting-per-user is {cap}",
+                    self.objects.path(ancestor),
+                    crate::users::describe(owner)
+                )
+            })
+            })
+    }
+
+    fn dependency_wait(&self, job: &Job) -> Option<String> {
+        job.spec.declared.after.iter().find_map(|dependency| {
+            let other = self.jobs.get(&dependency.id)?;
+            (!other.state.terminal()).then(|| format!("waiting for Job {} to end", dependency.id))
+        })
+    }
+
+    fn unmet_dependency(&self, job: &Job) -> Option<String> {
+        if job
+            .spec
+            .declared
+            .deadline_ms
+            .is_some_and(|deadline| now_ms() > deadline)
+        {
+            return Some("its deadline passed before it could start".to_owned());
+        }
+        job.spec.declared.after.iter().find_map(|dependency| {
+            match self
+                .jobs
+                .get(&dependency.id)
+                .cloned()
+                .or_else(|| self.load(dependency.id))
+            {
+                None => Some(format!(
+                    "Job {} it waits for was removed before this one started",
+                    dependency.id
+                )),
+                Some(other) if !dependency.any && other.state.terminal() && !other.succeeded() => {
+                    Some(format!(
+                        "Job {} it waits for ended {}; --after starts it only after a success",
+                        dependency.id,
+                        crate::clientif::spell::state(&other)
+                    ))
+                }
+                Some(_) => None,
+            }
+        })
+    }
+
+    fn retry_failed(&mut self) {
+        for (id, attempt) in std::mem::take(&mut self.launches.retries) {
+            match self.retry(id, attempt, false, None, None, false) {
+                Response::RetryPending => self.launches.retries.push((id, attempt)),
+                Response::Error { message } => crate::service::log::warning(&format!(
+                    "job {id}: the automatic retry after attempt {attempt} was not made: {message}"
+                )),
+                _ => {}
+            }
+        }
+    }
+
+    fn drop_unmet_dependencies(&mut self, now: u64) {
+        let unmet: Vec<(u64, String)> = self
+            .jobs
+            .values()
+            .filter(|job| matches!(job.state, State::Queued | State::Held))
+            .filter_map(|job| self.unmet_dependency(job).map(|reason| (job.id, reason)))
+            .collect();
+        for (id, reason) in unmet {
+            if let Some(job) = self.jobs.get_mut(&id) {
+                job.state = State::Running;
+            }
+            self.finalize(
+                id,
+                ShimResult {
+                    start_error: Some(reason),
+                    finished_ms: now,
+                    ..ShimResult::default()
+                },
+                now,
+            );
+        }
+    }
+
     fn admissible_now(&self, job: &Job) -> Result<(), (String, bool)> {
+        if let Some(reason) = self.dependency_wait(job) {
+            return Err((reason, false));
+        }
+        crate::integrations::guard::gate(&job.guard).map_err(|reason| (reason, false))?;
+        crate::integrations::actions::gate(&job.marks, job.attempt)
+            .map_err(|reason| (reason, false))?;
         self.pressure_control
             .gate(&self.objects, &self.jobs, job)
             .map_err(|reason| (reason, false))?;
@@ -1624,6 +2108,30 @@ impl Daemon {
                     if running >= cap {
                         return Err((
                             format!("max-running {cap} at {}", self.objects.path(ancestor)),
+                            true,
+                        ));
+                    }
+                }
+                if let Some(cap) = node
+                    .config
+                    .get("max_running_per_user")
+                    .and_then(|v| v.as_u64())
+                {
+                    let running = self
+                        .jobs
+                        .values()
+                        .filter(|j| {
+                            j.state.active()
+                                && j.owner == job.owner
+                                && j.queue_id.is_some_and(|q| self.objects.within(q, ancestor))
+                        })
+                        .count() as u64;
+                    if running >= cap {
+                        return Err((
+                            format!(
+                                "max-running-per-user {cap} at {}",
+                                self.objects.path(ancestor)
+                            ),
                             true,
                         ));
                     }
@@ -1793,11 +2301,37 @@ impl Daemon {
         self.admit_within(now, 0, true);
     }
 
+    pub fn idle_now(&self) -> bool {
+        if self.update_pending()
+            || self.resource_worker.is_some()
+            || self
+                .cancellations
+                .values()
+                .any(|operation| !operation.complete)
+            || crate::removal::pending(&self.store)
+        {
+            return false;
+        }
+        self.jobs.values().all(|job| match &job.state {
+            State::Held => true,
+            State::Queued => job.queue_id.is_some_and(|queue| {
+                self.objects.ancestors(queue).iter().any(|ancestor| {
+                    self.objects
+                        .nodes
+                        .get(ancestor)
+                        .is_some_and(|node| node.paused)
+                })
+            }),
+            state => state.terminal(),
+        })
+    }
+
     fn admit_within(&mut self, now: u64, starts: u32, brief: bool) {
         self.launches.begin(starts, brief);
         self.pass_memory.set(Some(host::read_meminfo()));
         self.admit_pass(now);
         self.pass_memory.set(None);
+        self.finish_starts(now);
         self.launches.settle();
     }
 
@@ -1808,6 +2342,8 @@ impl Daemon {
     }
 
     fn admit_pass(&mut self, now: u64) {
+        self.drop_unmet_dependencies(now);
+        self.retry_failed();
         self.pressure_control.checkpoint(
             &self.store,
             &self.objects,
@@ -1816,7 +2352,7 @@ impl Daemon {
             self.tree.as_ref().map(|t| t.jobs()).as_deref(),
             &self.boot_id,
         );
-        if self.checkpoint_ordering().is_err() {
+        if self.refresh_ordering().is_err() {
             return;
         }
         if self.update_pending() {
@@ -1836,7 +2372,7 @@ impl Daemon {
         let stranded: Vec<(u64, PathBuf)> = self
             .jobs
             .values()
-            .filter(|j| j.state == State::Queued && !j.spec.cwd.is_dir())
+            .filter(|j| j.state == State::Queued && directory_gone(&j.spec.cwd))
             .map(|j| (j.id, j.spec.cwd.clone()))
             .collect();
         for (id, cwd) in stranded {
@@ -1858,6 +2394,7 @@ impl Daemon {
                 now,
             );
         }
+        self.settle_guards(now);
         if crate::admission::enabled(&self.objects, &self.jobs) {
             self.admit_ordered(now);
             return;
@@ -2015,19 +2552,28 @@ impl Daemon {
                     job.waited_for = Some(reason.clone());
                 }
             }
-            let Some(id) = plan.iter().find(|d| d.start == Some(now)).map(|d| d.id) else {
+            let Some(decision) = plan.into_iter().find(|d| d.start == Some(now)) else {
                 break;
             };
             if !self.launches.take() {
-                self.wait_turn(id);
+                self.wait_turn(decision.id);
                 break;
             }
-            self.start(id, now);
+            self.start_planned(decision.id, now, Some(&decision));
         }
-        let _ = self.checkpoint_ordering();
+        let _ = self.refresh_ordering();
     }
 
     fn start(&mut self, id: u64, now: u64) {
+        self.start_planned(id, now, None);
+    }
+
+    fn start_planned(
+        &mut self,
+        id: u64,
+        now: u64,
+        decision: Option<&crate::admission::planner::Decision>,
+    ) {
         let Some(mut job) = self.jobs.get(&id).cloned() else {
             return;
         };
@@ -2036,9 +2582,56 @@ impl Daemon {
         if crate::admission::ordered(&self.objects, &job)
             || !self.pressure_control.views(&self.objects, &job).is_empty()
         {
-            job.admission_snapshot = Some(self.explain(&job));
+            job.admission_snapshot = Some(match decision {
+                Some(decision) => self.explain_planned(&job, Some(decision)),
+                None => self.explain(&job),
+            });
         }
         job.aggregate_domains = crate::aggregate::chain(&self.objects, job.queue_id.unwrap());
+        job.dynamic = None;
+        if job.spec.declared.run_as.is_some() {
+            let used: std::collections::BTreeSet<u32> = self
+                .jobs
+                .values()
+                .filter(|other| other.id != id && other.state.active())
+                .filter_map(|other| other.dynamic.map(|dynamic| dynamic.uid))
+                .collect();
+            let mut released = crate::isolation::subordinate::Released::new();
+            for other in self.jobs.values().filter(|other| other.state.terminal()) {
+                if let (Some(dynamic), Some(at)) = (other.dynamic, other.finished_ms) {
+                    let last = released.entry(dynamic.uid).or_insert(at);
+                    *last = (*last).max(at);
+                }
+            }
+            let chosen = if crate::broker::active() || unsafe { libc::geteuid() } == 0 {
+                crate::isolation::subordinate::pick_from_pool(&used, &released, |uid| {
+                    crate::users::by_uid(uid).is_some()
+                })
+                .ok_or_else(|| {
+                    "every uid of the dynamic pool is in use by a running Job or known to the name service"
+                        .to_owned()
+                })
+            } else {
+                crate::isolation::subordinate::pick_subordinate(&used, &released)
+            };
+            match chosen {
+                Ok(dynamic) => job.dynamic = Some(dynamic),
+                Err(message) => {
+                    job.state = State::Running;
+                    self.jobs.insert(id, job);
+                    self.finalize(
+                        id,
+                        ShimResult {
+                            start_error: Some(message),
+                            finished_ms: now,
+                            ..Default::default()
+                        },
+                        now,
+                    );
+                    return;
+                }
+            }
+        }
         job.state = State::Starting;
         job.workload_cgroup = cgroup_of(&self.tree, &job);
         job.started_ms = None;
@@ -2046,7 +2639,7 @@ impl Daemon {
         job.supervisor_boot_id = Some(self.boot_id.clone());
         job.effective_spec = Some(job.spec.clone());
         job.durability.launch_gated = true;
-        if let Err(error) = self.store.save_job_before_sync(&job) {
+        if let Err(error) = self.store.save_job_unsynced(&job) {
             self.finalize(
                 id,
                 ShimResult {
@@ -2058,20 +2651,74 @@ impl Daemon {
             );
             return;
         }
-        self.jobs.insert(id, job.clone());
-        crate::durability::failpoint("launch-after-starting");
-        if let Err(error) = self.checkpoint_ordering() {
-            self.finalize(
-                id,
-                ShimResult {
-                    start_error: Some(error.to_string()),
-                    finished_ms: now,
-                    ..Default::default()
-                },
-                now,
-            );
+        self.jobs.insert(id, job);
+        self.launches.batch.push(id);
+    }
+
+    fn finish_starts(&mut self, now: u64) {
+        let batch = std::mem::take(&mut self.launches.batch);
+        if batch.is_empty() {
             return;
         }
+        let synced = self.store.sync_job_records(&batch, false).and_then(|()| {
+            crate::durability::failpoint("launch-after-starting");
+            self.checkpoint_ordering()
+        });
+        if let Err(error) = synced {
+            for id in batch {
+                self.finalize(
+                    id,
+                    ShimResult {
+                        start_error: Some(error.to_string()),
+                        finished_ms: now,
+                        ..Default::default()
+                    },
+                    now,
+                );
+            }
+            return;
+        }
+        let mut spawned = Vec::new();
+        for id in batch {
+            if let Some(launched) = self.launch(id, now) {
+                spawned.push(launched);
+            }
+        }
+        if spawned.is_empty() {
+            return;
+        }
+        let ids: Vec<u64> = spawned.iter().map(|(job, _, _)| job.id).collect();
+        let recorded = self.store.sync_job_records(&ids, true);
+        for (job, handle, gate) in spawned {
+            let id = job.id;
+            let confirmed = recorded
+                .as_ref()
+                .map_err(|error| io::Error::new(error.kind(), error.to_string()))
+                .and_then(|()| {
+                    crate::durability::failpoint("launch-after-identity");
+                    gate.open()
+                });
+            match confirmed {
+                Ok(()) => {
+                    self.supervisors.insert(id, handle);
+                    self.jobs.insert(id, job);
+                    crate::service::idle::launched();
+                }
+                Err(error) => {
+                    let _ = handle.signal(libc::SIGKILL);
+                    self.jobs.insert(id, job);
+                    self.unstarted(id, &error.to_string(), now);
+                }
+            }
+        }
+    }
+
+    fn launch(
+        &mut self,
+        id: u64,
+        now: u64,
+    ) -> Option<(Job, crate::process::Handle, crate::durability::launch::Gate)> {
+        let mut job = self.jobs.get(&id).cloned()?;
         match self.connect(&mut job) {
             Ok(link) => {
                 if link != job.link || job.network.is_some() {
@@ -2089,7 +2736,7 @@ impl Daemon {
                 job.state = State::Running;
                 self.jobs.insert(id, job);
                 self.finalize(id, result, now);
-                return;
+                return None;
             }
         }
         let cgroup = match &self.tree {
@@ -2116,18 +2763,28 @@ impl Daemon {
                         job.state = State::Running;
                         self.jobs.insert(id, job);
                         self.finalize(id, result, now);
-                        return;
+                        return None;
                     }
                 }
             }
             None => None,
         };
-        let spawned = spawn_shim(
-            &self.store,
-            id,
-            cgroup.as_deref(),
-            self.tree.as_ref().map(Tree::shims),
-        );
+        let spawned = self
+            .store
+            .make_run_dir(id)
+            .and_then(|()| {
+                job.log = self.store.log_file(id);
+                crate::durability::launch::sealed_record(&job, self.store.load_env(id).as_ref())
+            })
+            .and_then(|record| {
+                spawn_shim(
+                    &self.store,
+                    id,
+                    cgroup.as_deref(),
+                    self.tree.as_ref().map(Tree::shims),
+                    &record,
+                )
+            });
         crate::durability::failpoint("launch-after-spawn");
         job.state = State::Running;
         match spawned {
@@ -2135,20 +2792,15 @@ impl Daemon {
                 job.shim_pid = Some(handle.pid);
                 job.shim_start_ticks = Some(handle.start_ticks);
                 job.supervisor_boot_id = Some(self.boot_id.clone());
-                let confirmed = crate::durability::failpoint::fails("launch-identity-save")
-                    .and_then(|()| self.store.save_job(&job))
-                    .and_then(|()| {
-                        crate::durability::failpoint("launch-after-identity");
-                        gate.open()
-                    });
-                match confirmed {
-                    Ok(()) => {
-                        self.supervisors.insert(id, handle);
-                        self.jobs.insert(id, job);
-                    }
+                let written = crate::durability::failpoint::fails("launch-identity-save")
+                    .and_then(|()| self.store.save_job_unsynced(&job));
+                match written {
+                    Ok(()) => Some((job, handle, gate)),
                     Err(error) => {
                         let _ = handle.signal(libc::SIGKILL);
+                        self.jobs.insert(id, job);
                         self.unstarted(id, &error.to_string(), now);
+                        None
                     }
                 }
             }
@@ -2160,6 +2812,7 @@ impl Daemon {
                     ..ShimResult::default()
                 };
                 self.finalize(id, result, now);
+                None
             }
         }
     }
@@ -2172,10 +2825,10 @@ impl Daemon {
             self.finalize(id, crate::durability::launch::failed(reason, now), now);
             return;
         }
-        eprintln!(
+        crate::service::log::warning(&format!(
             "job {id}: {}: {reason}",
             crate::durability::message("the launch could not be recorded; the Job stays queued")
-        );
+        ));
         if let Some(link) = job.link.clone() {
             self.disconnect(&link, id);
         }
@@ -2195,6 +2848,7 @@ impl Daemon {
         let Some(mut job) = self.jobs.remove(&id) else {
             return;
         };
+        job.durability.command_ended = None;
         let _ = self.checkpoint_ordering();
         let watched = self.watched.remove(&id).unwrap_or_default();
         self.supervisors.remove(&id);
@@ -2247,7 +2901,36 @@ impl Daemon {
         job.usage = usage.clone();
         job.result = Some(result);
         job.state = job.outcome();
-        crate::durability::exit::save_terminal(&self.store, &job);
+        match self.launches.finals.as_mut() {
+            Some(finals)
+                if !crate::durability::failpoint::configured("finalize-save")
+                    && self.store.save_job_unsynced(&job).is_ok() =>
+            {
+                finals.push(job.id)
+            }
+            _ => crate::durability::exit::save_terminal(&self.store, &job),
+        }
+        let retried = job.state == State::Failed
+            && job.spec.declared.retries.is_some_and(|retries| {
+                job.attempt.saturating_sub(job.preempted_attempts) <= u64::from(retries)
+            })
+            && self.unmet_dependency(&job).is_none();
+        let preempted = job.preempted_for.is_some() && job.state != State::Succeeded;
+        if retried || preempted {
+            self.launches.retries.push((job.id, job.attempt));
+        }
+        if let Some(name) = self.services.ended(&job, now) {
+            for id in self.services.dependents_to_restart(&name) {
+                self.stop(
+                    id,
+                    StopKind::Cancelled,
+                    format!("restarted because {name}, which it requires, ended"),
+                    true,
+                    now,
+                );
+            }
+        }
+        self.end_session_runtime(&job);
         let wall_ms = job
             .finished_ms
             .unwrap_or(now)
@@ -2267,10 +2950,12 @@ impl Daemon {
                 succeeded: job.succeeded(),
             };
             let _ = self.store.append_history(&entry);
-            let runs = self.history.entry(entry.key.clone()).or_default();
-            runs.push(entry);
-            if runs.len() > HISTORY_WINDOW {
-                runs.remove(0);
+            if let Some(history) = self.history.get_mut() {
+                let runs = history.entry(entry.key.clone()).or_default();
+                runs.push(entry);
+                if runs.len() > HISTORY_WINDOW {
+                    runs.remove(0);
+                }
             }
         }
         if job.spec.declared.confine && job.spec.declared.on.is_none() {
@@ -2283,21 +2968,19 @@ impl Daemon {
         if self.host_stop_pending == Some(id) {
             self.host_stop_pending = None;
         }
-        let budget = self.config.output.budget();
-        let ended = crate::streams::budget::recorded_in(&self.store.job_dir(id));
-        if self.trims.running_stale(now) {
-            let running: u64 = self
-                .running_ids()
-                .iter()
-                .map(|id| crate::streams::budget::recorded_in(&self.store.job_dir(*id)))
-                .sum();
-            self.trims.running_measured(running, now);
-        }
-        if self.trims.due(ended, now) {
-            self.store.trim_logs(budget);
-            self.trims
-                .scanned(budget, crate::streams::budget::measured(), now);
-        }
+        self.decide_budget(now);
+    }
+
+    fn decide_budget(&mut self, now: u64) {
+        let running = self.running_ids();
+        let jobs = &self.jobs;
+        crate::streams::budget::decide(
+            &self.store,
+            self.config.output.budget(),
+            &running,
+            &|id| jobs.contains_key(&id),
+            now,
+        );
     }
 
     fn record_confinement(&self, job: &Job) {
@@ -2369,6 +3052,176 @@ impl Daemon {
     }
 
     fn collect_finished(&mut self, now: u64) {
+        self.launches.finals = Some(Vec::new());
+        self.collect_each(now);
+        self.end_bound(now);
+        self.preempt(now);
+        let finals = self.launches.finals.take().unwrap_or_default();
+        if !finals.is_empty() && self.store.sync_job_records(&finals, true).is_err() {
+            for id in finals {
+                if let Some(job) = self.jobs.get(&id) {
+                    crate::durability::exit::save_terminal(&self.store, job);
+                }
+            }
+        }
+    }
+
+    fn preempt(&mut self, now: u64) {
+        let pending = self
+            .jobs
+            .values()
+            .any(|job| job.preempted_for.is_some() && !job.state.terminal());
+        if pending
+            || !self
+                .jobs
+                .values()
+                .any(|job| job.state.active() && job.spec.declared.preemptible)
+        {
+            return;
+        }
+        let used = self
+            .jobs
+            .values()
+            .filter(|job| job.state.active())
+            .fold([0u128; 3], |sum, job| add(sum, job.reservation.vector));
+        let capacity = [
+            self.pool.cores_milli as u128,
+            self.pool.memory as u128,
+            self.pool.pids as u128,
+        ];
+        let fits = |freed: [u128; 3], need: [u128; 3]| {
+            (0..3).all(|at| used[at].saturating_sub(freed[at]) + need[at] <= capacity[at])
+        };
+        let priority = |job: &Job| job.spec.declared.priority.unwrap_or(0);
+        let mut waiters: Vec<&Job> = self
+            .jobs
+            .values()
+            .filter(|job| job.state == State::Queued && job.reservation.devices.is_empty())
+            .filter(|job| self.unmet_dependency(job).is_none())
+            .filter(|job| {
+                job.queue_id.is_some_and(|queue| {
+                    !self
+                        .objects
+                        .ancestors(queue)
+                        .iter()
+                        .any(|at| self.objects.nodes.get(at).is_some_and(|node| node.paused))
+                })
+            })
+            .collect();
+        waiters.sort_by_key(|job| {
+            (
+                std::cmp::Reverse(priority(job)),
+                job.waiting_since(),
+                job.id,
+            )
+        });
+        for waiter in waiters {
+            let need = add([0; 3], waiter.reservation.vector);
+            if fits([0; 3], need) {
+                continue;
+            }
+            let mut victims: Vec<&Job> = self
+                .jobs
+                .values()
+                .filter(|job| job.state.active() && job.stop.is_none())
+                .filter(|job| job.spec.declared.preemptible && job.queue_id == waiter.queue_id)
+                .filter(|job| priority(job) < priority(waiter))
+                .collect();
+            victims.sort_by_key(|job| {
+                (
+                    priority(job),
+                    std::cmp::Reverse(job.started_ms.unwrap_or(now)),
+                    job.id,
+                )
+            });
+            let mut freed = [0u128; 3];
+            let mut chosen = Vec::new();
+            for stopped in victims {
+                if fits(freed, need) {
+                    break;
+                }
+                freed = add(freed, stopped.reservation.vector);
+                chosen.push((stopped.id, stopped.attempt, priority(stopped)));
+            }
+            if !fits(freed, need) {
+                continue;
+            }
+            let (waiter_id, waiter_priority) = (waiter.id, priority(waiter));
+            for (id, attempt, victim_priority) in chosen {
+                if let Some(job) = self.jobs.get_mut(&id) {
+                    job.preempted_for = Some(waiter_id);
+                    let _ = self.store.save_job(job);
+                }
+                crate::durability::audit::preempted(
+                    id,
+                    attempt,
+                    waiter_id,
+                    (victim_priority, waiter_priority),
+                );
+                let stopped = crate::cancellation::select(
+                    &self.store,
+                    &self.objects,
+                    &crate::cancellation::Target::Job { id },
+                    false,
+                )
+                .and_then(|selection| self.commit_cancellation(selection, now));
+                if let Err(error) = stopped {
+                    crate::service::log::warning(&format!(
+                        "job {id}: chosen to make room for Job {waiter_id}, but not stopped: {error}"
+                    ));
+                }
+            }
+            return;
+        }
+    }
+
+    fn end_session_runtime(&self, ended: &Job) {
+        let Some(uid) = session_uid(ended) else {
+            return;
+        };
+        let others = self.jobs.values().any(|job| {
+            job.id != ended.id && !job.state.terminal() && session_uid(job) == Some(uid)
+        });
+        if others
+            || !crate::broker::active()
+            || !std::path::Path::new("/run/user")
+                .join(uid.to_string())
+                .is_dir()
+        {
+            return;
+        }
+        if let Err(error) = crate::broker::remove_runtime(uid) {
+            crate::service::log::warning(&format!(
+                "job {}: the last session of uid {uid} ended, but its runtime directory stays: {error}",
+                ended.id
+            ));
+        }
+    }
+
+    fn end_bound(&mut self, now: u64) {
+        let orphans: Vec<u64> = self
+            .jobs
+            .values()
+            .filter(|job| !job.state.terminal() && job.stop.is_none())
+            .filter(|job| {
+                job.spec.declared.bound_to.is_some_and(|bound| {
+                    self.jobs
+                        .get(&bound)
+                        .is_none_or(|other| other.state.terminal())
+                })
+            })
+            .map(|job| job.id)
+            .collect();
+        for id in orphans {
+            if let Response::Error { message } = self.cancel(id, "", now) {
+                crate::service::log::warning(&format!(
+                    "job {id}: the Job it is bound to ended, but it was not cancelled: {message}"
+                ));
+            }
+        }
+    }
+
+    fn collect_each(&mut self, now: u64) {
         for id in self.running_ids() {
             let Some(mut current) = self.jobs.get(&id).cloned() else {
                 continue;
@@ -2387,6 +3240,12 @@ impl Daemon {
                 Some(handle) => crate::durability::launch::probe(handle.alive()),
                 None => Some(false),
             };
+            if alive == Some(true) && current.durability.command_ended.is_none() {
+                let ended = crate::durability::exit::ended(&self.store, &current);
+                if let (Some(ended), Some(job)) = (ended, self.jobs.get_mut(&id)) {
+                    job.durability.command_ended = Some(ended);
+                }
+            }
             if alive == Some(false) {
                 if let Some(result) = crate::durability::exit::result(&self.store, &current) {
                     self.finalize(id, result, now);
@@ -2401,7 +3260,11 @@ impl Daemon {
                     continue;
                 }
                 if crate::durability::launch::never_started(&self.store, &current) {
-                    self.unstarted(id, &crate::durability::launch::unconfirmed(), now);
+                    self.unstarted(
+                        id,
+                        &crate::durability::launch::unconfirmed_saying(&self.store, id),
+                        now,
+                    );
                     continue;
                 }
                 if let Some(job) = self.jobs.get_mut(&id) {
@@ -2423,7 +3286,7 @@ impl Daemon {
         }
     }
 
-    fn sample(&mut self, id: u64) {
+    fn sample(&mut self, id: u64, census: &procs::Census) {
         let path = self.cgroup(id);
         let entry = self.watched.entry(id).or_default();
         match (&self.tree, self.backend) {
@@ -2435,31 +3298,48 @@ impl Daemon {
                 entry.written = entry.written.max(c.written());
             }
             _ => {
-                let Some(handle) = self
+                let Some(usage) = self
                     .supervisors
                     .get(&id)
                     .filter(|handle| handle.alive().unwrap_or(false))
+                    .and_then(|handle| {
+                        census.usage(procs::Root {
+                            key: id,
+                            pid: handle.pid,
+                            start_ticks: handle.start_ticks,
+                        })
+                    })
                 else {
                     return;
                 };
-                let tree = procs::descendants(handle.pid, &procs::all());
-                if !handle.alive().unwrap_or(false) {
-                    return;
-                }
-                let memory: u64 = tree.iter().map(|s| procs::page_bytes(s.rss_pages)).sum();
-                let threads: u64 = tree.iter().map(|s| s.threads).sum();
-                let written: u64 = tree.iter().map(|s| write_bytes(s.pid)).sum();
-                entry.memory = memory;
-                entry.peak_memory = entry.peak_memory.max(memory);
-                entry.peak_pids = entry.peak_pids.max(threads);
-                entry.written = entry.written.max(written);
+                entry.memory = usage.memory;
+                entry.peak_memory = entry.peak_memory.max(usage.memory);
+                entry.peak_pids = entry.peak_pids.max(usage.threads);
+                entry.written = entry.written.max(usage.written);
             }
         }
     }
 
-    fn watch(&mut self, now: u64) {
+    pub fn census_roots(&self) -> Vec<procs::Root> {
+        if matches!((&self.tree, self.backend), (Some(_), Backend::Cgroup)) {
+            return Vec::new();
+        }
+        self.running_ids()
+            .into_iter()
+            .filter_map(|id| {
+                let handle = self.supervisors.get(&id)?;
+                Some(procs::Root {
+                    key: id,
+                    pid: handle.pid,
+                    start_ticks: handle.start_ticks,
+                })
+            })
+            .collect()
+    }
+
+    fn watch(&mut self, now: u64, census: &procs::Census) {
         for id in self.running_ids() {
-            self.sample(id);
+            self.sample(id, census);
             let job = &self.jobs[&id];
             let (reservation, started_ms) = (job.reservation.clone(), job.started_ms);
             let already_stopped = job.stop.is_some();
@@ -2536,6 +3416,13 @@ impl Daemon {
                     format_bytes(reservation.disk)
                 );
                 self.stop(id, StopKind::Disk, line, false, now);
+                continue;
+            }
+            if let Some(deadline) = job.spec.declared.deadline_ms
+                && now > deadline
+            {
+                let line = "stopped: reached its deadline".to_owned();
+                self.stop(id, StopKind::WallTime, line, true, now);
                 continue;
             }
             if let (Some(limit), Some(started)) = (reservation.wall_limit_ms, started_ms)
@@ -2666,7 +3553,6 @@ impl Daemon {
             match batch {
                 Some(batch) => batch.push(job),
                 None => {
-                    let _ = fs::remove_file(crate::pacing::staged_record(&self.store, job.id));
                     if let Err(error) = self.store.save_job(&job) {
                         self.restore_unsaved(&[job]);
                         return Err(error);
@@ -2730,11 +3616,6 @@ impl Daemon {
                 self.cancellations
                     .insert(operation.operation.clone(), operation);
                 continue;
-            }
-            if recovering {
-                for member in &operation.selection.members {
-                    let _ = fs::remove_file(crate::pacing::staged_record(&self.store, member.id));
-                }
             }
             let waiting = operation
                 .selection
@@ -3400,6 +4281,13 @@ impl Daemon {
     }
 
     fn remove_queue_object(&mut self, name: &str) -> io::Result<()> {
+        if let Ok(id) = self.objects.resolve(name)
+            && self.integrations.scopes().contains(&id)
+        {
+            return Err(io::Error::other(crate::integrations::message(
+                "an integration is bound to this object; unbind it first",
+            )));
+        }
         let mut graph = self.objects.clone();
         graph
             .change(
@@ -3493,6 +4381,12 @@ impl Daemon {
             )),
             surrounding_limits: Some(crate::operations::limits::read_own()),
             filesystem_quota: Some(crate::cli2::capability::filesystem_quota()),
+            integrations: self
+                .integrations
+                .integrations
+                .values()
+                .map(|integration| self.integration_view(integration))
+                .collect(),
             network: crate::netpolicy::report(&self.config.network),
             version: version(),
             hostname: host::hostname(),
@@ -3518,14 +4412,7 @@ impl Daemon {
             .into_iter()
             .map(|link| (link.name.clone(), link))
             .collect();
-        self.history.clear();
-        for entry in self.store.load_history() {
-            let runs = self.history.entry(entry.key.clone()).or_default();
-            runs.push(entry);
-            if runs.len() > HISTORY_WINDOW {
-                runs.remove(0);
-            }
-        }
+        self.history = std::cell::OnceCell::new();
         Ok(())
     }
 
@@ -3536,7 +4423,7 @@ impl Daemon {
         Ok(())
     }
 
-    pub fn tick(&mut self) {
+    pub fn tick(&mut self, census: &procs::Census) {
         let updates_ready = self.reconcile_resource_updates(true).is_ok() && !self.update_pending();
         let removal_ready = self.reconcile_removal().is_ok();
         let now = now_ms();
@@ -3548,7 +4435,7 @@ impl Daemon {
         for id in self.running_ids() {
             self.reconcile_freezer(id, now);
         }
-        self.watch(now);
+        self.watch(now, census);
         if removal_ready {
             let jobs = &self.jobs;
             self.launches.keep(|id| jobs.contains_key(&id));
@@ -3558,6 +4445,132 @@ impl Daemon {
             self.remove_drained_queues();
         }
         self.hold_host_cores();
+        self.step_services(now);
+        self.step_confirmations(now);
+    }
+
+    fn step_services(&mut self, now: u64) {
+        if !self.services.active() || self.machine_ending {
+            return;
+        }
+        self.services.observe(&self.jobs);
+        let starts = self.services.due(now);
+        if !starts.is_empty() && !self.queues.contains_key(crate::services::QUEUE) {
+            let _ = self.queue_add(
+                crate::services::QUEUE.to_owned(),
+                QueueChange {
+                    parallel: Some(Parallel::All),
+                    ..QueueChange::default()
+                },
+            );
+        }
+        for start in starts {
+            self.submitting_service = true;
+            let response = self.submit(start.spec, start.env, false, None);
+            self.submitting_service = false;
+            let result = match response {
+                Response::Submitted { job } => Ok(job.id),
+                Response::Error { message } => Err(message),
+                other => Err(format!("{other:?}")),
+            };
+            self.services.submitted(&start.name, result, now);
+        }
+        self.write_services_status(now);
+    }
+
+    fn write_services_status(&self, now: u64) {
+        let jobs = &self.jobs;
+        self.services.write_status(now, |id| {
+            crate::services::main_pid(jobs.get(&id).and_then(|job| job.shim_pid))
+        });
+    }
+
+    fn services_request(&mut self, verb: &str, name: Option<&str>) -> Response {
+        let now = now_ms();
+        if !self.services.active() {
+            return Response::Error {
+                message: crate::services::message(
+                    "this jobd runs no services: they are run by the system service of a machine whose process 1 is job-init, from /etc/job/services",
+                ),
+            };
+        }
+        let jobs = &self.jobs;
+        let pid_of =
+            |id: u64| crate::services::main_pid(jobs.get(&id).and_then(|job| job.shim_pid));
+        let answer = match (verb, name) {
+            ("list", None) => Ok(self.services.table(now, pid_of)),
+            ("status", Some(name)) => {
+                let pid = self.services.job_of(name).and_then(pid_of);
+                self.services.describe(name, now, pid)
+            }
+            ("start", Some(name)) => self.services.start(name, now),
+            ("stop", Some(name)) => self.services.stop(name, now).map(|(line, job)| {
+                if let Some(id) = job {
+                    self.stop(
+                        id,
+                        StopKind::Cancelled,
+                        format!("stopped by job system stop {name}"),
+                        true,
+                        now,
+                    );
+                }
+                line
+            }),
+            ("restart", Some(name)) => self.services.restart(name, now).map(|(line, job)| {
+                if let Some(id) = job {
+                    self.stop(
+                        id,
+                        StopKind::Cancelled,
+                        format!("stopped by job system restart {name}"),
+                        true,
+                        now,
+                    );
+                }
+                line
+            }),
+            ("job", Some(name)) => self.services.job_of(name).map(|id| id.to_string()).ok_or_else(|| {
+                let state = self.services.entries.get(name).map(|entry| entry.phase.word());
+                match state {
+                    Some(word) => format!(
+                        "{name} has no Job now ({word}); job system status {name} names its last end"
+                    ),
+                    None => format!("no service {name} is declared in {}", crate::services::DIRECTORY),
+                }
+            }),
+            ("enable", Some(name)) => self.services.enable(name, true, now),
+            ("disable", Some(name)) => self.services.enable(name, false, now),
+            ("reset", Some(name)) => self.services.reset(name, now),
+            _ => Err(crate::services::message(
+                "usage: job system list|status|start|stop|restart|enable|disable|reset [NAME]",
+            )),
+        };
+        self.step_services(now);
+        match answer {
+            Ok(line) => Response::Done { line },
+            Err(message) => Response::Error { message },
+        }
+    }
+
+    pub fn load_services(&mut self, runtime: &Path) {
+        let Some(directory) =
+            std::env::var_os(crate::services::DIRECTORY_VARIABLE).map(PathBuf::from)
+        else {
+            return;
+        };
+        if self.level != crate::service::level::Level::System || !directory.is_dir() {
+            return;
+        }
+        let directory = directory.as_path();
+        let now = now_ms();
+        self.services = crate::services::Manager::load(
+            directory,
+            Path::new("/"),
+            runtime,
+            &self.store.root,
+            now,
+        );
+        self.services.adopt(self.jobs.values(), now);
+        self.step_services(now);
     }
 
     pub fn host_cores_held(&self) -> Option<(u64, String)> {
@@ -3736,13 +4749,6 @@ pub fn describe_queue(queue: &Queue) -> String {
     parts.join(", ")
 }
 
-fn write_bytes(pid: i32) -> u64 {
-    fs::read_to_string(format!("/proc/{pid}/io"))
-        .ok()
-        .map(|t| crate::cgroup::keyed_value(&t.replace(':', ""), "write_bytes"))
-        .unwrap_or(0)
-}
-
 fn shim_of(job: &Job) -> Option<(i32, u64)> {
     job.shim_pid.zip(job.shim_start_ticks)
 }
@@ -3794,6 +4800,7 @@ fn spawn_shim(
     id: u64,
     cgroup: Option<&Path>,
     shims: Option<PathBuf>,
+    record: &std::os::fd::OwnedFd,
 ) -> io::Result<(crate::process::Handle, crate::durability::launch::Gate)> {
     let mut command = Command::new(OWN_IMAGE);
     command
@@ -3810,7 +4817,18 @@ fn spawn_shim(
         command.arg("--terminal-socket").arg(path);
     }
     let errors = fs::File::create(store.job_dir(id).join("shim.err"))?;
+    if crate::broker::active() {
+        let terminal = crate::operations::access::supervisor_argument(store, id)?;
+        let (gate, reader) = crate::durability::launch::gate_pipe()?;
+        let (pid, pidfd) =
+            crate::broker::spawn(id, cgroup, terminal.as_deref(), &reader, &errors, record)?;
+        drop(reader);
+        return Ok((crate::process::Handle::adopt(pidfd, pid)?, gate));
+    }
+    let handed = record.as_raw_fd();
     command
+        .arg("--record")
+        .arg(handed.to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(errors);
@@ -3820,6 +4838,9 @@ fn spawn_shim(
     unsafe {
         command.pre_exec(move || {
             libc::setsid();
+            if libc::fcntl(handed, libc::F_SETFD, 0) < 0 {
+                return Err(io::Error::last_os_error());
+            }
             if let Some(file) = &shims_procs {
                 let fd = libc::open(file.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
                 if fd >= 0 {
@@ -3852,20 +4873,67 @@ fn handle(shared: &Arc<Shared>, stream: UnixStream) -> io::Result<()> {
     if let Some(uid) = admitted {
         crate::service::access::enter(uid);
     }
-    crate::durability::peer::enter(crate::durability::peer::of(&stream).filter(|_| peer_ok));
+    let peer = crate::durability::peer::of(&stream).filter(|_| peer_ok);
+    crate::durability::peer::enter(peer);
+    crate::management::enter(
+        crate::management::required() && peer.is_some_and(|peer| shared.managed(peer.pid)),
+    );
     let mut writer = stream.try_clone()?;
-    let mut line = Vec::new();
     let mut reader = BufReader::new(stream);
-    reader.read_until(b'\n', &mut line)?;
+    let limit = if peer_ok {
+        REQUEST_LIMIT
+    } else {
+        REFUSED_REQUEST_LIMIT
+    };
+    let line = match read_request(&mut reader, limit)? {
+        Ok(line) => line,
+        Err(read) => {
+            if !peer_ok {
+                let message = crate::service::access::shared().refusal();
+                crate::durability::audit::refused(crate::durability::peer::of(&writer), &message);
+            }
+            let response = Response::Error {
+                message: format!(
+                    "the request is longer than {} bytes ({read} read); it was refused unread",
+                    limit
+                ),
+            };
+            let mut bytes = serde_json::to_vec(&response).unwrap_or_default();
+            bytes.push(b'\n');
+            return writer.write_all(&bytes);
+        }
+    };
+    reader.get_ref().set_read_timeout(None)?;
     if crate::clientif::greeted(&line) {
         return crate::clientif::serve(shared, &line, reader, writer, peer_ok);
+    }
+    let language = crate::durability::negotiation::language_of(&line);
+    crate::reader::within(language.as_deref(), || {
+        answer_native(shared, &line, reader, writer, peer_ok)
+    })
+}
+
+fn answer_native(
+    shared: &Arc<Shared>,
+    line: &[u8],
+    reader: BufReader<UnixStream>,
+    mut writer: UnixStream,
+    peer_ok: bool,
+) -> io::Result<()> {
+    let inflight = crate::service::stop::inflight();
+    if crate::service::stop::stopping() {
+        return Ok(());
     }
     let response = if !peer_ok {
         let message = crate::service::access::shared().refusal();
         crate::durability::audit::refused(crate::durability::peer::of(&writer), &message);
         Response::Error { message }
+    } else if let Some(id) = foreign_output(shared, line) {
+        Response::Error {
+            message: crate::users::foreign_job(id),
+        }
     } else {
-        if let Ok(request) = crate::durability::negotiation::receive(&line)
+        if let Ok(request) = crate::durability::negotiation::receive(line)
             && crate::operations::output::wanted(&request)
         {
             let store = shared
@@ -3874,9 +4942,16 @@ fn handle(shared: &Arc<Shared>, stream: UnixStream) -> io::Result<()> {
                 .unwrap_or_else(|p| p.into_inner())
                 .store
                 .clone();
+            drop(inflight);
             return crate::operations::output::serve(&store, request, writer);
         }
-        crate::durability::exchange(&line, |request| respond(shared, request))
+        if let Ok(request) = crate::durability::negotiation::receive(line)
+            && crate::auth::wanted(&request)
+        {
+            drop(inflight);
+            return crate::auth::serve(shared.as_ref(), request, reader, writer);
+        }
+        crate::durability::exchange(line, |request| respond(shared, request))
     };
     let mut bytes = crate::netsecret::rendered(&response)?;
     bytes.push(b'\n');
@@ -3884,14 +4959,775 @@ fn handle(shared: &Arc<Shared>, stream: UnixStream) -> io::Result<()> {
     drop(writer);
     crate::durability::audit::flush();
     crate::operations::journal::flush();
+    drop(inflight);
     sent
 }
 
+fn foreign_output(shared: &Shared, line: &[u8]) -> Option<u64> {
+    let request = crate::durability::negotiation::receive(line).ok()?;
+    if !crate::operations::output::wanted(&request) {
+        return None;
+    }
+    let id = crate::operations::output::job_of(&request)?;
+    let viewer = crate::users::restricted(crate::service::access::actor_uid());
+    shared.foreign(id, viewer).then_some(id)
+}
+
+const REQUEST_LIMIT: u64 = 4 << 20;
+const REFUSED_REQUEST_LIMIT: u64 = 4096;
+
+fn read_request<R: BufRead>(reader: &mut R, limit: u64) -> io::Result<Result<Vec<u8>, u64>> {
+    let mut line = Vec::new();
+    let read =
+        std::io::Read::take(&mut *reader, limit.saturating_add(1)).read_until(b'\n', &mut line)?;
+    let read = read as u64;
+    if read > limit {
+        return Ok(Err(read));
+    }
+    Ok(Ok(line))
+}
+
+impl Shared {
+    pub(crate) fn claim(
+        &self,
+        pid: i32,
+        uid: u32,
+        terminal: &Path,
+    ) -> Result<Claimed, crate::management::Condition> {
+        use crate::management::Condition;
+        let cgroup =
+            std::fs::read_to_string(format!("/proc/{pid}/cgroup")).map_err(|_| Condition::Gone)?;
+        let id = crate::management::job_of(&cgroup).ok_or(Condition::NotLoginShell)?;
+        let (person, session, registered, shim, console, owner, peer) = {
+            let daemon = self.daemon.lock().unwrap_or_else(|p| p.into_inner());
+            let job = daemon.jobs.get(&id).ok_or(Condition::NotLoginShell)?;
+            if !job.state.active() {
+                return Err(Condition::NotLoginShell);
+            }
+            let person = job
+                .spec
+                .declared
+                .labels
+                .get(crate::management::SESSION_LABEL)
+                .cloned()
+                .ok_or(Condition::NotLoginShell)?;
+            let owner = job
+                .spec
+                .declared
+                .identity
+                .as_ref()
+                .map_or(0, |identity| identity.uid);
+            let registered = job
+                .spec
+                .session
+                .strip_prefix("ssh:")
+                .and_then(|rest| rest.rsplit(':').next())
+                .and_then(|word| word.parse::<i32>().ok());
+            (
+                person,
+                job.spec.session.clone(),
+                registered,
+                job.shim_pid,
+                job.spec.declared.console.clone(),
+                owner,
+                job.spec
+                    .declared
+                    .labels
+                    .get(crate::management::PEER_LABEL)
+                    .cloned(),
+            )
+        };
+        if owner != uid {
+            return Err(Condition::NotLoginShell);
+        }
+        if uid != 0 && !crate::users::in_group(uid, crate::users::ADMIN_GROUP) {
+            return Err(Condition::NotAdmin);
+        }
+        let parent_of = |pid: i32| {
+            std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|text| crate::management::stat(&text))
+                .map(|stat| stat.parent)
+        };
+        let parent = parent_of(pid).ok_or(Condition::Gone)?;
+        let own_shell = match (registered, console) {
+            (Some(registered), _) => {
+                parent_of(parent) == Some(registered)
+                    && terminal.to_string_lossy().starts_with("/dev/pts/")
+            }
+            (None, Some(console)) => shim == Some(parent) && console.as_path() == terminal,
+            (None, None) => false,
+        };
+        if !own_shell {
+            return Err(Condition::NotLoginShell);
+        }
+        if registered.is_some() && !peer.as_deref().is_some_and(crate::management::remote) {
+            return Err(Condition::LocalPeer);
+        }
+        if !self
+            .claimed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id)
+        {
+            return Err(Condition::Claimed);
+        }
+        Ok(Claimed {
+            job: id,
+            person,
+            session,
+            uid,
+            label: id.to_string(),
+            mandate: None,
+        })
+    }
+
+    pub(crate) fn mandate(&self, id: u64) -> Option<(crate::management::mandate::Mandate, bool)> {
+        let daemon = self.daemon.lock().unwrap_or_else(|p| p.into_inner());
+        let mandate = crate::management::mandate::load(&daemon.store)
+            .mandates
+            .into_iter()
+            .find(|mandate| mandate.id == id)?;
+        let active = daemon
+            .jobs
+            .get(&mandate.session)
+            .is_some_and(|job| job.state.active());
+        let current = mandate.current(now_ms(), active);
+        Some((mandate, current))
+    }
+
+    pub(crate) fn claim_mandate(
+        &self,
+        pid: i32,
+        uid: u32,
+    ) -> Result<Claimed, crate::management::Condition> {
+        use crate::management::Condition;
+        let process = crate::management::read(pid);
+        if process.executable.is_none() && process.stat.is_none() {
+            return Err(Condition::Unreadable);
+        }
+        let own = std::env::current_exe().map_err(|_| Condition::Unreadable)?;
+        if process.executable.as_deref() != Some(own.as_path()) {
+            return Err(Condition::NotServer);
+        }
+        let cgroup =
+            std::fs::read_to_string(format!("/proc/{pid}/cgroup")).map_err(|_| Condition::Gone)?;
+        let session = crate::management::job_of(&cgroup).ok_or(Condition::NoMandate)?;
+        let daemon = self.daemon.lock().unwrap_or_else(|p| p.into_inner());
+        let job = daemon
+            .jobs
+            .get(&session)
+            .filter(|job| job.state.active())
+            .ok_or(Condition::NoMandate)?;
+        let owner = job.spec.declared.identity.as_ref().map_or(
+            job.owner.unwrap_or(unsafe { libc::geteuid() }),
+            |identity| identity.uid,
+        );
+        if owner != uid {
+            return Err(Condition::NoMandate);
+        }
+        let now = now_ms();
+        let mandate = crate::management::mandate::load(&daemon.store)
+            .mandates
+            .into_iter()
+            .rev()
+            .find(|mandate| mandate.session == session && mandate.current(now, true))
+            .ok_or(Condition::NoMandate)?;
+        Ok(Claimed {
+            job: session,
+            person: mandate.person.clone(),
+            session: format!("mandate:{}", mandate.id),
+            uid: mandate.person_uid,
+            label: format!("mandate:{}", mandate.id),
+            mandate: Some(mandate.id),
+        })
+    }
+
+    pub(crate) fn stage(
+        &self,
+        label: &str,
+        staged: crate::management::history::Staged,
+    ) -> Result<usize, String> {
+        let mut daemon = self.daemon.lock().unwrap_or_else(|p| p.into_inner());
+        daemon.stage(label, staged)
+    }
+
+    pub(crate) fn apply_now(
+        &self,
+        staged: crate::management::history::Staged,
+        person: &str,
+        session: &str,
+        mandate: Option<u64>,
+    ) -> Result<crate::management::history::Change, String> {
+        let mut daemon = self.daemon.lock().unwrap_or_else(|p| p.into_inner());
+        let change = daemon.apply_change(
+            &[staged],
+            person,
+            session,
+            mandate,
+            "",
+            None,
+            Vec::new(),
+            Vec::new(),
+        );
+        drop(daemon);
+        self.changed.notify_all();
+        change
+    }
+
+    pub(crate) fn session_ended(&self, label: &str) {
+        let mut daemon = self.daemon.lock().unwrap_or_else(|p| p.into_inner());
+        let lines = daemon.session_ended(label);
+        drop(daemon);
+        for line in lines {
+            crate::service::log::info(&line);
+        }
+        self.changed.notify_all();
+    }
+
+    pub(crate) fn session_state(&self, label: &str) -> (usize, Option<u64>) {
+        let daemon = self.daemon.lock().unwrap_or_else(|p| p.into_inner());
+        (
+            daemon.candidate_count(label),
+            daemon.confirm_left_ms(label).map(|ms| ms / 1000),
+        )
+    }
+
+    pub(crate) fn job_of_cgroup(&self, cgroup: &str) -> Option<u64> {
+        let line = cgroup
+            .lines()
+            .find_map(|line| line.strip_prefix("0::"))?
+            .trim_end()
+            .to_owned();
+        let parts: Vec<&str> = line.split('/').collect();
+        let candidates: Vec<u64> = parts
+            .windows(2)
+            .filter(|pair| pair[0] == "jobs")
+            .filter_map(|pair| pair[1].parse().ok())
+            .collect();
+        let daemon = self.daemon.lock().unwrap_or_else(|p| p.into_inner());
+        candidates.into_iter().find(|id| {
+            daemon
+                .jobs
+                .get(id)
+                .and_then(|job| job.workload_cgroup.clone())
+                .is_some_and(|recorded| {
+                    let recorded = recorded.to_string_lossy().into_owned();
+                    let relative = recorded
+                        .strip_prefix("/sys/fs/cgroup")
+                        .unwrap_or(&recorded)
+                        .to_owned();
+                    line == relative || line.starts_with(&format!("{relative}/"))
+                })
+        })
+    }
+
+    pub(crate) fn job_facts(&self, id: u64) -> Option<JobFacts> {
+        let daemon = self.daemon.lock().unwrap_or_else(|p| p.into_inner());
+        let job = daemon.jobs.get(&id)?;
+        Some(JobFacts {
+            queue: job.spec.queue.clone(),
+            labels: job.spec.declared.labels.clone(),
+            session: job.spec.session.clone(),
+            verifies_passwords: job.spec.declared.verifies_passwords,
+            may_act: job.spec.declared.may_act.clone(),
+        })
+    }
+
+    pub(crate) fn foreign(&self, id: u64, viewer: Option<u32>) -> bool {
+        viewer.is_some()
+            && self
+                .daemon
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .load(id)
+                .is_some_and(|job| crate::users::foreign(job.owner, viewer))
+    }
+
+    pub(crate) fn carry(
+        &self,
+        uid: u32,
+        management: Option<&Claimed>,
+        words: &[String],
+        columns: Option<u64>,
+    ) -> Result<u64, String> {
+        let image = std::env::current_exe().map_err(|error| error.to_string())?;
+        let argv = std::iter::once(image.display().to_string())
+            .chain(words.iter().cloned())
+            .collect();
+        self.carry_argv(
+            uid,
+            management,
+            argv,
+            PathBuf::from("/"),
+            crate::services::QUEUE,
+            "route",
+            columns,
+        )
+    }
+
+    pub(crate) fn submit_for(
+        &self,
+        uid: u32,
+        management: Option<&Claimed>,
+        submission: management_domains::Submission,
+        cwd: Option<PathBuf>,
+        columns: Option<u64>,
+    ) -> Result<u64, String> {
+        {
+            let daemon = self.daemon.lock().unwrap_or_else(|p| p.into_inner());
+            if !daemon.queues.contains_key(&submission.queue) {
+                return Err(format!(
+                    "{} submits into the queue {}, which does not exist; it is made with the domain's configuration",
+                    submission.domain, submission.queue
+                ));
+            }
+        }
+        let cwd = cwd
+            .filter(|cwd| cwd.is_absolute())
+            .unwrap_or_else(|| PathBuf::from("/"));
+        self.carry_argv(
+            uid,
+            management,
+            submission.argv,
+            cwd,
+            &submission.queue,
+            &format!("domain:{}", submission.domain),
+            columns,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn carry_argv(
+        &self,
+        uid: u32,
+        management: Option<&Claimed>,
+        argv: Vec<String>,
+        cwd: PathBuf,
+        queue: &str,
+        carrier: &str,
+        columns: Option<u64>,
+    ) -> Result<u64, String> {
+        let own = unsafe { libc::geteuid() };
+        let identity = if uid == 0 || uid == own {
+            None
+        } else {
+            let mut identity = crate::services::identity::resolve_uid(Path::new("/"), uid)?;
+            let admins = crate::users::group_id(crate::users::ADMIN_GROUP);
+            identity.groups.retain(|group| Some(*group) != admins);
+            Some(Box::new(identity))
+        };
+        let mut labels = BTreeMap::new();
+        labels.insert(
+            crate::management::CARRIED_LABEL.to_owned(),
+            carrier.to_owned(),
+        );
+        if let Some(claimed) = management {
+            labels.insert(
+                crate::management::MANAGEMENT_LABEL.to_owned(),
+                claimed.label.clone(),
+            );
+        }
+        let spec = Spec {
+            argv,
+            cwd,
+            session: management
+                .map_or_else(|| format!("route:{uid}"), |claimed| claimed.session.clone()),
+            declared: crate::model::Declared {
+                labels,
+                identity,
+                ..crate::model::Declared::default()
+            },
+            queue: Some(queue.to_owned()),
+        };
+        let mut vars = vec![
+            ("PATH".to_owned(), "/usr/local/bin:/usr/bin".to_owned()),
+            ("TERM".to_owned(), "dumb".to_owned()),
+        ];
+        if let Some(account) = crate::users::account_of(uid) {
+            vars.push(("HOME".to_owned(), account.home.display().to_string()));
+        }
+        if let Some(columns) = columns {
+            vars.push(("COLUMNS".to_owned(), columns.to_string()));
+        }
+        if let Some(language) = crate::reader::language() {
+            vars.push(("LANG".to_owned(), crate::reader::posix_of(&language)));
+        }
+        for name in crate::management::CARRIED_ENVIRONMENT {
+            if let Some(value) = std::env::var_os(name) {
+                vars.push((name.to_owned(), value.to_string_lossy().into_owned()));
+            }
+        }
+        let actor = crate::service::access::actor_uid();
+        crate::service::access::enter(uid);
+        let mut daemon = self.daemon.lock().unwrap_or_else(|p| p.into_inner());
+        if queue == crate::services::QUEUE && !daemon.queues.contains_key(crate::services::QUEUE) {
+            let _ = daemon.queue_add(
+                crate::services::QUEUE.to_owned(),
+                QueueChange {
+                    parallel: Some(Parallel::All),
+                    ..QueueChange::default()
+                },
+            );
+        }
+        daemon.submitting_service = true;
+        let response = daemon.submit(spec, Env { vars }, false, None);
+        daemon.submitting_service = false;
+        drop(daemon);
+        crate::service::access::enter(actor);
+        self.changed.notify_all();
+        match response {
+            Response::Submitted { job } => Ok(job.id),
+            Response::Error { message } => Err(message),
+            other => Err(format!("{other:?}")),
+        }
+    }
+
+    pub(crate) fn managed(&self, pid: i32) -> bool {
+        let Some(id) = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
+            .ok()
+            .and_then(|cgroup| crate::management::job_of(&cgroup))
+        else {
+            return false;
+        };
+        let daemon = self.daemon.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(label) = daemon
+            .jobs
+            .get(&id)
+            .filter(|job| job.state.active())
+            .and_then(|job| {
+                job.spec
+                    .declared
+                    .labels
+                    .get(crate::management::MANAGEMENT_LABEL)
+            })
+            .cloned()
+        else {
+            return false;
+        };
+        if let Some(mandate) = label
+            .strip_prefix("mandate:")
+            .and_then(|id| id.parse::<u64>().ok())
+        {
+            let now = now_ms();
+            return crate::management::mandate::load(&daemon.store)
+                .mandates
+                .iter()
+                .find(|found| found.id == mandate)
+                .is_some_and(|found| {
+                    let active = daemon
+                        .jobs
+                        .get(&found.session)
+                        .is_some_and(|job| job.state.active());
+                    found.current(now, active)
+                });
+        }
+        let Ok(login) = label.parse::<u64>() else {
+            return false;
+        };
+        daemon
+            .jobs
+            .get(&login)
+            .is_some_and(|job| job.state.active())
+    }
+
+    pub(crate) fn stop_carried(&self, id: u64) {
+        let mut daemon = self.daemon.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = daemon.cancel(id, "", now_ms());
+        drop(daemon);
+        self.changed.notify_all();
+    }
+}
+
+const SSH_SESSION_START: std::time::Duration = std::time::Duration::from_secs(10);
+
+impl crate::auth::Sessions for Shared {
+    fn store(&self) -> Store {
+        self.daemon
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .store
+            .clone()
+    }
+
+    fn login_console(&self, pid: i32) -> Result<PathBuf, String> {
+        let refused = || {
+            format!(
+                "process {pid} is not a login service; only a service declared with login = true opens sessions"
+            )
+        };
+        let cgroup =
+            std::fs::read_to_string(format!("/proc/{pid}/cgroup")).map_err(|_| refused())?;
+        let path = cgroup
+            .lines()
+            .find_map(|line| line.strip_prefix("0::"))
+            .ok_or_else(refused)?;
+        let mut parts = path.split('/').skip_while(|part| *part != "jobs").skip(1);
+        let id: u64 = parts
+            .next()
+            .and_then(|word| word.parse().ok())
+            .ok_or_else(refused)?;
+        let daemon = self.daemon.lock().unwrap_or_else(|p| p.into_inner());
+        let job = daemon.jobs.get(&id).ok_or_else(refused)?;
+        let name = job
+            .spec
+            .declared
+            .labels
+            .get(crate::services::LABEL)
+            .ok_or_else(refused)?;
+        let declared = daemon
+            .services
+            .entries
+            .get(name)
+            .and_then(|entry| entry.declaration.as_ref().ok())
+            .ok_or_else(refused)?;
+        if !declared.file.login || daemon.services.job_of(name) != Some(id) {
+            return Err(refused());
+        }
+        job.spec.declared.console.clone().ok_or_else(refused)
+    }
+
+    fn open(&self, user: &str, console: &Path) -> Result<u64, String> {
+        let account =
+            crate::users::account(user).ok_or_else(|| format!("there is no user {user}"))?;
+        let identity = if account.uid == 0 {
+            None
+        } else {
+            let mut identity = crate::services::identity::resolve_uid(Path::new("/"), account.uid)?;
+            let admins = crate::users::group_id(crate::users::ADMIN_GROUP);
+            identity.groups.retain(|group| Some(*group) != admins);
+            Some(Box::new(identity))
+        };
+        let home = account.home.display().to_string();
+        let mut labels = BTreeMap::new();
+        labels.insert(crate::management::SESSION_LABEL.to_owned(), user.to_owned());
+        let spec = Spec {
+            argv: vec![account.shell.clone(), "-l".to_owned()],
+            cwd: Some(account.home.clone())
+                .filter(|path| path.is_dir())
+                .unwrap_or_else(|| PathBuf::from("/")),
+            session: format!("login:{user}:{}", console.display()),
+            declared: crate::model::Declared {
+                labels,
+                identity,
+                console: Some(console.to_path_buf()),
+                security: crate::users::session_security(),
+                ..crate::model::Declared::default()
+            },
+            queue: Some(crate::services::QUEUE.to_owned()),
+        };
+        let vars = vec![
+            ("PATH".to_owned(), "/usr/local/bin:/usr/bin".to_owned()),
+            ("TERM".to_owned(), "linux".to_owned()),
+            ("HOME".to_owned(), home),
+            ("USER".to_owned(), user.to_owned()),
+            ("LOGNAME".to_owned(), user.to_owned()),
+            ("SHELL".to_owned(), account.shell),
+            (
+                "XDG_RUNTIME_DIR".to_owned(),
+                crate::users::runtime_dir(account.uid).display().to_string(),
+            ),
+        ];
+        let actor = crate::service::access::actor_uid();
+        crate::service::access::enter(account.uid);
+        let mut daemon = self.daemon.lock().unwrap_or_else(|p| p.into_inner());
+        daemon.submitting_service = true;
+        let response = daemon.submit(spec, Env { vars }, false, None);
+        daemon.submitting_service = false;
+        drop(daemon);
+        crate::service::access::enter(actor);
+        self.changed.notify_all();
+        match response {
+            Response::Submitted { job } => Ok(job.id),
+            Response::Error { message } => Err(message),
+            other => Err(format!("{other:?}")),
+        }
+    }
+
+    fn elevated(&self, spec: Spec, env: Env) -> Response {
+        let mut daemon = self.daemon.lock().unwrap_or_else(|p| p.into_inner());
+        daemon.elevating = true;
+        let response = daemon.submit(spec, env, false, None);
+        daemon.elevating = false;
+        drop(daemon);
+        self.changed.notify_all();
+        response
+    }
+
+    fn open_ssh(
+        &self,
+        user: &str,
+        pid: i32,
+        peer: Option<&str>,
+        local: Option<&str>,
+    ) -> Result<u64, String> {
+        if pid <= 1 {
+            return Err(format!("pid {pid} is not an SSH session's process"));
+        }
+        let start_ticks = crate::procs::stat_of(pid)
+            .map(|stat| stat.start_ticks)
+            .ok_or_else(|| format!("pid {pid} does not exist"))?;
+        let account =
+            crate::users::account(user).ok_or_else(|| format!("there is no user {user}"))?;
+        let identity = if account.uid == 0 {
+            None
+        } else {
+            let mut identity = crate::services::identity::resolve_uid(Path::new("/"), account.uid)?;
+            let admins = crate::users::group_id(crate::users::ADMIN_GROUP);
+            identity.groups.retain(|group| Some(*group) != admins);
+            Some(Box::new(identity))
+        };
+        let image = std::env::current_exe().map_err(|error| error.to_string())?;
+        let mut labels = BTreeMap::new();
+        labels.insert(crate::management::SESSION_LABEL.to_owned(), user.to_owned());
+        if let Some(peer) = peer {
+            labels.insert(crate::management::PEER_LABEL.to_owned(), peer.to_owned());
+        }
+        if let Some(local) = local.filter(|local| local.parse::<std::net::IpAddr>().is_ok()) {
+            labels.insert(crate::management::LOCAL_LABEL.to_owned(), local.to_owned());
+        }
+        let spec = Spec {
+            argv: vec![
+                image.display().to_string(),
+                "hold".to_owned(),
+                pid.to_string(),
+            ],
+            cwd: PathBuf::from("/"),
+            session: format!("ssh:{user}:{pid}"),
+            declared: crate::model::Declared {
+                labels,
+                identity,
+                security: crate::users::session_security(),
+                ..crate::model::Declared::default()
+            },
+            queue: Some(crate::services::QUEUE.to_owned()),
+        };
+        let vars = vec![("PATH".to_owned(), "/usr/local/bin:/usr/bin".to_owned())];
+        let actor = crate::service::access::actor_uid();
+        crate::service::access::enter(account.uid);
+        let mut daemon = self.daemon.lock().unwrap_or_else(|p| p.into_inner());
+        daemon.submitting_service = true;
+        let response = daemon.submit(spec, Env { vars }, false, None);
+        daemon.submitting_service = false;
+        drop(daemon);
+        crate::service::access::enter(actor);
+        self.changed.notify_all();
+        let id = match response {
+            Response::Submitted { job } => job.id,
+            Response::Error { message } => return Err(message),
+            other => return Err(format!("{other:?}")),
+        };
+        let deadline = std::time::Instant::now() + SSH_SESSION_START;
+        let cgroup = loop {
+            let found = {
+                let daemon = self.daemon.lock().unwrap_or_else(|p| p.into_inner());
+                daemon.jobs.get(&id).map(|job| {
+                    (
+                        job.state == crate::model::State::Running,
+                        job.workload_cgroup.clone(),
+                        job.state.terminal(),
+                    )
+                })
+            };
+            match found {
+                Some((true, Some(cgroup), _)) => break cgroup,
+                Some((_, _, false)) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                _ => {
+                    return Err(format!(
+                        "the session Job {id} of {user} did not start within {} s",
+                        SSH_SESSION_START.as_secs()
+                    ));
+                }
+            }
+        };
+        if crate::broker::active() {
+            crate::broker::join_cgroup(pid, start_ticks, &cgroup)
+                .map_err(|error| error.to_string())?;
+        } else {
+            std::fs::write(cgroup.join("cgroup.procs"), pid.to_string())
+                .map_err(|error| format!("{}: {error}", cgroup.display()))?;
+        }
+        Ok(id)
+    }
+
+    fn running(&self, id: u64) -> bool {
+        self.daemon
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .jobs
+            .get(&id)
+            .is_some_and(|job| !job.state.terminal())
+    }
+}
+
+fn reads_only(request: &Request) -> bool {
+    crate::cli2::read_only(request)
+        || matches!(
+            request,
+            Request::Wait { .. }
+                | Request::Status { .. }
+                | Request::Explain { .. }
+                | Request::Queue
+                | Request::Ping
+        )
+}
+
+fn reads_ended(request: &Request) -> bool {
+    matches!(
+        request,
+        Request::Host
+            | Request::Object {
+                operation: crate::objects::Operation::Show { .. },
+                ..
+            }
+    )
+}
+
 fn respond(shared: &Shared, request: Request) -> Response {
+    crate::durability::failpoint::pause("request-pause");
+    crate::durability::failpoint("request-crash");
+    crate::durability::failpoint::panics("request-panic");
+    if reads_ended(&request) {
+        caught_up(shared);
+    }
     let arrival = crate::pacing::TURNS.arrive();
     let mut daemon = shared.daemon.lock().unwrap_or_else(|p| p.into_inner());
     drop(arrival);
-    let _ = daemon.checkpoint_ordering();
+    let mut listing_owner = None;
+    if let crate::users::Role::User(uid) = crate::users::role(crate::service::access::actor_uid()) {
+        match crate::users::allowed(&request) {
+            crate::users::Allowed::Always => {}
+            crate::users::Allowed::Listing => listing_owner = Some(uid),
+            crate::users::Allowed::Own(id) => match daemon.load(id) {
+                None => {
+                    return Response::Error {
+                        message: format!("there is no job {id}"),
+                    };
+                }
+                Some(job) if job.owner != Some(uid) => {
+                    return Response::Error {
+                        message: format!(
+                            "Job {id} belongs to another user; {}",
+                            crate::users::refusal(uid)
+                        ),
+                    };
+                }
+                Some(_) => {}
+            },
+            crate::users::Allowed::Refused => {
+                return Response::Error {
+                    message: crate::users::refusal(uid),
+                };
+            }
+        }
+    }
+    if reads_only(&request) {
+        let _ = daemon.catch_up_ordering();
+    } else {
+        let _ = daemon.checkpoint_ordering();
+    }
     let _ = daemon.reconcile_resource_updates(!matches!(
         request,
         Request::ResourceUpdateStatus { abandon: true, .. }
@@ -3965,13 +5801,43 @@ fn respond(shared: &Shared, request: Request) -> Response {
             call: crate::cli2::Call::Set { call },
         } => idset_service::respond(shared, daemon, call),
         Request::Extended {
+            call: crate::cli2::Call::List { query },
+        } if let Some(measure) = crate::cli2::listing::measure(&query) => {
+            cli2_service::ordered(daemon, &query, measure)
+        }
+        Request::Extended {
+            call: crate::cli2::Call::Integration { call },
+        } => {
+            let response = daemon.integration(call);
+            drop(daemon);
+            integrations_connection::settle(shared);
+            shared.changed.notify_all();
+            response
+        }
+        Request::Extended {
             call: crate::cli2::Call::Metrics,
         } => {
             drop(daemon);
             crate::metrics::answer(shared)
         }
+        Request::Extended {
+            call: crate::cli2::Call::History { call },
+        } => {
+            drop(daemon);
+            match management_domains::history_call(shared, &call) {
+                Some(response) => response,
+                None => {
+                    let mut daemon = shared.daemon.lock().unwrap_or_else(|p| p.into_inner());
+                    let response =
+                        daemon.extended(crate::cli2::Call::History { call }, listing_owner);
+                    drop(daemon);
+                    shared.changed.notify_all();
+                    response
+                }
+            }
+        }
         Request::Extended { call } => {
-            let response = daemon.extended(call);
+            let response = daemon.extended(call, listing_owner);
             shared.changed.notify_all();
             response
         }
@@ -4328,10 +6194,12 @@ fn respond(shared: &Shared, request: Request) -> Response {
                             };
                         }
                         crate::durability::audit::configure(&config.audit);
+                        crate::management::require(&config.management);
+                        crate::slots::configure(&config.system);
                         crate::operations::journal::configure(&config.events);
                         daemon.config = config;
                         daemon.config_source = source;
-                        daemon.trims.forget();
+                        crate::streams::budget::reverify();
                         daemon.pressure_control.invalidate();
                     }
                     Ok(_) => {
@@ -4374,6 +6242,7 @@ fn respond(shared: &Shared, request: Request) -> Response {
                     path: crate::operations::access::listening_terminal(&daemon.store, id)
                         .unwrap_or_default(),
                     terminal_protocol: crate::terminal::PROTOCOL,
+                    history: true,
                 }
             }
             Some(job) => finished_or_running(job),
@@ -4381,10 +6250,214 @@ fn respond(shared: &Shared, request: Request) -> Response {
                 message: format!("there is no job {id}"),
             },
         },
+        Request::KeyList => {
+            let actor = crate::service::access::actor_uid();
+            let own = crate::users::describe(actor);
+            let everyone = !matches!(crate::users::role(actor), crate::users::Role::User(_));
+            let lines: Vec<String> = crate::elevate::list(&daemon.store)
+                .into_iter()
+                .filter(|(user, _)| everyone || *user == own)
+                .map(|(user, key)| {
+                    format!(
+                        "{user}\tenrolled {} ago",
+                        crate::units::format_duration_ms(
+                            crate::shim::now_ms().saturating_sub(key.enrolled_ms)
+                        )
+                    )
+                })
+                .collect();
+            Response::Done {
+                line: if lines.is_empty() {
+                    "no key is enrolled".to_owned()
+                } else {
+                    lines.join("\n")
+                },
+            }
+        }
+        Request::SystemSlot { words } => {
+            let actor = crate::service::access::actor_uid();
+            if matches!(crate::users::role(actor), crate::users::Role::User(_)) {
+                return Response::Error {
+                    message: "only root and the members of wheel manage the system's partitions and images"
+                        .to_owned(),
+                };
+            }
+            if !(crate::broker::active() || unsafe { libc::geteuid() } == 0) {
+                return Response::Error {
+                    message: "the system's partitions and images are managed by the system service"
+                        .to_owned(),
+                };
+            }
+            if let Err(message) = slot_words(&words) {
+                return Response::Error { message };
+            }
+            let Some(program) = crate::slots::program() else {
+                return Response::Error {
+                    message: "no program manages the system's partitions and images here; `program` under [system] in the configuration names it"
+                        .to_owned(),
+                };
+            };
+            let mut argv = vec![program.display().to_string()];
+            argv.extend(words.iter().cloned());
+            let mut labels = BTreeMap::new();
+            labels.insert("system-slot".to_owned(), words.join(" "));
+            let spec = Spec {
+                argv,
+                cwd: PathBuf::from("/"),
+                session: "system-slot".to_owned(),
+                declared: crate::model::Declared {
+                    labels,
+                    ..crate::model::Declared::default()
+                },
+                queue: Some(crate::services::QUEUE.to_owned()),
+            };
+            let env = Env {
+                vars: vec![("PATH".to_owned(), "/usr/local/bin:/usr/bin".to_owned())],
+            };
+            daemon.submitting_service = true;
+            let response = daemon.submit(spec, env, false, None);
+            daemon.submitting_service = false;
+            match response {
+                Response::Submitted { job } => Response::Done {
+                    line: job.id.to_string(),
+                },
+                other => other,
+            }
+        }
+        Request::Image { words }
+            if words.first().is_some_and(|word| word == "commit")
+                && (crate::broker::active() || unsafe { libc::geteuid() } == 0) =>
+        {
+            let actor = crate::service::access::actor_uid();
+            if matches!(crate::users::role(actor), crate::users::Role::User(_)) {
+                return Response::Error {
+                    message:
+                        "only root and the members of wheel commit images of the system service"
+                            .to_owned(),
+                };
+            }
+            let (id, name) = match words.as_slice() {
+                [_, id] => (id.clone(), None),
+                [_, id, flag, name] if flag == "--name" => (id.clone(), Some(name.clone())),
+                _ => {
+                    return Response::Error {
+                        message: "usage: job image commit JOB [--name NAME]".to_owned(),
+                    };
+                }
+            };
+            let program = std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(|bin| bin.join("job")))
+                .unwrap_or_else(|| PathBuf::from("/usr/bin/job"));
+            let mut argv = vec![
+                program.display().to_string(),
+                "image".to_owned(),
+                "commit-in".to_owned(),
+                daemon.store.root.display().to_string(),
+                id.clone(),
+            ];
+            argv.extend(name);
+            let mut labels = BTreeMap::new();
+            labels.insert("image-commit".to_owned(), id.clone());
+            let spec = Spec {
+                argv,
+                cwd: PathBuf::from("/"),
+                session: format!("image-commit:{id}"),
+                declared: crate::model::Declared {
+                    labels,
+                    ..crate::model::Declared::default()
+                },
+                queue: Some(crate::services::QUEUE.to_owned()),
+            };
+            let env = Env {
+                vars: vec![("PATH".to_owned(), "/usr/local/bin:/usr/bin".to_owned())],
+            };
+            daemon.submitting_service = true;
+            let response = daemon.submit(spec, env, false, None);
+            daemon.submitting_service = false;
+            match response {
+                Response::Submitted { job } => Response::Done {
+                    line: format!(
+                        "Job {} makes the image as root; `job --system log {}` shows its digest when it has ended",
+                        job.id, job.id
+                    ),
+                },
+                other => other,
+            }
+        }
+        Request::Image { words } => {
+            let actor = crate::service::access::actor_uid();
+            let admin = !matches!(crate::users::role(actor), crate::users::Role::User(_));
+            let words: Vec<&str> = words.iter().map(String::as_str).collect();
+            match crate::images::Images::open(&daemon.store.root)
+                .map_err(|error| error.to_string())
+                .and_then(|images| crate::images::answer(&images, &words, admin))
+            {
+                Ok(line) => Response::Done { line },
+                Err(message) => Response::Error { message },
+            }
+        }
+        Request::ConfigConfirm => {
+            let actor = crate::service::access::actor_uid();
+            if matches!(crate::users::role(actor), crate::users::Role::User(_)) {
+                return Response::Error {
+                    message: "only root and the members of wheel confirm the configuration"
+                        .to_owned(),
+                };
+            }
+            match crate::manifest::integrity(Path::new("/"), None) {
+                crate::manifest::Integrity::Signed(manifest) => {
+                    match crate::auth::tpm_high_water(manifest.sequence) {
+                        Ok(high) => Response::Done {
+                            line: format!(
+                                "the TPM keeps sequence {high}; an older configuration manifest is refused from now on"
+                            ),
+                        },
+                        Err(message) => Response::Error { message },
+                    }
+                }
+                crate::manifest::Integrity::Unsigned => Response::Error {
+                    message: "this machine has no manifest key; there is nothing to confirm"
+                        .to_owned(),
+                },
+                crate::manifest::Integrity::Broken(message) => Response::Error { message },
+            }
+        }
+        Request::KeyRemove { user } => match crate::elevate::remove(&daemon.store, &user) {
+            Ok(true) => {
+                crate::durability::audit::authentication(
+                    crate::durability::peer::current(),
+                    &user,
+                    "ok",
+                    "key removed",
+                );
+                Response::Done {
+                    line: format!("the key of {user} is removed"),
+                }
+            }
+            Ok(false) => Response::Error {
+                message: format!("{user} has no key"),
+            },
+            Err(message) => Response::Error { message },
+        },
+        Request::KeyEnroll | Request::Elevate { .. } => Response::Error {
+            message: "a key or an elevation is handled on a connection of its own".to_owned(),
+        },
+        Request::Authenticate { .. }
+        | Request::Session { .. }
+        | Request::SshSession { .. }
+        | Request::Passwd { .. } => Response::Error {
+            message: "a password is verified on a connection of its own".to_owned(),
+        },
         Request::Ping => Response::Pong {
             backend: daemon.backend,
             pool: daemon.pool,
         },
+        Request::Services { verb, name } => {
+            let response = daemon.services_request(&verb, name.as_deref());
+            shared.changed.notify_all();
+            response
+        }
         Request::Submit {
             spec,
             env,
@@ -4459,7 +6532,7 @@ fn respond(shared: &Shared, request: Request) -> Response {
                     };
                 };
                 let now = now_ms();
-                if job.state.terminal() || now >= deadline {
+                if job.state.terminal() || now >= deadline || crate::service::stop::stopping() {
                     return finished_or_running(job);
                 }
                 let wait = Duration::from_millis((deadline - now).min(RESULT_POLL_MS));
@@ -4567,28 +6640,90 @@ pub(crate) fn lock_exclusively(path: &Path) -> io::Result<fs::File> {
     Ok(file)
 }
 
-pub fn serve(store: Store) -> io::Result<()> {
-    let _lock = lock_exclusively(&store.lock())?;
+pub fn serve(
+    store: Store,
+    inherited: Option<crate::service::activation::Inherited>,
+    signals: std::os::fd::OwnedFd,
+    start: crate::service::Start,
+) -> io::Result<()> {
+    use crate::service::level::Level;
+    use crate::service::status::{Status, tagged};
+    use crate::service::unfinished::{Reason, Selection};
+    use crate::service::{record, startlock};
+    let level = start.level;
+    unsafe { libc::umask(0o077) };
+    store.make_private()?;
+    let start_lock = match start.lock {
+        Some(lock) => lock,
+        None => crate::service::idle::waited_for_start(&store.root, &signals)?,
+    };
+    let held = lock_exclusively(&store.lock()).map_err(|error| {
+        tagged(
+            Status::Failed,
+            io::Error::other(crate::service::message(
+                "another service holds the state directory {state} ({error}); it may be a service started on demand, which ends when it is idle, so a later start can succeed",
+                &[
+                    ("state", store.root.display().to_string()),
+                    ("error", error.to_string()),
+                ],
+            )),
+        )
+    })?;
+    crate::service::idle::hold_store(held);
+    crate::statelog::service::claim();
     crate::durability::failpoint::check().map_err(io::Error::other)?;
-    crate::durability::sweep_transactions(&store)?;
-    crate::pacing::sweep_staged(&store);
-    crate::durability::swept(crate::durability::idempotency::sweep(&store));
-    let found = crate::service::find_cgroup()?;
+    let loaded = crate::config::Config::load()?;
+    let config = loaded.0.clone();
+    if level == Level::OnDemand
+        && let Some(refusal) = crate::service::level::refusals(&config).into_iter().next()
+    {
+        return Err(tagged(Status::Unusable, io::Error::other(refusal)));
+    }
+    let found = crate::service::find_cgroup_in(&config)?;
     let tree = found.tree.clone();
     if let Some(tree) = &tree {
         tree.leave_root()?;
         tree.prepare()?;
     }
-    let endpoint = crate::service::Endpoint::plan(&store)?;
-    let mut daemon = Daemon::new(store, tree)?;
+    let endpoint = crate::service::Endpoint::plan(&store, inherited.as_ref())?;
+    let listener = endpoint.listen(&config.socket, inherited)?;
+    let unbind = endpoint.unbound_on_failure();
+    let idle = level.ends_when_idle().then(|| config.service.idle());
+    record::write(
+        &store.root,
+        &record::Record::own(
+            endpoint.runtime.socket.clone(),
+            endpoint.source(),
+            level,
+            idle.map(|idle| idle.as_millis() as u64),
+        ),
+    )?;
+    crate::durability::failpoint("after-service-record");
+    crate::durability::failpoint::hold("recovery-hold", &store.root);
+    crate::migration::ensure_schema(&store)?;
+    let mut selection = crate::service::unfinished::take(&store)?;
+    if !selection.whole() && loaded.1.is_none() {
+        selection = Selection::All(Reason::Unconfigured);
+    }
+    crate::durability::sweep_transactions(&store)?;
+    crate::durability::swept(crate::durability::idempotency::sweep(&store));
+    crate::service::ready::status(&crate::service::recovery_status(&selection));
+    let mut daemon = Daemon::configured(store, tree, &selection, loaded)?;
+    daemon.level = level;
     crate::durability::audit::open(&daemon.store, &daemon.config.audit)?;
+    crate::management::require(&daemon.config.management);
+    crate::slots::configure(&daemon.config.system);
     crate::operations::opened(
         &daemon.store,
         &daemon.config,
         &daemon.objects,
         &daemon.pressure_control.ledger,
+        &selection,
     )?;
-    daemon.recover()?;
+    daemon.recover(&selection)?;
+    if let Some(ids) = selection.named() {
+        crate::service::unfinished::defer(ids.clone());
+    }
     daemon.reconcile_cancellations(now_ms(), None);
     crate::operations::health::recovered(
         daemon.supervisors.len(),
@@ -4597,100 +6732,639 @@ pub fn serve(store: Store) -> io::Result<()> {
     daemon.reestimate();
     daemon.admit_within(now_ms(), 0, false);
     let metrics = crate::metrics::bind(&daemon.config.metrics)?;
-    let listener = endpoint.listen(&daemon.config.socket)?;
-    eprintln!(
+    crate::service::log::info(&format!(
         "job daemon: {}",
-        crate::service::announce(&endpoint, &found, &daemon.config.socket)
-    );
-    eprintln!(
-        "job daemon: {}",
-        crate::operations::mode::startup(daemon.backend, daemon.config.cgroup.required)
-    );
-    eprintln!(
+        crate::service::announce(&endpoint, &found, &daemon.config.socket, level, idle)
+    ));
+    if level == Level::OnDemand {
+        crate::service::log::info(&format!(
+            "job daemon: {}",
+            crate::service::message(
+                "started on demand in the cgroup {cgroup}, which it shares with the process that started it unless [cgroup] root names one prepared for it",
+                &[(
+                    "cgroup",
+                    crate::cgroup::Tree::own()
+                        .map(|own| own.display().to_string())
+                        .unwrap_or_default(),
+                )],
+            )
+        ));
+    }
+    let mode = crate::operations::mode::startup(daemon.backend, daemon.config.cgroup.required);
+    crate::service::log::info(&format!("job daemon: {mode}"));
+    crate::service::log::info(&format!(
         "job daemon: {}, pool {} cores, {} memory, {} processes",
         daemon.backend.describe(),
         daemon.pool.cores_milli / MILLI,
         format_bytes(daemon.pool.memory),
         daemon.pool.pids
-    );
+    ));
+    crate::service::log::info(&format!(
+        "job daemon: {}",
+        crate::service::recovered(&selection, daemon.jobs.len())
+    ));
     let shared = Arc::new(Shared {
         daemon: Mutex::new(daemon),
         changed: Condvar::new(),
+        claimed: Mutex::new(std::collections::BTreeSet::new()),
     });
     crate::metrics::serve(Arc::clone(&shared), metrics)?;
+    integrations_connection::prepare(&shared, &endpoint.runtime.socket);
     let ticker = Arc::clone(&shared);
-    std::thread::spawn(move || {
-        let mut next_tick = std::time::Instant::now() + TICK;
-        loop {
-            let sources = ticker
+    std::thread::Builder::new()
+        .name("ticker".to_owned())
+        .spawn(move || {
+            crate::service::access::enter_service();
+            let mut next_tick = std::time::Instant::now() + TICK;
+            loop {
+                let sources = ticker
+                    .daemon
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .pressure_control
+                    .monitors
+                    .sources();
+                let notices = crate::pressure::notify::wait(
+                    sources,
+                    next_tick.saturating_duration_since(std::time::Instant::now()),
+                );
+                let mut daemon = ticker.daemon.lock().unwrap_or_else(|p| p.into_inner());
+                let early_sample = daemon.pressure_control.notifications(notices);
+                let tick = early_sample || std::time::Instant::now() >= next_tick;
+                if tick {
+                    let roots = daemon.census_roots();
+                    drop(daemon);
+                    let census = procs::Census::read(&roots);
+                    daemon = ticker.daemon.lock().unwrap_or_else(|p| p.into_inner());
+                    crate::durability::failpoint::panics("ticker-panic");
+                    daemon.tick(&census);
+                    crate::service::ready::watchdog(now_ms());
+                    next_tick = std::time::Instant::now() + TICK;
+                }
+                drop(daemon);
+                if tick {
+                    crate::durability::audit::heartbeat(now_ms());
+                    ticker.changed.notify_all();
+                    crate::operations::journal::flush();
+                }
+            }
+        })?;
+    let domains = Arc::clone(&shared);
+    std::thread::Builder::new()
+        .name("domains".to_owned())
+        .spawn(move || {
+            crate::service::access::enter_service();
+            loop {
+                std::thread::sleep(TICK);
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    management_domains::drain(&domains)
+                }));
+            }
+        })?;
+    let starter = Arc::clone(&shared);
+    std::thread::Builder::new()
+        .name("starter".to_owned())
+        .spawn(move || {
+            crate::service::access::enter_service();
+            loop {
+                let pass = crate::service::status::recovering(|| {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        if !crate::pacing::TURNS.pass_requested(TICK) {
+                            return;
+                        }
+                        loop {
+                            crate::pacing::TURNS.give_way();
+                            let mut daemon =
+                                starter.daemon.lock().unwrap_or_else(|p| p.into_inner());
+                            if daemon.reconcile_removal().is_err() {
+                                drop(daemon);
+                                std::thread::sleep(TICK);
+                                break;
+                            }
+                            crate::durability::failpoint::panics("starter-panic");
+                            daemon.admit_within(now_ms(), crate::pacing::STARTS_PER_PASS, true);
+                            drop(daemon);
+                            starter.changed.notify_all();
+                            if !crate::pacing::TURNS.pass_requested(Duration::ZERO) {
+                                break;
+                            }
+                        }
+                    }))
+                });
+                if let Err(panic) = pass {
+                    let what = panic
+                        .downcast_ref::<String>()
+                        .cloned()
+                        .or_else(|| panic.downcast_ref::<&str>().map(|text| (*text).to_owned()))
+                        .unwrap_or_default();
+                    crate::pacing::starter_failed(&what);
+                    std::thread::sleep(TICK);
+                    crate::pacing::TURNS.request_pass();
+                }
+            }
+        })?;
+    crate::service::idle::await_first_launch();
+    unbind.disarm();
+    crate::service::ready::ready(&mode);
+    shared
+        .daemon
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .load_services(&endpoint.runtime.directory);
+    let reader = Arc::clone(&shared);
+    std::thread::Builder::new()
+        .name("ended".to_owned())
+        .spawn(move || {
+            crate::service::access::enter_service();
+            caught_up(&reader);
+            keep_budget(&reader);
+        })?;
+    if let Some(signal) = crate::service::stop::received(&signals)
+        .into_iter()
+        .find(|signal| *signal != libc::SIGHUP)
+    {
+        stop(&shared, signal, listener, &endpoint, Some(start_lock));
+    }
+    crate::service::idle::listening();
+    startlock::unlock(&start_lock);
+    drop(start_lock);
+    let mut listener = listener;
+    let mut quiet = crate::service::idle::Quiet::default();
+    loop {
+        let timeout = idle.map(|_| crate::service::idle::LOOK);
+        let (connection, signalled) =
+            crate::service::stop::wait_within(&listener, &signals, timeout);
+        if signalled {
+            for signal in crate::service::stop::received(&signals) {
+                if signal == libc::SIGHUP {
+                    reload_on_signal(&shared);
+                    continue;
+                }
+                stop(&shared, signal, listener, &endpoint, None);
+            }
+        }
+        if connection {
+            let Ok((stream, _)) = listener.accept() else {
+                continue;
+            };
+            accepted(&shared, stream, false);
+        }
+        if idle.is_some() {
+            crate::service::idle::rotate_log(&root_of(&shared));
+            let now_idle = crate::service::idle::open() == 0
+                && shared
+                    .daemon
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .idle_now();
+            let period = shared
                 .daemon
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .pressure_control
-                .monitors
-                .sources();
-            let notices = crate::pressure::notify::wait(
-                sources,
-                next_tick.saturating_duration_since(std::time::Instant::now()),
-            );
-            let mut daemon = ticker.daemon.lock().unwrap_or_else(|p| p.into_inner());
-            let early_sample = daemon.pressure_control.notifications(notices);
-            let tick = early_sample || std::time::Instant::now() >= next_tick;
-            if tick {
-                daemon.tick();
-                next_tick = std::time::Instant::now() + TICK;
-            }
-            drop(daemon);
-            if tick {
-                ticker.changed.notify_all();
-                crate::operations::journal::flush();
+                .config
+                .service
+                .idle();
+            if quiet.due(now_idle, period) {
+                listener = idle_exit(&shared, listener, &endpoint, period);
+                quiet = crate::service::idle::Quiet::default();
             }
         }
-    });
-    let starter = Arc::clone(&shared);
-    std::thread::spawn(move || {
-        loop {
-            let pass = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                if !crate::pacing::TURNS.pass_requested(TICK) {
-                    return;
-                }
-                loop {
-                    crate::pacing::TURNS.give_way();
-                    let mut daemon = starter.daemon.lock().unwrap_or_else(|p| p.into_inner());
-                    if daemon.reconcile_removal().is_err() {
-                        drop(daemon);
-                        std::thread::sleep(TICK);
-                        break;
-                    }
-                    crate::durability::failpoint::panics("starter-panic");
-                    daemon.admit_within(now_ms(), crate::pacing::STARTS_PER_PASS, true);
-                    drop(daemon);
-                    starter.changed.notify_all();
-                    if !crate::pacing::TURNS.pass_requested(Duration::ZERO) {
-                        break;
-                    }
-                }
-            }));
-            if let Err(panic) = pass {
-                let what = panic
-                    .downcast_ref::<String>()
-                    .cloned()
-                    .or_else(|| panic.downcast_ref::<&str>().map(|text| (*text).to_owned()))
-                    .unwrap_or_default();
-                crate::pacing::starter_failed(&what);
-                std::thread::sleep(TICK);
-                crate::pacing::TURNS.request_pass();
-            }
-        }
-    });
-    for stream in listener.incoming() {
-        let Ok(stream) = stream else { continue };
-        let shared = Arc::clone(&shared);
-        std::thread::spawn(move || {
-            let _ = handle(&shared, stream);
-        });
     }
-    Ok(())
+}
+
+fn root_of(shared: &Arc<Shared>) -> PathBuf {
+    shared
+        .daemon
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .store
+        .root
+        .clone()
+}
+
+fn accepted(shared: &Arc<Shared>, stream: UnixStream, drained: bool) {
+    let open = crate::service::idle::Open::new();
+    if drained {
+        let _ = stream.set_read_timeout(Some(crate::service::level::DRAIN));
+    }
+    let shared = Arc::clone(shared);
+    let _ = std::thread::Builder::new()
+        .stack_size(CONNECTION_STACK)
+        .spawn(move || {
+            let _ = handle(&shared, stream);
+            drop(open);
+        });
+}
+
+const CONNECTION_STACK: usize = 8 << 20;
+
+fn idle_exit(
+    shared: &Arc<Shared>,
+    listener: std::os::unix::net::UnixListener,
+    endpoint: &crate::service::Endpoint,
+    period: Duration,
+) -> std::os::unix::net::UnixListener {
+    use crate::service::{log, message, startlock};
+    let root = shared
+        .daemon
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .store
+        .root
+        .clone();
+    let Ok(mut lock) = startlock::open(&root) else {
+        return listener;
+    };
+    if !startlock::try_lock(&lock).unwrap_or(false) {
+        return listener;
+    }
+    startlock::note(
+        &mut lock,
+        &format!("jobd (pid {}) ending when idle", std::process::id()),
+    );
+    crate::durability::failpoint::hold("idle-before-unlink", &root);
+    endpoint.release();
+    startlock::note(
+        &mut lock,
+        &format!(
+            "jobd (pid {}) ending when idle: socket removed",
+            std::process::id()
+        ),
+    );
+    crate::durability::failpoint::hold("idle-after-unlink", &root);
+    let mut arrived = 0;
+    if endpoint.owns_socket() && listener.set_nonblocking(true).is_ok() {
+        while let Ok((stream, _)) = listener.accept() {
+            let _ = stream.set_nonblocking(false);
+            accepted(shared, stream, true);
+            arrived += 1;
+        }
+    }
+    startlock::note(
+        &mut lock,
+        &format!(
+            "jobd (pid {}) ending when idle: backlog drained",
+            std::process::id()
+        ),
+    );
+    crate::durability::failpoint::hold("idle-after-drain", &root);
+    let busy = arrived > 0
+        || crate::service::idle::open() > 0
+        || !shared
+            .daemon
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .idle_now();
+    if busy {
+        let config = shared
+            .daemon
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .config
+            .socket
+            .clone();
+        let kept = if endpoint.owns_socket() {
+            match endpoint.rebind(&config) {
+                Ok(fresh) => {
+                    drop(listener);
+                    fresh
+                }
+                Err(error) => {
+                    log::error(&format!(
+                        "job daemon: {}: {error}",
+                        message("cannot listen again after the drain", &[])
+                    ));
+                    std::process::exit(i32::from(crate::service::status::Status::Failed.code()));
+                }
+            }
+        } else {
+            listener
+        };
+        let _ = kept.set_nonblocking(false);
+        startlock::unlock(&lock);
+        return kept;
+    }
+    drop(listener);
+    log::info(&format!(
+        "job daemon: {}",
+        message(
+            "idle for {period}: nothing waits, runs or is connected; the service started on demand ends, and the next client starts it again",
+            &[(
+                "period",
+                crate::units::format_duration_ms(period.as_millis() as u64)
+            )],
+        )
+    ));
+    {
+        let mut daemon = shared.daemon.lock().unwrap_or_else(|p| p.into_inner());
+        let names: Vec<String> = daemon.links.keys().cloned().collect();
+        for name in names {
+            daemon.drop_link(&name);
+        }
+    }
+    finish(
+        shared,
+        std::time::Instant::now() + crate::service::stop::DRAIN,
+        lock,
+        &root,
+    )
+}
+
+fn reload_on_signal(shared: &Arc<Shared>) {
+    let request = crate::durability::negotiation::envelope(&Request::Config { reload: true });
+    let line = match serde_json::to_vec(&request) {
+        Ok(line) => line,
+        Err(_) => return,
+    };
+    crate::durability::peer::enter(None);
+    let response = crate::durability::exchange(&line, |request| respond(shared, request));
+    crate::durability::audit::flush();
+    crate::operations::journal::flush();
+    match response {
+        Response::Error { message } => crate::service::log::warning(&format!(
+            "job daemon: {}: {message}",
+            crate::service::message("SIGHUP: the configuration was not reloaded", &[])
+        )),
+        _ => crate::service::log::info(&format!(
+            "job daemon: {}",
+            crate::service::message("SIGHUP: the configuration was reloaded", &[])
+        )),
+    }
+}
+
+fn stop(
+    shared: &Arc<Shared>,
+    signal: libc::c_int,
+    listener: std::os::unix::net::UnixListener,
+    endpoint: &crate::service::Endpoint,
+    held: Option<fs::File>,
+) -> ! {
+    use crate::service::{log, message, startlock, stop};
+    log::info(&format!(
+        "job daemon: {}",
+        message(
+            "{signal}: the service stops accepting, answers what it has read and leaves every Job running",
+            &[("signal", stop::name(signal).to_owned())],
+        )
+    ));
+    crate::service::ready::stopping();
+    stop::begin();
+    let ending = system_ending(&endpoint.runtime.directory).filter(|_| signal == libc::SIGTERM);
+    channels_ended(ending.as_deref());
+    if let Some(ending) = ending {
+        end_jobs_for_shutdown(shared, &ending);
+    }
+    let root = shared
+        .daemon
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .store
+        .root
+        .clone();
+    let lock = held.or_else(|| {
+        let mut file = startlock::open(&root).ok()?;
+        startlock::lock(&file).ok()?;
+        startlock::note(
+            &mut file,
+            &format!("jobd (pid {}) stopping", std::process::id()),
+        );
+        Some(file)
+    });
+    drop(listener);
+    endpoint.release();
+    shared.changed.notify_all();
+    let deadline = std::time::Instant::now() + stop::DRAIN;
+    let left = stop::drain(deadline);
+    crate::durability::failpoint::pause("stop-after-drain");
+    if left > 0 {
+        log::warning(&format!(
+            "job daemon: {}",
+            message(
+                "{count} requests were still being answered after {seconds} s; they end without an answer",
+                &[
+                    ("count", left.to_string()),
+                    ("seconds", stop::DRAIN.as_secs().to_string()),
+                ],
+            )
+        ));
+    }
+    finish(shared, deadline, lock, &root)
+}
+
+pub(crate) const SHUTDOWN_FILE: &str = "shutdown";
+const SHUTDOWN_WAIT: Duration = Duration::from_millis(GRACE_MS + 2_000);
+
+fn system_ending(runtime: &Path) -> Option<String> {
+    let text = fs::read_to_string(runtime.join(SHUTDOWN_FILE)).ok()?;
+    let ending = text.trim();
+    matches!(ending, "reboot" | "poweroff" | "halt").then(|| ending.to_owned())
+}
+
+fn channels_ended(ending: Option<&str>) {
+    let ended = match ending {
+        Some(ending) => serde_json::json!({
+            "event": "ended",
+            "reason": "shutdown",
+            "message": format!("the system is going down for {ending}, so this login ends"),
+        }),
+        None => serde_json::json!({
+            "event": "ended",
+            "reason": "restart",
+            "message": "the service is stopping, so this login ends; log in again once it is back",
+        }),
+    };
+    crate::management::channels::push_all(&ended);
+    crate::management::channels::drained_within(CHANNELS_DRAIN);
+}
+
+const CHANNELS_DRAIN: Duration = Duration::from_secs(1);
+
+fn end_jobs_for_shutdown(shared: &Arc<Shared>, ending: &str) {
+    use crate::service::log;
+    let now = now_ms();
+    let line = format!(
+        "ended by the system {ending}: SIGTERM, then SIGKILL after {} s",
+        GRACE_MS / 1000
+    );
+    let ids: Vec<u64> = {
+        let mut daemon = shared.daemon.lock().unwrap_or_else(|p| p.into_inner());
+        daemon.machine_ending = true;
+        let ids: Vec<u64> = daemon
+            .jobs
+            .values()
+            .filter(|job| job.state.active())
+            .map(|job| job.id)
+            .collect();
+        for id in &ids {
+            daemon.stop(*id, StopKind::Shutdown, line.clone(), true, now);
+        }
+        ids
+    };
+    shared.changed.notify_all();
+    log::info(&format!(
+        "job daemon: system {ending}: {} running Jobs get SIGTERM and {} s before SIGKILL",
+        ids.len(),
+        GRACE_MS / 1000
+    ));
+    let deadline = std::time::Instant::now() + SHUTDOWN_WAIT;
+    loop {
+        let left = {
+            let daemon = shared.daemon.lock().unwrap_or_else(|p| p.into_inner());
+            ids.iter()
+                .filter(|id| daemon.jobs.get(id).is_some_and(|job| job.state.active()))
+                .count()
+        };
+        if left == 0 {
+            log::info(&format!("job daemon: system {ending}: every Job has ended"));
+            return;
+        }
+        if std::time::Instant::now() >= deadline {
+            log::warning(&format!(
+                "job daemon: system {ending}: {left} Jobs were still running after {} s; job-init stops them",
+                SHUTDOWN_WAIT.as_secs()
+            ));
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn finish<L>(shared: &Arc<Shared>, deadline: std::time::Instant, lock: L, root: &Path) -> ! {
+    use crate::service::{log, message, stop};
+    let locked = loop {
+        match shared.daemon.try_lock() {
+            Ok(daemon) => break Some(daemon),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => break Some(poisoned.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline + stop::DRAIN {
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    };
+    crate::durability::audit::flush();
+    crate::operations::journal::flush();
+    let Some(daemon) = locked else {
+        log::warning(&format!(
+            "job daemon: {}",
+            message(
+                "the service ends without its index of unfinished Jobs; the next start reads every Job record",
+                &[],
+            )
+        ));
+        crate::service::record::remove_own(root);
+        crate::service::idle::release_store();
+        drop(lock);
+        std::process::exit(0);
+    };
+    let unfinished: Vec<u64> = daemon
+        .jobs
+        .iter()
+        .filter(|(_, job)| !job.state.terminal())
+        .map(|(id, _)| *id)
+        .chain(crate::store::unsaved_ids())
+        .collect::<std::collections::BTreeSet<u64>>()
+        .into_iter()
+        .collect();
+    if let Err(error) = daemon.store.compact_history(HISTORY_WINDOW) {
+        log::warning(&format!(
+            "job daemon: {}: {error}",
+            message("cannot shorten the estimate history", &[])
+        ));
+    }
+    match crate::service::unfinished::write(&daemon.store, unfinished.iter().copied()) {
+        Ok(()) => log::info(&format!(
+            "job daemon: {}",
+            message(
+                "stopped; {count} unfinished Jobs are recorded for the next start, and running Jobs go on",
+                &[("count", unfinished.len().to_string())],
+            )
+        )),
+        Err(error) => log::warning(&format!(
+            "job daemon: {}: {error}",
+            message(
+                "stopped without its index of unfinished Jobs; the next start reads every Job record",
+                &[],
+            )
+        )),
+    }
+    crate::service::record::remove_own(root);
+    crate::service::idle::release_store();
+    drop(lock);
+    std::process::exit(0);
+}
+
+pub fn caught_up(shared: &Shared) {
+    crate::statelog::service::warm();
+    let Some(read_at_start) = crate::service::unfinished::claim() else {
+        return;
+    };
+    let ids: Vec<u64> = shared
+        .daemon
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .store
+        .job_ids()
+        .into_iter()
+        .filter(|id| !read_at_start.contains(id))
+        .collect();
+    let mut starts = Vec::new();
+    let mut adopted = false;
+    let store = shared
+        .daemon
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .store
+        .clone();
+    for chunk in ids.chunks(ENDED_PER_LOCK) {
+        let read: Vec<Option<Job>> = chunk.iter().map(|&id| store.read_job(id)).collect();
+        let mut daemon = shared.daemon.lock().unwrap_or_else(|p| p.into_inner());
+        for (&id, job) in chunk.iter().zip(read) {
+            adopted |= daemon.learn_ended(id, job, &mut starts);
+        }
+        drop(daemon);
+        std::thread::yield_now();
+    }
+    crate::operations::journal::learned(starts);
+    crate::service::unfinished::complete();
+    if adopted {
+        shared
+            .daemon
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .admit_later(now_ms());
+        shared.changed.notify_all();
+    }
+}
+
+fn keep_budget(shared: &Shared) {
+    crate::streams::budget::begin();
+    verify_budget(shared, true);
+    loop {
+        crate::streams::budget::await_verification();
+        verify_budget(shared, false);
+    }
+}
+
+fn verify_budget(shared: &Shared, whole: bool) {
+    let (store, live) = {
+        let daemon = shared.daemon.lock().unwrap_or_else(|p| p.into_inner());
+        (
+            daemon.store.clone(),
+            daemon
+                .jobs
+                .keys()
+                .copied()
+                .collect::<std::collections::BTreeSet<u64>>(),
+        )
+    };
+    let measured = crate::streams::budget::measure(&store, &live, whole);
+    let mut daemon = shared.daemon.lock().unwrap_or_else(|p| p.into_inner());
+    crate::streams::budget::merge(measured);
+    if crate::streams::budget::pending() {
+        daemon.decide_budget(now_ms());
+    }
 }
 
 impl Daemon {
@@ -4721,6 +7395,15 @@ impl Daemon {
                 return Response::Error {
                     message: "cannot move, rename or remove a container with running Jobs"
                         .to_owned(),
+                };
+            }
+            if matches!(&operation, Operation::Remove { .. })
+                && self.integrations.scopes().contains(&id)
+            {
+                return Response::Error {
+                    message: crate::integrations::message(
+                        "an integration is bound to this object; unbind it first",
+                    ),
                 };
             }
             if matches!(&operation, Operation::Remove { .. })
@@ -4840,7 +7523,9 @@ impl Daemon {
             selected
                 .map(|id| {
                     let mut view = self.objects.view(id);
-                    if matches!(&operation, Operation::Show { .. }) {
+                    let restricted =
+                        crate::users::restricted(crate::service::access::actor_uid()).is_some();
+                    if matches!(&operation, Operation::Show { .. }) && !restricted {
                         view.depth = Some(crate::operations::depth::measure(
                             &self.objects,
                             &self.jobs,
@@ -4860,9 +7545,71 @@ impl Daemon {
     }
 }
 
+fn slot_words(words: &[String]) -> Result<(), String> {
+    if words.is_empty() || words.len() > 12 {
+        return Err(
+            "name what to do with the system: show, image NAME …, or partition a|b use".to_owned(),
+        );
+    }
+    match words.iter().find(|word| {
+        word.is_empty()
+            || word.len() > 64
+            || !word
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-' | '@'))
+            || word.starts_with('-')
+    }) {
+        Some(word) => Err(format!(
+            "`{}` cannot stand in a line for the system: a word is letters, digits, . _ + - and @, and does not begin with -",
+            word.chars().take(64).collect::<String>()
+        )),
+        None => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_for_the_system_takes_only_plain_words() {
+        let words = |text: &str| text.split(' ').map(str::to_owned).collect::<Vec<_>>();
+        assert!(slot_words(&words("image next configure add package nano")).is_ok());
+        assert!(slot_words(&words("image next configure add package --root=/")).is_err());
+        assert!(slot_words(&words("image next configure add package a;b")).is_err());
+        assert!(slot_words(&[]).is_err());
+        assert!(slot_words(&vec!["show".to_owned(); 13]).is_err());
+    }
+
+    #[test]
+    fn a_directory_the_service_cannot_enter_is_not_taken_as_gone() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("job-unseen-{}", std::process::id()));
+        let inner = base.join("inner");
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let seen_by_root = unsafe { libc::geteuid() } == 0;
+        let unseen = directory_gone(&inner);
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(!unseen || seen_by_root);
+        assert!(!directory_gone(&inner));
+        std::fs::remove_dir(&inner).unwrap();
+        assert!(directory_gone(&inner));
+        std::fs::remove_dir(&base).unwrap();
+    }
+    const ALL: crate::service::unfinished::Selection =
+        crate::service::unfinished::Selection::All(crate::service::unfinished::Reason::Absent);
+
+    #[test]
+    fn a_request_longer_than_its_limit_is_refused_before_it_is_parsed() {
+        let mut long = std::io::Cursor::new(vec![b'x'; 5000]);
+        assert_eq!(read_request(&mut long, 4096).ok(), Some(Err(4097)));
+        let mut short = std::io::Cursor::new(b"{\"Ping\":null}\nrest".to_vec());
+        assert_eq!(
+            read_request(&mut short, 4096).ok(),
+            Some(Ok(b"{\"Ping\":null}\n".to_vec()))
+        );
+    }
 
     #[test]
     fn a_queue_name_is_lowercase_short_and_not_a_word_of_the_command() {
@@ -4878,7 +7625,7 @@ mod tests {
     fn a_restart_never_raises_what_a_running_job_reserves() {
         let root = std::env::temp_dir().join(format!("job-reestimate-{}", std::process::id()));
         let store = Store::open(root.clone()).unwrap();
-        let mut daemon = Daemon::new(store, None).unwrap();
+        let mut daemon = Daemon::new(store, None, &ALL).unwrap();
         let spec = Spec {
             argv: vec!["cargo".to_string(), "test".to_string()],
             cwd: root.clone(),
@@ -4890,8 +7637,14 @@ mod tests {
         reservation.vector.cores_milli = 4 * MILLI;
         reservation.vector.memory = daemon.pool.memory / 8;
         let job = Job {
+            preempted_for: None,
+            preempted_attempts: 0,
+            owner: None,
+            dynamic: None,
             durability: Default::default(),
             preset_snapshot: None,
+            guard: Vec::new(),
+            marks: Vec::new(),
             output_mode: None,
             workload_cgroup: None,
             admission_snapshot: None,
@@ -4950,7 +7703,7 @@ mod tests {
     fn the_host_is_held_only_while_a_holding_queue_runs_a_job_and_the_smallest_hold_wins() {
         let root = std::env::temp_dir().join(format!("job-host-cores-{}", std::process::id()));
         let store = Store::open(root.clone()).unwrap();
-        let mut daemon = Daemon::new(store, None).unwrap();
+        let mut daemon = Daemon::new(store, None, &ALL).unwrap();
         for (name, milli) in [
             ("gpu", Some(4 * MILLI)),
             ("wide", Some(8 * MILLI)),
@@ -4984,8 +7737,14 @@ mod tests {
             daemon.jobs.insert(
                 id,
                 Job {
+                    preempted_for: None,
+                    preempted_attempts: 0,
+                    owner: None,
+                    dynamic: None,
                     durability: Default::default(),
                     preset_snapshot: None,
+                    guard: Vec::new(),
+                    marks: Vec::new(),
                     output_mode: None,
                     workload_cgroup: None,
                     admission_snapshot: None,

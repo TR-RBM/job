@@ -39,10 +39,18 @@ pub fn all() -> Vec<Stat> {
 }
 
 pub fn descendants(root: i32, table: &[Stat]) -> Vec<Stat> {
+    below(root, &children(table))
+}
+
+fn children(table: &[Stat]) -> HashMap<i32, Vec<Stat>> {
     let mut children: HashMap<i32, Vec<Stat>> = HashMap::new();
     for stat in table {
         children.entry(stat.parent).or_default().push(*stat);
     }
+    children
+}
+
+fn below(root: i32, children: &HashMap<i32, Vec<Stat>>) -> Vec<Stat> {
     let mut found = Vec::new();
     let mut frontier = vec![root];
     while let Some(pid) = frontier.pop() {
@@ -56,6 +64,61 @@ pub fn descendants(root: i32, table: &[Stat]) -> Vec<Stat> {
 
 pub fn page_bytes(pages: u64) -> u64 {
     pages * crate::cgroup::page_size()
+}
+
+pub fn write_bytes(pid: i32) -> u64 {
+    fs::read_to_string(format!("/proc/{pid}/io"))
+        .ok()
+        .map(|t| crate::cgroup::keyed_value(&t.replace(':', ""), "write_bytes"))
+        .unwrap_or(0)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Root {
+    pub key: u64,
+    pub pid: i32,
+    pub start_ticks: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub memory: u64,
+    pub threads: u64,
+    pub written: u64,
+}
+
+#[derive(Default)]
+pub struct Census {
+    below: HashMap<u64, (Root, Usage)>,
+}
+
+impl Census {
+    pub fn read(roots: &[Root]) -> Self {
+        if roots.is_empty() {
+            return Self::default();
+        }
+        let children = children(&all());
+        let below = roots
+            .iter()
+            .map(|root| {
+                let tree = below(root.pid, &children);
+                let usage = Usage {
+                    memory: tree.iter().map(|s| page_bytes(s.rss_pages)).sum(),
+                    threads: tree.iter().map(|s| s.threads).sum(),
+                    written: tree.iter().map(|s| write_bytes(s.pid)).sum(),
+                };
+                (root.key, (*root, usage))
+            })
+            .collect();
+        Self { below }
+    }
+
+    pub fn usage(&self, root: Root) -> Option<Usage> {
+        self.below
+            .get(&root.key)
+            .filter(|(seen, _)| *seen == root)
+            .map(|(_, usage)| *usage)
+    }
 }
 
 #[cfg(test)]

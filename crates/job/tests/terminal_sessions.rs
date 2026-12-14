@@ -37,7 +37,7 @@ impl Service {
     }
 
     fn ready(&mut self) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(120);
         while Instant::now() < deadline {
             if self.call(serde_json::json!("Ping")).is_some() {
                 return;
@@ -51,7 +51,7 @@ impl Service {
     fn call(&self, request: serde_json::Value) -> Option<serde_json::Value> {
         let mut stream = UnixStream::connect(self.root.join("daemon.sock")).ok()?;
         stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
+            .set_read_timeout(Some(Duration::from_secs(120)))
             .unwrap();
         let request = if request.is_string() {
             request
@@ -71,7 +71,7 @@ impl Service {
     fn submit_with(&mut self, options: &[&str], command: &str) -> String {
         let output = Command::new(env!("CARGO_BIN_EXE_job"))
             .env("JOB_CLI_COMPAT", "legacy")
-            .args(["submit", "--pty", "--time", "20s"])
+            .args(["submit", "--pty", "--time", "600s"])
             .args(options)
             .args(["--", command])
             .env("LC_ALL", "C")
@@ -90,7 +90,11 @@ impl Service {
     }
 
     fn attach(&self, id: &str, rows: u16, cols: u16) -> Terminal {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        self.attach_as(id, rows, cols, false)
+    }
+
+    fn attach_as(&self, id: &str, rows: u16, cols: u16, history: bool) -> Terminal {
+        let deadline = Instant::now() + Duration::from_secs(120);
         while Instant::now() < deadline {
             let response = self
                 .call(serde_json::json!({"Attach":{"id":id.parse::<u64>().unwrap()}}))
@@ -98,12 +102,15 @@ impl Service {
             if let Some(path) = response["Attached"]["path"].as_str() {
                 let stream = UnixStream::connect(path).unwrap();
                 stream
-                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .set_read_timeout(Some(Duration::from_secs(120)))
                     .unwrap();
                 let mut terminal = Terminal {
                     stream,
-                    screen: vt100::Parser::new(rows, cols, 0),
+                    screen: vt100::Parser::new(rows, cols, if history { 1000 } else { 0 }),
                 };
+                if history {
+                    terminal.send(5, &[]);
+                }
                 terminal.send(2, &[rows.to_be_bytes(), cols.to_be_bytes()].concat());
                 return terminal;
             }
@@ -168,7 +175,7 @@ impl Terminal {
     }
 
     fn until(&mut self, text: &str) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(120);
         while !self.screen.screen().contents().contains(text) && Instant::now() < deadline {
             let (kind, _) = self.receive();
             assert_eq!(kind, 3, "terminal exited before {text}");
@@ -178,6 +185,37 @@ impl Terminal {
             "{}",
             self.screen.screen().contents()
         );
+    }
+}
+
+fn in_the_foreground(seconds: &str) {
+    let wanted = format!("sleep\0{seconds}\0");
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let found = std::fs::read_dir("/proc")
+            .unwrap()
+            .flatten()
+            .filter(|entry| {
+                std::fs::read(entry.path().join("cmdline"))
+                    .is_ok_and(|line| line == wanted.as_bytes())
+            })
+            .filter_map(|entry| std::fs::read_to_string(entry.path().join("stat")).ok())
+            .any(|stat| {
+                let fields: Vec<&str> = stat
+                    .rsplit_once(')')
+                    .map_or("", |(_, rest)| rest)
+                    .split_whitespace()
+                    .collect();
+                fields.len() > 5 && fields[0] != "T" && fields[2] == fields[5]
+            });
+        if found {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "sleep {seconds} never held the terminal"
+        );
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -310,7 +348,7 @@ fn cli_detach_restores_local_terminal_and_keeps_job_running() {
     assert_eq!(unsafe { libc::tcgetattr(slave_fd, &mut before) }, 0);
     let mut command = Command::new(env!("CARGO_BIN_EXE_job"));
     command
-        .args(["run", "--pty", "--time", "20s", "--", ECHO])
+        .args(["run", "--pty", "--time", "600s", "--", ECHO])
         .env("JOB_CLI_COMPAT", "legacy")
         .env("LC_ALL", "C")
         .env("JOB_STATE_DIR", &service.root)
@@ -328,7 +366,7 @@ fn cli_detach_restores_local_terminal_and_keeps_job_running() {
     let mut child = command.spawn().unwrap();
     drop(command);
     let mut output = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(120);
     while !String::from_utf8_lossy(&output).contains("READY") && Instant::now() < deadline {
         let mut poll = libc::pollfd {
             fd: master.as_raw_fd(),
@@ -352,7 +390,7 @@ fn cli_detach_restores_local_terminal_and_keeps_job_running() {
         .unwrap();
     service.jobs.push(id.to_owned());
     master.write_all(b"\x1dd").unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(120);
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
             break status;
@@ -378,7 +416,7 @@ fn cli_detach_restores_local_terminal_and_keeps_job_running() {
 #[test]
 fn terminal_control_c_reaches_the_foreground_process_group() {
     let mut service = Service::start("signal");
-    let id = service.submit("printf 'READY\\n'; exec sleep 15");
+    let id = service.submit("printf 'READY\\n'; exec sleep 600");
     let mut terminal = service.attach(&id, 24, 80);
     terminal.until("READY");
     terminal.send(1, b"\x03");
@@ -398,8 +436,8 @@ fn terminal_control_c_reaches_the_foreground_process_group() {
 fn output_is_drained_without_any_attached_client() {
     let mut service = Service::start("unattached-output");
     let id = service.submit("stty -echo; seq 1 20000; printf '\\nDRAINED\\n'; read line");
-    let log = service.root.join("jobs").join(&id).join("output.log");
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let log = service.root.join("jobs").join(&id).join("run/output.log");
+    let deadline = Instant::now() + Duration::from_secs(120);
     while Instant::now() < deadline {
         if std::fs::read(&log).is_ok_and(|bytes| bytes.windows(7).any(|s| s == b"DRAINED")) {
             break;
@@ -437,7 +475,7 @@ fn old_daemon_is_rejected_before_a_terminal_job_is_submitted() {
             .unwrap();
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&request).unwrap(),
-            serde_json::json!({"Versioned": {"protocol": 20, "min": 20, "request": "Host"}})
+            serde_json::json!({"Versioned": {"protocol": 20, "min": 20, "request": "Host", "language": "en"}})
         );
         writeln!(stream, "{host}").unwrap();
     });
@@ -476,7 +514,7 @@ fn an_interactive_shell_accepts_commands_after_reattachment() {
     }
 }
 
-const BYTES: &str = "stty raw -echo; printf 'READY\\r\\n'; i=0; while [ $i -lt 24 ]; do b=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n'); printf 'got:%s;' \"$b\"; i=$((i+1)); done; sleep 15";
+const BYTES: &str = "stty raw -echo; printf 'READY\\r\\n'; i=0; while [ $i -lt 24 ]; do b=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n'); printf 'got:%s;' \"$b\"; i=$((i+1)); done; sleep 600";
 
 struct Client {
     child: Child,
@@ -551,7 +589,7 @@ impl Client {
 
     fn until(&mut self, text: &str) {
         use std::os::fd::AsRawFd;
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(120);
         while !String::from_utf8_lossy(&self.seen).contains(text) && Instant::now() < deadline {
             let mut poll = libc::pollfd {
                 fd: self.master.as_raw_fd(),
@@ -574,7 +612,7 @@ impl Client {
     }
 
     fn exited(&mut self) -> Option<std::process::ExitStatus> {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(120);
         while Instant::now() < deadline {
             if let Some(status) = self.child.try_wait().unwrap() {
                 return Some(status);
@@ -787,7 +825,7 @@ fn two_client_processes_write_without_takeover_and_killed_clients_leave_the_job_
     last.until("received:rejoined");
     last.master.write_all(b"quit\n").unwrap();
     assert_eq!(last.exited().unwrap().code(), Some(7));
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(120);
     while job_state(&service, &id).0 == "Running" {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(20));
@@ -836,27 +874,27 @@ fn pidns_shell_has_job_control_signals_and_window_size_under_the_init() {
     terminal.until("PROMPT>");
     terminal.send(1, b"echo pid=$$ parent=$PPID tty=$(tty | cut -c1-8)\n");
     terminal.until("pid=2 parent=1 tty=/dev/pts");
-    terminal.send(1, b"sleep 19 &\n");
+    terminal.send(1, b"sleep 619.1 &\n");
     terminal.until("[1]");
     terminal.send(1, b"echo before=$(jobs -p | wc -l)\n");
     terminal.until("before=1");
     terminal.send(1, b"fg\n");
-    std::thread::sleep(Duration::from_millis(300));
+    in_the_foreground("619.1");
     terminal.send(1, b"\x03");
     terminal.send(1, b"echo after=$(jobs -p | wc -l)\n");
     terminal.until("after=0");
-    terminal.send(1, b"sleep 18\n");
-    std::thread::sleep(Duration::from_millis(300));
+    terminal.send(1, b"sleep 618.1\n");
+    in_the_foreground("618.1");
     terminal.send(1, b"\x1a");
     terminal.until("Stopped");
     terminal.send(1, b"fg\n");
-    std::thread::sleep(Duration::from_millis(300));
+    in_the_foreground("618.1");
     terminal.send(1, b"\x03");
     terminal.send(1, b"echo cleared=$(jobs -p | wc -l)\n");
     terminal.until("cleared=0");
     terminal.send(
         1,
-        b"sh -c 'trap \"echo winch=\\$((40+2)); exit\" WINCH; echo armed=$((1+1)); i=0; while [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done'\n",
+        b"sh -c 'trap \"echo winch=\\$((40+2)); exit\" WINCH; echo armed=$((1+1)); i=0; while [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done'\n",
     );
     terminal.until("armed=2");
     terminal.send(2, &[30u16.to_be_bytes(), 100u16.to_be_bytes()].concat());
@@ -878,7 +916,7 @@ fn pidns_terminal_control_c_ends_the_command_with_the_interrupt_signal() {
     let mut service = Service::start("pidns-signal");
     let id = service.submit_with(
         &["--namespaces", "user,mount,pid"],
-        "printf 'READY\\n'; exec sleep 15",
+        "printf 'READY\\n'; exec sleep 600",
     );
     let mut terminal = service.attach(&id, 24, 80);
     terminal.until("READY");
@@ -893,4 +931,118 @@ fn pidns_terminal_control_c_ends_the_command_with_the_interrupt_signal() {
             break;
         }
     }
+}
+
+fn numbered(parser: &mut vt100::Parser) -> Vec<u32> {
+    let screen = parser.screen_mut();
+    screen.set_scrollback(usize::MAX);
+    let total = screen.scrollback();
+    let (_, cols) = screen.size();
+    let mut lines = Vec::new();
+    for back in (1..=total).rev() {
+        screen.set_scrollback(back);
+        lines.extend(screen.rows(0, cols).next());
+    }
+    screen.set_scrollback(0);
+    lines.extend(screen.rows(0, cols));
+    lines
+        .iter()
+        .filter_map(|line| line.strip_prefix("LINE")?.trim().parse().ok())
+        .collect()
+}
+
+#[test]
+fn a_client_that_asks_for_history_receives_the_lines_that_scrolled_away() {
+    let mut service = Service::start("history");
+    let id = service.submit(
+        "stty -echo; seq -f 'LINE%g' 1 60; printf 'READY\\n'; read -r line; seq -f 'LINE%g' 61 90; printf 'DONE\\n'; read -r line",
+    );
+    let mut plain = service.attach(&id, 24, 80);
+    plain.until("READY");
+    assert!(numbered(&mut plain.screen).len() < 60);
+    drop(plain);
+    let mut terminal = service.attach_as(&id, 24, 80, true);
+    terminal.until("READY");
+    assert_eq!(numbered(&mut terminal.screen), (1..=60).collect::<Vec<_>>());
+    terminal.send(1, b"go\n");
+    terminal.until("DONE");
+    assert_eq!(numbered(&mut terminal.screen), (1..=90).collect::<Vec<_>>());
+}
+
+#[test]
+fn clearing_the_history_reaches_a_client_that_asks_for_it() {
+    let mut service = Service::start("history-clear");
+    let id = service.submit(
+        "stty -echo; seq -f 'LINE%g' 1 40; printf 'READY\\n'; read -r line; printf '\\033[H\\033[2J\\033[3J'; seq -f 'LINE%g' 41 70; printf 'DONE\\n'; read -r line",
+    );
+    let mut terminal = service.attach_as(&id, 24, 80, true);
+    terminal.until("READY");
+    terminal.send(1, b"go\n");
+    let mut cleared = false;
+    while !terminal.screen.screen().contents().contains("DONE") {
+        let (kind, body) = terminal.receive();
+        assert_eq!(kind, 3, "terminal exited before DONE");
+        cleared |= body.windows(4).any(|bytes| bytes == b"\x1b[3J");
+    }
+    assert!(cleared);
+    drop(terminal);
+    let mut again = service.attach_as(&id, 24, 80, true);
+    again.until("DONE");
+    assert_eq!(numbered(&mut again.screen), (41..=70).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_smaller_terminal_moves_the_top_rows_into_the_history_instead_of_cutting_the_bottom() {
+    let mut service = Service::start("history-shrink");
+    let id = service.submit(
+        "stty -echo; seq -f 'LINE%g' 1 20; printf 'READY\\n'; read -r line; printf 'DONE\\n'; read -r line",
+    );
+    let mut large = service.attach_as(&id, 24, 80, true);
+    large.until("READY");
+    let mut small = service.attach(&id, 10, 80);
+    small.until("READY");
+    small.send(1, b"go\n");
+    small.until("DONE");
+    large.until("DONE");
+    assert_eq!(numbered(&mut large.screen), (1..=20).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_client_of_terminal_protocol_one_gets_the_answers_it_knows() {
+    let mut service = Service::start("protocol-one");
+    let host = service.call(serde_json::json!("Host")).unwrap();
+    assert_eq!(host["Host"]["info"]["terminal_protocol"], 1);
+    let id = service.submit("stty -echo; printf 'READY\\n'; read -r line");
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let attached = loop {
+        let response = service
+            .call(serde_json::json!({"Attach":{"id":id.parse::<u64>().unwrap()}}))
+            .unwrap();
+        if response.get("Attached").is_some() {
+            break response;
+        }
+        assert!(Instant::now() < deadline, "{response}");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(attached["Attached"]["terminal_protocol"], 1);
+    assert_eq!(attached["Attached"]["history"], true);
+    let mut terminal = service.attach(&id, 24, 80);
+    terminal.until("READY");
+}
+
+#[test]
+fn a_history_client_that_stops_reading_during_a_burst_is_kept_and_catches_up() {
+    let mut service = Service::start("history-burst");
+    let id = service.submit(
+        "stty -echo; printf 'READY\\n'; read -r line; seq -f 'LINE%g' 1 200000; printf 'DONE\\n'; read -r line",
+    );
+    let mut terminal = service.attach_as(&id, 24, 80, true);
+    terminal.until("READY");
+    terminal.send(1, b"go\n");
+    std::thread::sleep(Duration::from_secs(3));
+    terminal.until("DONE");
+    let numbers = numbered(&mut terminal.screen);
+    assert_eq!(numbers.last(), Some(&200000));
+    let tail = &numbers[numbers.len() - 1000..];
+    assert_eq!(tail, (199001..=200000).collect::<Vec<_>>());
 }

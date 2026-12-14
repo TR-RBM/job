@@ -68,12 +68,12 @@ Resolution follows these rules:
 2. A profile selected on a Job overrides collection field defaults. An inherited profile loses to fields set on the same or a closer collection.
 3. The nearest explicit profile selector wins. Class selectors are resolved independently; a closer profile's class overrides a farther class selector, and a class selector wins at equal distance.
 4. `none` disables that selector's inheritance. It does not erase independent priority/resource defaults or ancestor restrictions. `unset` removes a collection selector and restores inheritance.
-5. All ancestor budgets, priority bounds, pause/close states, pressure gates and kernel limits continue to apply.
+5. All ancestor budgets, priority bounds, pausing and closing, pressure gates and kernel limits continue to apply.
 
 Use `job status ID --json` for the attempt's `preset_snapshot`, requested specification and effective fields; `job explain ID --json` includes admission origins. A snapshot records composed defaults even when an explicit field superseded them; its `applied` map identifies which defaults actually supplied values. Live resource changes and reprioritization have separate recorded origins.
 
 ## Revision history and recovery
 
-Once accepted by the service, a revision is immutable. Publish a new revision and change the desired selectors. Existing attempts retain their snapshots; held edits and retries resolve their requested options against the current collection defaults. Historical definitions remain in `presets.json` when removed from active configuration. Removing a definition still referenced by a collection is refused. A new submission cannot select a removed revision just because it remains archived.
+Once accepted by the service, a revision is immutable. Publish a new revision and change the desired selectors. Existing attempts retain their snapshots; held edits and retries resolve their requested options against the current collection defaults. Historical definitions remain in `presets.json` when removed from active configuration. Removing a definition still referenced by a collection is refused. A new submission cannot select a removed revision only because it remains archived.
 
 Backups include the archive and all attempt snapshots. State schema 14 requires offline conversion from previous versions; see [migration](migration.md). Archive corruption or snapshot disagreement is an error during startup and offline validation. The archive has no automatic pruning: 4096 definitions or 16 MiB requires an explicit future retention workflow. Active configuration allows 128 definitions; composition allows 16 parents, 16 levels and 1024 expansion visits.

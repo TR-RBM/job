@@ -238,6 +238,13 @@ pub fn ordered(graph: &Graph, job: &Job) -> bool {
         })
 }
 
+pub fn paused(graph: &Graph, queue: u64) -> bool {
+    graph
+        .ancestors(queue)
+        .iter()
+        .any(|id| graph.nodes.get(id).is_some_and(|node| node.paused))
+}
+
 pub fn aging(graph: &Graph, queue: u64) -> Option<Effective> {
     graph.ancestors(queue).into_iter().find_map(|id| {
         graph.nodes[&id]
@@ -392,9 +399,9 @@ impl Ledger {
             let key = identity(job);
             current.insert(key.clone());
             let eligible = job.state == State::Queued
-                && job.queue_id.is_some_and(|q| {
-                    aging(graph, q).is_some() && graph.view(q).paused_by.is_empty()
-                });
+                && job
+                    .queue_id
+                    .is_some_and(|q| aging(graph, q).is_some() && !paused(graph, q));
             if !eligible && !self.credits.contains_key(&key) {
                 continue;
             }
@@ -422,18 +429,48 @@ impl Ledger {
         graph: &Graph,
         jobs: &BTreeMap<u64, Job>,
         boot: &str,
-    ) -> io::Result<()> {
+        unwritten: bool,
+    ) -> io::Result<bool> {
+        let path = store.root.join("scheduling.json");
+        match self.advanced(graph, jobs, boot)? {
+            Some(next) => {
+                crate::store::write_json(&path, &next)?;
+                *self = next;
+            }
+            None if unwritten => crate::store::write_json(&path, self)?,
+            None => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    pub fn catch_up(
+        &mut self,
+        graph: &Graph,
+        jobs: &BTreeMap<u64, Job>,
+        boot: &str,
+    ) -> io::Result<bool> {
+        let Some(next) = self.advanced(graph, jobs, boot)? else {
+            return Ok(false);
+        };
+        *self = next;
+        Ok(true)
+    }
+
+    fn advanced(
+        &self,
+        graph: &Graph,
+        jobs: &BTreeMap<u64, Job>,
+        boot: &str,
+    ) -> io::Result<Option<Self>> {
         if !enabled(graph, jobs)
             && !self.credits.values().any(|c| c.eligible)
             && !self.fair.active()
         {
-            return Ok(());
+            return Ok(None);
         }
         let mut next = self.clone();
         next.advance(graph, jobs, boot, clock_ms()?)?;
-        crate::store::write_json(&store.root.join("scheduling.json"), &next)?;
-        *self = next;
-        Ok(())
+        Ok(Some(next))
     }
 }
 

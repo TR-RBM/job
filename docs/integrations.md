@@ -2,7 +2,7 @@
 
 job is used the same way by people, scripts and automated systems: through the `job` command and its documented output. This page describes four additional pieces for a program that runs shell commands on somebody's behalf, such as a build bot or an agent: the diagnostic summary, the classification of a command line, the command policy, and the hook that puts the last two together. None of them is needed for anything else in the documentation, and none is active unless you set it up. The commands `job hook`, `job classify` and `job policy` are left out of `job help`; the [syntax reference](reference/syntax.md) lists them under Service and tools.
 
-job contains nothing that is specific to one calling product. A product that wants to call the hook needs a small adapter that translates its own format to the question below and the answer back. Such adapters are separate projects and are not part of job.
+job contains nothing that is specific to one calling product. To call the hook, a product needs a small adapter that translates its own format to the question below and the answer back. Such adapters are separate projects and are not part of job.
 
 ## The diagnostic summary
 
@@ -68,17 +68,20 @@ The file is one JSON object. Every field is optional.
 |---|---|---|
 | `rules` | object | the rules in force: each key is a rule name from the table below, each value an object with the two texts `forbids` and `instead` |
 | `protected_paths` | array of strings | the operands the rule `rm-protected` guards, compared as written, with a trailing `/` ignored |
+| `system_dirs` | array of absolute paths | the directories the rule `rm-system` guards, together with everything below them |
+| `system_dirs_except` | array of absolute paths | directories inside `system_dirs` that the rule `rm-system` leaves alone, together with everything below them, such as `/var/tmp` below `/var` |
 | `work_root` | absolute path | a directory whose entries each belong to the caller of the same name; used by `other-worktree` |
 | `repos_root` | absolute path | a directory of shared checkouts that belong to no caller; used by `other-worktree` |
 | `sudo_callers` | array of strings | the caller names the rule `sudo` lets through |
 | `push` | array of objects | each with `caller`, a caller name, and `remotes`, the remote names the rule `git-push` lets that caller push to |
 
-A rule is in force only when `rules` names it. `forbids` and `instead` are the two halves of the refusal a caller reads: `job: denied by rule NAME: FORBIDS. Instead: INSTEAD.` Write them for whoever, or whatever, will read the refusal.
+A rule is in force only when `rules` names it. `forbids` and `instead` are the two halves of the refusal a caller reads: `job: denied by rule NAME: FORBIDS. Instead: INSTEAD.` Write them for whoever, or whatever, will read the refusal. The frame around them follows the locale, so a German locale reads `job: abgelehnt nach Regel NAME: FORBIDS. Stattdessen: INSTEAD.`; the two texts are shown as the file writes them.
 
 | Rule | Refuses |
 |---|---|
 | `rm-recursive-force` | `rm` with both a recursive and a force flag, in every spelling, also behind `xargs` and `find -exec` |
 | `rm-protected` | a recursive `rm` of an operand listed in `protected_paths` |
+| `rm-system` | any `rm`, with or without `-r`, `-f` or `-i`, of an operand at or below a directory in `system_dirs` and not at or below one in `system_dirs_except`. The operand is read as a path: `~`, `$HOME` and `${HOME}` at its start stand for the home directory, a relative operand is taken from the working directory, also after a `cd` earlier in the line, and `.` and `..` are resolved as written, without following links. A component with `*`, `?` or `[` counts as matching any directory of `system_dirs`, so `rm /*` is refused |
 | `empty-variable` | `rm`, `mv`, `truncate`, `shred`, recursive `cp`, `chmod` and `chown`, `dd of=` and `find -delete` whose path holds a variable or a substitution, unless it is written `${NAME:?}` |
 | `find-root` | `find` starting at `/` |
 | `kill-by-pattern` | `pkill` and `killall` |
@@ -115,7 +118,7 @@ job policy --show
 
 prints the file in use and the rules in force, or that there is no file and nothing is forbidden. `job doctor` reports the same in its `policy` check.
 
-A file is refused, with its path and the reason, when it is not JSON, has a field that does not exist, names a rule that does not exist, leaves `forbids` or `instead` empty, gives a relative directory, names `other-worktree` without `work_root` or `repos_root`, or names `rm-protected` without `protected_paths`. While the file is refused, `job policy` ends with status 125, the `policy` check of `job doctor` fails, and `job hook` refuses every command with the reason. A guard that somebody asked for is never silently absent.
+A file is refused, with its path and the reason, when it is not JSON, has a field that does not exist, names a rule that does not exist, leaves `forbids` or `instead` empty, gives a relative directory, names `other-worktree` without `work_root` or `repos_root`, names `rm-protected` without `protected_paths`, names `rm-system` without `system_dirs`, or gives a relative path in `system_dirs` or `system_dirs_except`. While the file is refused, `job policy` ends with status 125, the `policy` check of `job doctor` fails, and `job hook` refuses every command with the reason. A guard that somebody asked for is never silently absent.
 
 ### Asking for a verdict
 
@@ -165,7 +168,7 @@ echo '{"command": "cargo test", "caller": "run-7"}' | job hook
 
 prints, with a running service, a `rewrite` whose `command` is `job run --session 'run-7' --budget none --shell bash --summary -- 'cargo test'` followed by a guard that keeps the exit status and moves the shell out of a working directory that no longer exists.
 
-The hook decides in this order:
+The hook checks in this order:
 
 1. If the policy file is refused, the answer is `deny`.
 2. If the command policy forbids the command, the answer is `deny` with the rule. The denial is appended to `denials.jsonl` in the state directory, with addresses of proxies shown without user and password.

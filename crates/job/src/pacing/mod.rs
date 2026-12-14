@@ -10,11 +10,8 @@ use serde::{Deserialize, Serialize};
 mod messages;
 pub use messages::message;
 
-pub const STARTS_PER_PASS: u32 = 1;
+pub const STARTS_PER_PASS: u32 = 4;
 pub const BATCH_FROM: usize = 8;
-const RESCAN_MS: u64 = 10_000;
-const RUNNING_EVERY_MS: u64 = 1_000;
-const STAGING: &str = "cancelling";
 const YIELD_STEP: Duration = Duration::from_micros(200);
 const YIELD_LIMIT: Duration = Duration::from_millis(20);
 
@@ -44,6 +41,24 @@ pub fn request_spent(action: &str) {
         sync_calls,
         job_record_writes,
     });
+}
+
+static DEFERRED: AtomicBool = AtomicBool::new(false);
+
+pub fn defer() {
+    DEFERRED.store(true, Ordering::Release);
+}
+
+pub fn deferred() -> bool {
+    DEFERRED.load(Ordering::Acquire)
+}
+
+pub fn whole(path: &Path) -> io::Result<()> {
+    let opened = File::open(path)?;
+    if unsafe { libc::syncfs(std::os::fd::AsRawFd::as_raw_fd(&opened)) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 pub fn charge(syncs: u64) {
@@ -90,12 +105,18 @@ pub fn job_record_written() {
 }
 
 pub fn file(file: &File) -> io::Result<()> {
+    if deferred() {
+        return Ok(());
+    }
     SYNCS.fetch_add(1, Ordering::Relaxed);
     charge(1);
     file.sync_all()
 }
 
 pub fn data(file: &File) -> io::Result<()> {
+    if deferred() {
+        return Ok(());
+    }
     SYNCS.fetch_add(1, Ordering::Relaxed);
     charge(1);
     file.sync_data()
@@ -135,6 +156,9 @@ pub fn together(files: &[&File], directories: &[&Path]) -> io::Result<()> {
 
 #[derive(Debug, Default)]
 pub struct Launches {
+    pub batch: Vec<u64>,
+    pub finals: Option<Vec<u64>>,
+    pub retries: Vec<(u64, u64)>,
     left: u32,
     brief: bool,
     deferred: bool,
@@ -295,10 +319,6 @@ impl Group {
     }
 }
 
-pub fn staged_record(store: &crate::store::Store, id: u64) -> std::path::PathBuf {
-    store.job_file(id).with_extension(STAGING)
-}
-
 fn each(paths: &[std::path::PathBuf]) -> io::Result<()> {
     let share = paths.len().div_ceil(SYNC_THREADS).max(1);
     charge(paths.len() as u64);
@@ -327,52 +347,42 @@ fn each(paths: &[std::path::PathBuf]) -> io::Result<()> {
     })
 }
 
+pub fn directories(paths: &[std::path::PathBuf]) -> io::Result<()> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    each(paths)
+}
+
 pub fn sync_job_directories(store: &crate::store::Store, ids: &[u64]) -> io::Result<()> {
     let paths: Vec<_> = ids.iter().map(|id| store.job_dir(*id)).collect();
     each(&paths)
 }
 
 pub fn settle_records(store: &crate::store::Store, jobs: &[crate::model::Job]) -> io::Result<()> {
-    let mut staged = Vec::with_capacity(jobs.len());
     let jobs: Vec<crate::model::Job> = jobs.iter().map(crate::store::revised).collect();
-    let jobs = jobs.as_slice();
-    let result = (|| -> io::Result<()> {
-        for job in jobs {
-            let staging = staged_record(store, job.id);
-            crate::store::prepare(&staging, &serde_json::to_vec_pretty(job)?)?;
-            staged.push(staging);
-        }
-        crate::durability::failpoint::fails("cancel-batch-sync")?;
-        each(&staged)?;
-        crate::durability::failpoint("cancel-batch-after-stage");
-        for (staging, job) in staged.iter().zip(jobs) {
-            crate::durability::failpoint::fails("cancel-batch-rename")?;
-            crate::durability::failpoint("cancel-batch-mid-rename");
-            std::fs::rename(staging, store.job_file(job.id))?;
+    let before: Vec<crate::model::Job> = jobs
+        .iter()
+        .filter_map(|job| store.read_job(job.id))
+        .collect();
+    let settled = (|| -> io::Result<()> {
+        for job in &jobs {
+            crate::statelog::service::record(job, false)?;
             job_record_written();
         }
-        sync_job_directories(store, &jobs.iter().map(|job| job.id).collect::<Vec<_>>())?;
-        crate::durability::failpoint("cancel-batch-after-publish");
-        Ok(())
+        crate::durability::failpoint("cancel-batch-before-settle");
+        crate::durability::failpoint::fails("cancel-batch-sync")?;
+        crate::statelog::service::settle()
     })();
-    if let Err(error) = result {
-        for staging in &staged {
-            let _ = std::fs::remove_file(staging);
-        }
+    if let Err(error) = settled {
+        let _ = crate::statelog::service::reverted(&before);
         return Err(error);
     }
-    for job in jobs {
+    crate::durability::failpoint("cancel-batch-after-publish");
+    for job in &jobs {
         crate::store::observed(store, job);
     }
     Ok(())
-}
-
-pub fn sweep_staged(store: &crate::store::Store) -> usize {
-    store
-        .job_ids()
-        .into_iter()
-        .filter(|id| std::fs::remove_file(staged_record(store, *id)).is_ok())
-        .count()
 }
 
 #[derive(Debug, Default)]
@@ -404,10 +414,10 @@ impl Retries {
             .min(RETRY_LONGEST_MS);
         entry.1 = now.saturating_add(wait);
         if entry.0 == 1 {
-            eprintln!(
+            crate::service::log::warning(&format!(
                 "job daemon: {} {operation}: {error}",
                 message("cancellation could not be completed and is tried again; operation")
-            );
+            ));
         }
         CANCELLATIONS_FAILING.store(self.failed.len() as u64, Ordering::Relaxed);
         CANCELLATION_RETRIES.fetch_add(1, Ordering::Relaxed);
@@ -429,53 +439,15 @@ pub fn cancellations_failing() -> (u64, u64) {
 
 pub fn starter_failed(what: &str) {
     if STARTER_FAILURES.fetch_add(1, Ordering::Relaxed) == 0 {
-        eprintln!(
+        crate::service::log::warning(&format!(
             "job daemon: {}: {what}",
             message(
                 "the starter failed in one pass and goes on; further failures are only counted"
             )
-        );
+        ));
     }
 }
 
 pub fn starter_failures() -> u64 {
     STARTER_FAILURES.load(Ordering::Relaxed)
-}
-
-#[derive(Debug, Default)]
-pub struct Trims {
-    room: Option<u64>,
-    grown: u64,
-    scanned_ms: u64,
-    running: u64,
-    running_ms: Option<u64>,
-}
-
-impl Trims {
-    pub fn running_stale(&self, now: u64) -> bool {
-        self.running_ms
-            .is_none_or(|at| now.saturating_sub(at) >= RUNNING_EVERY_MS)
-    }
-
-    pub fn running_measured(&mut self, bytes: u64, now: u64) {
-        self.running = bytes;
-        self.running_ms = Some(now);
-    }
-
-    pub fn due(&mut self, ended: u64, now: u64) -> bool {
-        self.grown = self.grown.saturating_add(ended);
-        self.room
-            .is_none_or(|room| self.grown.saturating_add(self.running) >= room)
-            || now.saturating_sub(self.scanned_ms) >= RESCAN_MS
-    }
-
-    pub fn scanned(&mut self, budget: u64, total: u64, now: u64) {
-        self.room = Some(budget.saturating_sub(total));
-        self.grown = 0;
-        self.scanned_ms = now;
-    }
-
-    pub fn forget(&mut self) {
-        self.room = None;
-    }
 }

@@ -7,6 +7,7 @@ use std::path::{Component, Path};
 pub mod kernel;
 mod messages;
 pub mod pidns;
+pub mod subordinate;
 pub use messages::{help, message, text};
 
 pub const KINDS: &[&str] = &["cgroup", "ipc", "mount", "pid", "user", "uts"];
@@ -251,31 +252,32 @@ pub fn insert(controls: &mut Controls, key: String, value: Value) -> Result<(), 
     Ok(())
 }
 
+fn invalid(applied: &kernel::Applied) -> bool {
+    let has = |kind: &str| applied.namespaces.iter().any(|name| name == kind);
+    let mounts =
+        applied.root_read_only || !applied.private_tmp.is_empty() || !applied.writable.is_empty();
+    applied.namespaces.is_empty()
+        || applied
+            .namespaces
+            .iter()
+            .any(|name| !KINDS.contains(&name.as_str()))
+        || (mounts && !has("mount"))
+        || (has("pid") != applied.pid_namespace.is_some())
+        || (has("pid") && !has("mount"))
+        || (!applied.writable.is_empty() && !applied.root_read_only)
+        || applied
+            .private_tmp
+            .iter()
+            .chain(&applied.writable)
+            .any(|path| !Path::new(path).is_absolute())
+}
+
 pub fn validate_job(job: &crate::model::Job) -> Result<(), String> {
     let applied = job
         .result
         .as_ref()
         .and_then(|r| r.isolation_controls.as_ref());
-    if applied.is_some_and(|applied| {
-        let has = |kind: &str| applied.namespaces.iter().any(|name| name == kind);
-        let mounts = applied.root_read_only
-            || !applied.private_tmp.is_empty()
-            || !applied.writable.is_empty();
-        applied.namespaces.is_empty()
-            || applied
-                .namespaces
-                .iter()
-                .any(|name| !KINDS.contains(&name.as_str()))
-            || (mounts && !(has("mount") && has("user")))
-            || (has("pid") != applied.pid_namespace.is_some())
-            || (has("pid") && !has("mount"))
-            || (!applied.writable.is_empty() && !applied.root_read_only)
-            || applied
-                .private_tmp
-                .iter()
-                .chain(&applied.writable)
-                .any(|path| !Path::new(path).is_absolute())
-    }) {
+    if applied.is_some_and(invalid) {
         return Err(message("invalid applied isolation controls"));
     }
     Ok(())
@@ -369,4 +371,31 @@ pub fn describe_host(info: &crate::model::HostInfo) -> Vec<String> {
         )],
     ));
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn applied(namespaces: &[&str]) -> kernel::Applied {
+        kernel::Applied {
+            namespaces: namespaces.iter().map(|name| (*name).to_owned()).collect(),
+            user_namespace_from_network: false,
+            root_read_only: true,
+            private_tmp: vec![
+                "/tmp".to_owned(),
+                "/var/tmp".to_owned(),
+                "/dev/shm".to_owned(),
+            ],
+            writable: vec!["/var/lib/private/svc".to_owned()],
+            pid_namespace: None,
+        }
+    }
+
+    #[test]
+    fn a_dynamic_job_of_the_system_service_mounts_without_a_user_namespace() {
+        assert!(!invalid(&applied(&["ipc", "mount"])));
+        assert!(!invalid(&applied(&["mount", "user"])));
+        assert!(invalid(&applied(&["ipc"])));
+    }
 }

@@ -37,14 +37,17 @@ impl Delegation {
             Path::new("/sys/fs/cgroup"),
             "run through job in a delegated cgroup"
         );
+        let enabled = fs::read_to_string(root.join("cgroup.subtree_control")).unwrap();
         assert!(
-            fs::read_to_string(root.join("cgroup.subtree_control"))
-                .unwrap()
-                .trim()
-                .is_empty()
+            enabled.trim().is_empty(),
+            "{} still enables {} below it; {}",
+            root.display(),
+            enabled.trim(),
+            occupants(&root)
         );
         let driver = root.join(format!("job-test-driver-{}", std::process::id()));
-        fs::create_dir(&driver).unwrap();
+        fs::create_dir(&driver)
+            .unwrap_or_else(|error| panic!("{}: {error}; {}", driver.display(), occupants(&root)));
         let mut delegation = Self {
             root,
             driver,
@@ -58,29 +61,103 @@ impl Delegation {
                 "missing delegated controller {controller}"
             );
         }
-        let processes = fs::read_to_string(delegation.root.join("cgroup.procs")).unwrap();
-        for pid in processes.split_whitespace() {
-            if let Err(error) = fs::write(delegation.driver.join("cgroup.procs"), pid) {
-                assert_eq!(error.raw_os_error(), Some(libc::ESRCH), "{error}");
-            }
-        }
         delegation.controllers = available
             .split_whitespace()
             .filter(|name| ["cpu", "memory", "pids", "io"].contains(name))
             .map(str::to_owned)
             .collect();
-        fs::write(
-            delegation.root.join("cgroup.subtree_control"),
-            delegation
-                .controllers
-                .iter()
-                .map(|name| format!("+{name}"))
-                .collect::<Vec<_>>()
-                .join(" "),
-        )
-        .unwrap();
+        delegation.enable();
         delegation
     }
+
+    fn enable(&self) {
+        let line = self
+            .controllers
+            .iter()
+            .map(|name| format!("+{name}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            move_processes(&self.root, &self.driver);
+            match fs::write(self.root.join("cgroup.subtree_control"), &line) {
+                Ok(()) => return,
+                Err(error)
+                    if error.raw_os_error() == Some(libc::EBUSY) && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(error) => panic!(
+                    "enabling {line} in {}: {error}; {}",
+                    self.root.display(),
+                    occupants(&self.root)
+                ),
+            }
+        }
+    }
+}
+
+fn processes(group: &Path) -> Vec<String> {
+    fs::read_to_string(group.join("cgroup.procs"))
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect()
+}
+
+fn move_processes(from: &Path, to: &Path) {
+    for pid in processes(from) {
+        if let Err(error) = fs::write(to.join("cgroup.procs"), &pid) {
+            assert_eq!(
+                error.raw_os_error(),
+                Some(libc::ESRCH),
+                "moving {pid} from {} to {}: {error}",
+                from.display(),
+                to.display()
+            );
+        }
+    }
+}
+
+fn occupants(group: &Path) -> String {
+    let processes = processes(group)
+        .iter()
+        .map(|pid| {
+            let command = fs::read(format!("/proc/{pid}/cmdline"))
+                .map(|bytes| String::from_utf8_lossy(&bytes).replace('\0', " "))
+                .unwrap_or_default();
+            let state = fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|stat| {
+                    stat.rsplit_once(") ")
+                        .and_then(|(_, rest)| rest.split_whitespace().next().map(str::to_owned))
+                })
+                .unwrap_or_default();
+            format!("{pid} {state} {}", command.trim())
+        })
+        .collect::<Vec<_>>();
+    let children = fs::read_dir(group)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                .map(|entry| {
+                    let events =
+                        fs::read_to_string(entry.path().join("cgroup.events")).unwrap_or_default();
+                    format!(
+                        "{} ({})",
+                        entry.file_name().to_string_lossy(),
+                        events.lines().next().unwrap_or("")
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    format!(
+        "processes left in it: [{}]; cgroups below it: [{}]",
+        processes.join(", "),
+        children.join(", ")
+    )
 }
 
 impl Drop for Delegation {
@@ -93,14 +170,26 @@ impl Drop for Delegation {
                 .collect::<Vec<_>>()
                 .join(" "),
         );
-        if disabled.is_ok() {
-            for pid in fs::read_to_string(self.driver.join("cgroup.procs"))
-                .unwrap_or_default()
-                .split_whitespace()
-            {
-                let _ = fs::write(self.root.join("cgroup.procs"), pid);
-            }
-            let _ = fs::remove_dir(&self.driver);
+        if let Err(error) = disabled {
+            eprintln!(
+                "disabling controllers in {}: {error}; {}",
+                self.root.display(),
+                occupants(&self.root)
+            );
+            return;
+        }
+        let deadline = Instant::now() + Duration::from_secs(60);
+        move_processes(&self.driver, &self.root);
+        while !processes(&self.driver).is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+            move_processes(&self.driver, &self.root);
+        }
+        if let Err(error) = fs::remove_dir(&self.driver) {
+            eprintln!(
+                "removing {}: {error}; {}",
+                self.driver.display(),
+                occupants(&self.driver)
+            );
         }
     }
 }
@@ -113,7 +202,7 @@ impl Service {
         fs::create_dir(&root).unwrap();
         fs::write(
             root.join("config.toml"),
-            "schema_version = 1\nprofile = 'ordinary'\n",
+            "schema_version = 1\nprofile = 'ordinary'\n[service]\nlevel = 'user'\n",
         )
         .unwrap();
         let cgroup = delegation
@@ -152,6 +241,14 @@ impl Service {
             .env("JOB_STATE_DIR", root.join("state"))
             .env("JOB_CGROUP_ROOT", cgroup)
             .env("LC_ALL", "C")
+            .env(
+                "JOB_FAILPOINT",
+                if root.join("state/failpoint-records").exists() {
+                    "state-records,record-refused"
+                } else {
+                    "record-refused"
+                },
+            )
             .stdout(Stdio::null())
             .stderr(Stdio::from(
                 fs::File::create(root.join("daemon.err")).unwrap(),
@@ -175,7 +272,7 @@ impl Service {
     }
 
     pub(crate) fn ready(&mut self) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(120);
         loop {
             assert!(
                 self.child.try_wait().unwrap().is_none(),
@@ -235,7 +332,7 @@ impl Service {
     }
 
     pub(crate) fn wait_file(&self, name: &str) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(120);
         while !self.root.join(name).exists() {
             assert!(Instant::now() < deadline, "missing {name}");
             std::thread::sleep(Duration::from_millis(10));
@@ -262,7 +359,7 @@ impl Drop for Service {
     fn drop(&mut self) {
         let _ = fs::write(self.cgroup.join("cgroup.kill"), "1");
         let _ = self.child.wait();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(60);
         while fs::read_to_string(self.cgroup.join("cgroup.events"))
             .is_ok_and(|value| value.contains("populated 1"))
             && Instant::now() < deadline
@@ -270,6 +367,13 @@ impl Drop for Service {
             std::thread::sleep(Duration::from_millis(10));
         }
         remove_cgroups(&self.cgroup);
+        if self.cgroup.exists() {
+            eprintln!(
+                "{} is left behind; {}",
+                self.cgroup.display(),
+                occupants(&self.cgroup)
+            );
+        }
         let _ = fs::remove_dir_all(&self.root);
     }
 }

@@ -59,6 +59,24 @@ fn health(text: &mut Exposition, held: &client_service::Held) {
         ],
         1,
     );
+    let published = crate::service::published().unwrap_or_default();
+    text.family(
+        "job_service_level_info",
+        Kind::Gauge,
+        "Always 1; the label names how the service was started: on-demand (level 1), user (level 2), system (level 3), or direct, without --level.",
+    );
+    text.sample(
+        "job_service_level_info",
+        &[("level", published.level.name())],
+        1,
+    );
+    single(
+        text,
+        "job_service_idle_exit_seconds",
+        Kind::Gauge,
+        "The idle period after which a service started on demand ends; 0 for a service that does not end when idle.",
+        published.idle_ms.unwrap_or(0) / 1000,
+    );
     single(
         text,
         "job_service_start_time_seconds",
@@ -403,12 +421,13 @@ fn objects(text: &mut Exposition, nodes: &[Value]) {
 }
 
 pub fn render(shared: &Shared) -> String {
+    crate::daemon::caught_up(shared);
     let now = crate::shim::now_ms();
     let (nodes, held, ended, jobs) = client_service::seen(shared, |seen| {
         let index = index::locked();
         (
-            tree::drawn(seen, now),
-            client_service::held(seen),
+            tree::drawn(seen, now, None),
+            client_service::held(seen, None),
             index.counts(),
             seen.tree.map(crate::cgroup::Tree::jobs),
         )

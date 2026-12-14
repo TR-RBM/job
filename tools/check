@@ -3,9 +3,31 @@ set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 tools/install-check
+if git grep -n -E '^(<<<<<<<|>>>>>>>|\|\|\|\|\|\|\|) ' -- . > /dev/null; then
+    echo "tools/check: unresolved merge conflict markers:" >&2
+    git grep -n -E '^(<<<<<<<|>>>>>>>|\|\|\|\|\|\|\|) ' -- . >&2
+    exit 1
+fi
 cargo fmt --all --check
 cargo clippy --quiet --all-targets -- -D warnings
 cargo test --quiet
+if command -v cargo-deny >/dev/null 2>&1; then
+    cargo deny check licenses bans sources
+else
+    echo "tools/check: cargo-deny missing; licence gate skipped"
+fi
+for own in crates/*/Cargo.toml; do
+    grep -q '^\[workspace\]' "$own" || continue
+    (
+        cd "$(dirname "$own")"
+        cargo fmt --check
+        cargo clippy --quiet --all-targets -- -D warnings
+        cargo test --quiet
+        if command -v cargo-deny >/dev/null 2>&1; then
+            cargo deny check licenses bans sources
+        fi
+    )
+done
 tools/check-delegated
 if [ -x tools/export ]; then
     tools/export --check --quick

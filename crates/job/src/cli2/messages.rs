@@ -16,6 +16,34 @@ const CATALOGUE: &[(&str, &str)] = &[
         "--limit: `{word}` ist keine Zahl von 1 bis 10000",
     ),
     ("no Jobs match", "kein Job passt"),
+    ("MEMORY", "SPEICHER"),
+    ("unknown", "unbekannt"),
+    ("not_measured", "nicht gemessen"),
+    ("CPU", "CPU"),
+    (
+        "--order: `{word}` is not an order; write memory or cpu",
+        "--order: `{word}` ist keine Reihenfolge; schreib memory oder cpu",
+    ),
+    (
+        "the running service does not order Jobs by {order}; it is older than this command, so restart it from the same release",
+        "der laufende Dienst ordnet Jobs nicht nach {order}; er ist älter als dieser Befehl, starte ihn also aus derselben Version neu",
+    ),
+    (
+        "MEMORY is memory.current of the Job's cgroup, read when the listing was asked",
+        "SPEICHER ist memory.current der Cgroup des Jobs, gelesen, als die Liste angefragt wurde",
+    ),
+    (
+        "MEMORY is the resident memory of the Job's processes, summed, read when the listing was asked",
+        "SPEICHER ist der residente Speicher der Prozesse des Jobs, zusammengezählt, gelesen, als die Liste angefragt wurde",
+    ),
+    (
+        "CPU is cores in use over {window} ms when the listing was asked, from cpu.stat of the Job's cgroup",
+        "CPU sind die genutzten Kerne über {window} ms, als die Liste angefragt wurde, aus cpu.stat der Cgroup des Jobs",
+    ),
+    (
+        "CPU is cores in use over {window} ms when the listing was asked, from the CPU times of the Job's processes",
+        "CPU sind die genutzten Kerne über {window} ms, als die Liste angefragt wurde, aus den CPU-Zeiten der Prozesse des Jobs",
+    ),
     ("ID", "ID"),
     ("STATE", "ZUSTAND"),
     ("QUEUE", "QUEUE"),
@@ -31,7 +59,7 @@ const CATALOGUE: &[(&str, &str)] = &[
     ("there is no Job {id}", "es gibt keinen Job {id}"),
     (
         "Job {id} is {state}; only held and queued Jobs can be moved",
-        "Job {id} ist {state}; nur gehaltene und wartende Jobs lassen sich verschieben",
+        "Job {id} ist {state}; nur zurückgehaltene und wartende Jobs lassen sich verschieben",
     ),
     (
         "the saved environment of the Job is unavailable; it was not moved",
@@ -135,7 +163,7 @@ const CATALOGUE: &[(&str, &str)] = &[
     ),
     (
         "the service sets no file system quota; --write-budget counts the bytes a Job writes and stops the Job when it passes the budget",
-        "der Dienst setzt kein Dateisystemkontingent; --write-budget zählt die Bytes, die ein Job schreibt, und hält den Job an, wenn er das Budget überschreitet",
+        "der Dienst setzt kein Dateisystemkontingent; --write-budget zählt die Bytes, die ein Job schreibt, und beendet den Job, wenn er das Budget überschreitet",
     ),
     (
         "--stdin goes with pipe mode; with --pty the terminal is the input of the Job",
@@ -151,13 +179,20 @@ const CATALOGUE: &[(&str, &str)] = &[
     ),
 ];
 
+fn german() -> bool {
+    crate::reader::german()
+}
+
+pub fn decimal(text: &str) -> String {
+    if german() {
+        text.replace('.', ",")
+    } else {
+        text.to_owned()
+    }
+}
+
 pub fn message(key: &str) -> String {
-    let locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
-        .iter()
-        .filter_map(|name| std::env::var(name).ok())
-        .find(|value| !value.is_empty())
-        .unwrap_or_default();
-    if locale.starts_with("de") {
+    if german() {
         CATALOGUE
             .iter()
             .find(|(english, _)| *english == key)

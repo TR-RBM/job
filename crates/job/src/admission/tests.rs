@@ -385,3 +385,26 @@ fn backfill_respects_a_shared_ancestor_budget() {
         "ancestor {group} cannot be oversubscribed at the protected start"
     );
 }
+
+#[test]
+fn a_waiting_job_without_a_queue_waits_with_a_reason() {
+    let graph = Graph::fresh();
+    let mut unplaced = job(1, None, 1000);
+    unplaced.queue_id = None;
+    let jobs = BTreeMap::from([(1, unplaced)]);
+    let plan = planner::plan(
+        &graph,
+        &ledger(),
+        &jobs,
+        Vector {
+            cores_milli: 1000,
+            memory: 0,
+            pids: 0,
+        },
+        0,
+        &BTreeMap::new(),
+    );
+    assert_eq!(plan.len(), 1);
+    assert_eq!(plan[0].start, None);
+    assert_eq!(plan[0].reason, Some(message("a Job has no Queue")));
+}

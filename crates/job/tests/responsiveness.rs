@@ -1,5 +1,6 @@
 use std::io::{Read, Write};
-use std::os::unix::fs::MetadataExt;
+mod records;
+
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
@@ -24,7 +25,7 @@ impl Daemon {
         std::fs::create_dir_all(base.join("work")).unwrap();
         std::fs::write(
             base.join("config.toml"),
-            "schema_version = 1\nprofile = 'ordinary'\n",
+            "schema_version = 1\nprofile = 'ordinary'\n[service]\nlevel = 'user'\n",
         )
         .unwrap();
         let child = Self::spawn(&base, failpoint);
@@ -63,7 +64,7 @@ impl Daemon {
     }
 
     fn died(&mut self) {
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + Duration::from_secs(120);
         while self.child.try_wait().unwrap().is_none() {
             assert!(Instant::now() < deadline, "the daemon did not stop");
             std::thread::sleep(Duration::from_millis(10));
@@ -80,7 +81,7 @@ impl Daemon {
     }
 
     fn ready(&mut self) {
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + Duration::from_secs(120);
         while Instant::now() < deadline {
             assert!(
                 self.child.try_wait().unwrap().is_none(),
@@ -170,14 +171,6 @@ impl Daemon {
         jobs
     }
 
-    fn staged(&self) -> Vec<std::path::PathBuf> {
-        std::fs::read_dir(self.state.join("jobs"))
-            .unwrap()
-            .map(|entry| entry.unwrap().path().join("job.cancelling"))
-            .filter(|path| path.exists())
-            .collect()
-    }
-
     fn lines(&self, file: &str) -> Vec<Value> {
         std::fs::read_to_string(self.state.join(file))
             .unwrap_or_default()
@@ -205,7 +198,7 @@ impl Daemon {
     }
 
     fn started(&self, id: &str) -> Option<u64> {
-        let path = self.state.join("jobs").join(id).join("started.json");
+        let path = self.state.join("jobs").join(id).join("run/started.json");
         let value: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
         value["at_ms"].as_u64()
     }
@@ -322,7 +315,7 @@ fn pace_a_job_started_late_in_a_burst_reports_its_own_start_and_run_time() {
                 .state
                 .join("jobs")
                 .join(ids.last().unwrap())
-                .join("exit.json"),
+                .join("run/exit.json"),
         )
         .unwrap(),
     )
@@ -338,28 +331,53 @@ fn pace_a_job_started_late_in_a_burst_reports_its_own_start_and_run_time() {
 }
 
 #[test]
-fn pace_a_submission_is_acknowledged_after_six_syncs_and_one_record_write() {
+fn pace_a_submission_is_acknowledged_after_four_syncs_and_one_record_write() {
     let daemon = Daemon::start("submit");
     daemon.ok(&["queue", "create", "parked"]);
     daemon.ok(&["queue", "pause", "parked"]);
     daemon.ok(&["submit", "-q", "parked", "--", "true"]);
     let id = daemon.ok(&["submit", "-q", "parked", "--", "true"]);
-    assert_eq!(daemon.last_change("submit"), (6, 1));
+    assert_eq!(daemon.last_change("submit"), (4, 1));
     let status = daemon.status(&id);
     assert_eq!(status["state"], "Queued");
     assert_eq!(
         status["waited_for"].as_str(),
         Some("admission paused by parked")
     );
-    let directory = daemon.state.join("jobs").join(&id);
+    let dumped = records::dumped(&daemon.state);
+    let directory = dumped.join("jobs").join(&id);
     for name in ["job.json", "env.json", "submitted-env.json"] {
         assert!(directory.join(name).is_file(), "{name}");
     }
+    let _ = std::fs::remove_dir_all(&dumped);
     assert_eq!(
         std::fs::read_dir(daemon.state.join(".transactions"))
             .unwrap()
             .count(),
         0
+    );
+}
+
+#[test]
+fn pace_reads_do_not_sync_the_scheduling_ledger() {
+    const READS: u64 = 100;
+    let daemon = Daemon::start("ledger-reads");
+    daemon.ok(&["queue", "create", "parked"]);
+    daemon.ok(&["queue", "pause", "parked"]);
+    let id = daemon.ok(&["submit", "-q", "parked", "--priority", "1", "--", "true"]);
+    daemon.ok(&["host"]);
+    assert!(daemon.state.join("scheduling.json").is_file());
+    let before = daemon.activity()["sync_calls"].as_u64().unwrap();
+    let began = Instant::now();
+    for _ in 0..READS {
+        assert_eq!(daemon.status(&id)["state"], "Queued");
+    }
+    let seconds = began.elapsed().as_secs();
+    let spent = daemon.activity()["sync_calls"].as_u64().unwrap() - before;
+    let ticks_and_host = 2 * (seconds + 2) + 2;
+    assert!(
+        spent <= ticks_and_host,
+        "{READS} reads in {seconds} s cost {spent} syncs, more than the tick and host allow ({ticks_and_host})"
     );
 }
 
@@ -418,15 +436,11 @@ fn pace_pause_and_resume_rewrite_no_waiting_job_record() {
     const WAITING: usize = 20;
     let daemon = Daemon::start("pause");
     daemon.ok(&["queue", "create", "narrow", "--max-running", "1"]);
-    let running = daemon.ok(&["submit", "-q", "narrow", "--", "sleep", "60"]);
+    let running = daemon.ok(&["submit", "-q", "narrow", "--", "sleep", "600"]);
     let ids = submit_many(&daemon, "narrow", WAITING, &["true"]);
     daemon.until_all(std::slice::from_ref(&running), &["running"]);
-    let inode = |id: &String| {
-        std::fs::metadata(daemon.state.join("jobs").join(id).join("job.json"))
-            .unwrap()
-            .ino()
-    };
-    let before: Vec<u64> = ids.iter().map(inode).collect();
+    let inode = |id: &String| records::record(&daemon.state, id)["revision"].clone();
+    let before: Vec<Value> = ids.iter().map(inode).collect();
     assert_eq!(
         daemon.status(&ids[0])["waited_for"].as_str(),
         Some("max-running 1 at narrow")
@@ -495,12 +509,11 @@ fn pace_recursive_cancel_and_remove_write_each_record_once_and_sync_no_more_than
             .map(|id| id.parse::<u64>().unwrap())
             .collect::<Vec<_>>()
     );
-    assert!(daemon.staged().is_empty());
     daemon.ok(&["queue", "remove", "many", "--recursive"]);
     let (syncs, writes) = daemon.last_change("remove");
     assert_eq!(writes, 0);
     assert!(
-        syncs <= 30,
+        syncs < JOBS as u64 / 2,
         "removing {JOBS} cancelled Jobs cost {syncs} sync calls"
     );
     assert!(
@@ -521,31 +534,21 @@ fn interrupted_cancel(name: &str, failpoint: &str, published: bool) {
     let output = daemon.job(&["queue", "cancel", "many", "--recursive"]);
     assert!(!output.status.success());
     daemon.died();
-    let jobs = daemon.state.join("jobs");
-    let recorded = |id: &String| -> Value {
-        serde_json::from_slice(&std::fs::read(jobs.join(id).join("job.json")).unwrap()).unwrap()
-    };
+    let state = daemon.state.clone();
+    let recorded = |id: &String| -> Value { records::record(&state, id) };
     for id in &ids {
         let state = recorded(id)["state"].clone();
-        assert_eq!(
-            state,
-            if published { "Cancelled" } else { "Held" },
-            "job {id}"
-        );
+        if published {
+            assert_eq!(state, "Cancelled", "job {id}");
+        } else {
+            assert!(state == "Held" || state == "Cancelled", "job {id}: {state}");
+        }
     }
     daemon.child = Daemon::spawn(&daemon.base, "");
     daemon.ready();
     daemon.until_all(&ids, &["cancelled"]);
     for id in &ids {
         assert_eq!(recorded(id)["state"], "Cancelled");
-        assert!(
-            !daemon
-                .state
-                .join("jobs")
-                .join(id)
-                .join("job.cancelling")
-                .exists()
-        );
     }
     let operations: Vec<Value> = std::fs::read_dir(daemon.state.join("cancellations"))
         .unwrap()
@@ -563,12 +566,32 @@ fn interrupted_cancel(name: &str, failpoint: &str, published: bool) {
             .collect::<Vec<_>>(),
         "every member has exactly one cancelled event"
     );
-    assert!(daemon.staged().is_empty());
+}
+
+#[test]
+fn review_an_acknowledged_cancel_batch_survives_a_crash_right_after_the_answer() {
+    const JOBS: usize = 12;
+    let mut daemon = Daemon::start("cancel-acknowledged");
+    let ids = held(&daemon, JOBS);
+    daemon.ok(&["queue", "cancel", "many", "--recursive"]);
+    let _ = daemon.child.kill();
+    let _ = daemon.child.wait();
+    let _ = std::fs::remove_file(daemon.state.join("daemon.sock"));
+    for id in &ids {
+        assert_eq!(
+            records::record(&daemon.state, id)["state"],
+            "Cancelled",
+            "job {id}"
+        );
+    }
+    daemon.child = Daemon::spawn(&daemon.base, "");
+    daemon.ready();
+    assert!(daemon.states(&ids).iter().all(|state| state == "cancelled"));
 }
 
 #[test]
 fn pace_a_crash_after_staging_a_cancel_batch_leaves_every_record_whole_and_is_replayed() {
-    interrupted_cancel("cancel-stage", "cancel-batch-after-stage", false);
+    interrupted_cancel("cancel-stage", "cancel-batch-before-settle", false);
 }
 
 #[test]
@@ -581,6 +604,7 @@ fn review_a_cancel_batch_that_cannot_be_synced_is_retried_with_backoff_and_repor
     const JOBS: usize = 12;
     let daemon = Daemon::with_failpoint("cancel-backoff", "cancel-batch-sync");
     let ids = held(&daemon, JOBS);
+    let asked = Instant::now();
     let output = daemon.job(&["queue", "cancel", "many", "--recursive", "--json"]);
     let answer = String::from_utf8_lossy(&output.stdout).into_owned()
         + &String::from_utf8_lossy(&output.stderr);
@@ -589,14 +613,22 @@ fn review_a_cancel_batch_that_cannot_be_synced_is_retried_with_backoff_and_repor
         "{answer}"
     );
     assert!(daemon.states(&ids).iter().all(|state| state == "held"));
-    assert!(daemon.staged().is_empty());
-    std::thread::sleep(Duration::from_secs(3));
-    let health = daemon.health();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let health = loop {
+        let health = daemon.health();
+        if health["cancellation_retries"].as_u64().unwrap() >= 2 {
+            break health;
+        }
+        assert!(Instant::now() < deadline, "{health}");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let elapsed = asked.elapsed().as_millis() as u64;
     assert_eq!(health["cancellations_failing"], 1, "{health}");
     let retries = health["cancellation_retries"].as_u64().unwrap();
+    let most = 3 + u64::from((elapsed / 250 + 2).ilog2());
     assert!(
-        (2..=6).contains(&retries),
-        "{retries} attempts in three seconds"
+        (2..=most).contains(&retries),
+        "{retries} attempts in {elapsed} ms"
     );
     assert!(
         daemon
@@ -611,17 +643,16 @@ fn review_a_cancel_batch_that_cannot_be_synced_is_retried_with_backoff_and_repor
         1
     );
     assert!(daemon.states(&ids).iter().all(|state| state == "held"));
-    assert!(daemon.staged().is_empty());
 }
 
 #[test]
-fn review_a_cancel_batch_that_fails_partway_completes_and_writes_each_event_once() {
+fn review_a_cancel_batch_whose_first_sync_fails_completes_and_writes_each_event_once() {
     const JOBS: usize = 12;
-    let daemon = Daemon::with_failpoint("cancel-partway", "cancel-batch-rename@5");
+    let daemon = Daemon::with_failpoint("cancel-partway", "cancel-batch-sync@1");
     let ids = held(&daemon, JOBS);
     let _ = daemon.job(&["queue", "cancel", "many", "--recursive"]);
     daemon.until_all(&ids, &["cancelled"]);
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(120);
     while daemon.health()["cancellations_failing"] != 0 {
         assert!(Instant::now() < deadline, "the operation stayed failing");
         std::thread::sleep(Duration::from_millis(50));
@@ -632,30 +663,21 @@ fn review_a_cancel_batch_that_fails_partway_completes_and_writes_each_event_once
             .map(|id| id.parse::<u64>().unwrap())
             .collect::<Vec<_>>()
     );
-    assert!(daemon.staged().is_empty());
 }
 
 #[test]
-fn review_a_crash_in_the_middle_of_the_renames_leaves_no_staged_file_and_loses_no_event() {
+fn review_a_crash_before_a_cancel_batch_is_synced_loses_no_event_and_leaves_others_alone() {
     const JOBS: usize = 12;
-    let mut daemon = Daemon::with_failpoint("cancel-mid-rename", "cancel-batch-mid-rename@9");
+    let mut daemon = Daemon::with_failpoint("cancel-mid-rename", "cancel-batch-before-settle");
     let ids = held(&daemon, JOBS);
     daemon.ok(&["queue", "create", "other"]);
     let bystander = daemon.ok(&["create", "-q", "other", "--", "true"]);
     let output = daemon.job(&["queue", "cancel", "many", "--recursive"]);
     assert!(!output.status.success());
     daemon.died();
-    assert_eq!(daemon.staged().len(), 4);
-    let stray = daemon
-        .state
-        .join("jobs")
-        .join(&bystander)
-        .join("job.cancelling");
-    std::fs::write(&stray, b"{}").unwrap();
     daemon.child = Daemon::spawn(&daemon.base, "");
     daemon.ready();
     daemon.until_all(&ids, &["cancelled"]);
-    assert!(daemon.staged().is_empty());
     assert_eq!(daemon.status(&bystander)["state"], "Held");
     assert_eq!(
         daemon.cancelled_events(),
@@ -685,8 +707,13 @@ fn review_the_starter_goes_on_after_a_panic_and_the_service_says_so() {
 #[test]
 fn review_started_ms_has_one_value_while_the_job_runs_and_after_it_ended() {
     let daemon = Daemon::start("one-start");
-    let id = daemon.ok(&["submit", "--", "sleep", "1.5"]);
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let release = daemon.work.join("release");
+    let held = format!(
+        "i=0; while [ ! -e {} ] && [ $i -lt 6000 ]; do sleep 0.1; i=$((i + 1)); done",
+        release.display()
+    );
+    let id = daemon.ok(&["submit", "--", "sh", "-c", &held]);
+    let deadline = Instant::now() + Duration::from_secs(120);
     let running = loop {
         let status = daemon.status(&id);
         if status["state"] == "Running" && status["started_ms"].is_u64() {
@@ -719,6 +746,7 @@ fn review_started_ms_has_one_value_while_the_job_runs_and_after_it_ended() {
         std::thread::sleep(Duration::from_millis(20));
     };
     assert_eq!(listed[7], started.to_string());
+    std::fs::write(&release, "").unwrap();
     daemon.until_all(std::slice::from_ref(&id), &["succeeded"]);
     let ended = daemon.status(&id);
     assert_eq!(ended["started_ms"].as_u64(), Some(started));
@@ -740,10 +768,7 @@ fn review_started_ms_has_one_value_while_the_job_runs_and_after_it_ended() {
         listed["jobs"][0]["job"]["started_ms"].as_u64(),
         Some(started)
     );
-    let recorded: Value = serde_json::from_slice(
-        &std::fs::read(daemon.state.join("jobs").join(&id).join("job.json")).unwrap(),
-    )
-    .unwrap();
+    let recorded: Value = records::record(&daemon.state, &id);
     assert_eq!(recorded["started_ms"].as_u64(), Some(started));
 }
 

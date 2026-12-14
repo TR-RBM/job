@@ -9,6 +9,7 @@ Written before the command, as in `job --system status 7`.
 | Option | Meaning |
 |---|---|
 | `--system` | use the system service, as JOB_SYSTEM=1 does |
+| `--user` | use your own service, not the system service; the opposite of --system |
 
 ## Execution
 
@@ -35,6 +36,7 @@ execute a command and wait for it.
 | `--priority N` | admission priority from -1000 through 1000 |
 | `--execution-profile NAME@REV\|none` | a versioned execution profile |
 | `--class NAME@REV\|none` | a versioned scheduling class |
+| `--elevated` | run the command as root, after the PIN of your key in the TPM or your password, as /etc/job/rules.toml says |
 | `--stdin` | pass the standard input of this command to the Job and close it at its end |
 | `--on-interrupt forward\|detach\|cancel` | what the first SIGINT or SIGTERM does: pass it to the Job, leave the Job running, or cancel it |
 | `--cores N` | cores to reserve |
@@ -42,17 +44,27 @@ execute a command and wait for it.
 | `--pids N` | earlier spelling: reserve N processes and threads and limit the Job to them |
 | `--write-budget SIZE` | bytes it may write before the service stops it; not a file system quota |
 | `--disk SIZE` | earlier spelling of --write-budget |
-| `--device NAME` | an exclusive device to hold |
+| `--device NAME` | a hold no other running Job may share, such as a disk; made on first use |
 | `--net default\|none\|URL\|ns:NAME\|profile:NAME` | the host network, none, a proxy or tunnel, a configured namespace or a named profile |
 | `--net-secret-file FILE` | a private file with user:password for the proxy |
 | `--bandwidth RATE` | network rate each way, for example 5Mbit |
 | `--monitor M` | the monitor its windows belong on |
+| `--deadline +DURATION\|TIME` | stop it at this time, such as +2h or 2026-10-14T03:00:00Z, and do not start it after |
+| `--bound-to ID` | cancel it when that Job ends, such as the login session in $JOB_ID |
+| `--retries N` | start it again, up to N more times, when an attempt fails; not when it is cancelled |
+| `--after ID[,ID...]` | start only after these Jobs succeeded; if one fails, this one fails without starting |
+| `--after-any ID[,ID...]` | start only after these Jobs ended, however they ended |
+| `--as dynamic\|NAME` | run under a uid of its own that owns none of your files, or as the account NAME (root and wheel, system service) |
+| `--image IMAGE` | run inside an image's root file system; what it changes is kept apart |
+| `--fs HOST:INSIDE[:ro\|rw]` | with --image: show a host path at INSIDE, read-only unless :rw |
 | `--on USER@HOST` | run on the job service of another host over ssh |
 | `--ssh-key FILE` | the ssh key used with --on |
 | `--ssh-option KEY=VALUE` | an ssh option used with --on |
 | `--send PATH` | copy PATH to the other host before the start |
 | `--fetch PATH` | copy PATH back from the other host after the end |
 | `--confine` | let the Job write only in its own tree |
+| `--preemptible` | let a waiting Job of the same Queue with a higher priority stop it; it is then retried |
+| `--lasting` | keep the Job running until its last process ends, not only its command, as a program that forks or a launcher needs |
 | `--allow-write PATH` | also allow writing under PATH; implies --confine |
 | `--cpu-request N` | CPUs counted at admission |
 | `--memory-request SIZE` | memory counted at admission |
@@ -118,17 +130,27 @@ submit a command and print the Job ID.
 | `--pids N` | earlier spelling: reserve N processes and threads and limit the Job to them |
 | `--write-budget SIZE` | bytes it may write before the service stops it; not a file system quota |
 | `--disk SIZE` | earlier spelling of --write-budget |
-| `--device NAME` | an exclusive device to hold |
+| `--device NAME` | a hold no other running Job may share, such as a disk; made on first use |
 | `--net default\|none\|URL\|ns:NAME\|profile:NAME` | the host network, none, a proxy or tunnel, a configured namespace or a named profile |
 | `--net-secret-file FILE` | a private file with user:password for the proxy |
 | `--bandwidth RATE` | network rate each way, for example 5Mbit |
 | `--monitor M` | the monitor its windows belong on |
+| `--deadline +DURATION\|TIME` | stop it at this time, such as +2h or 2026-10-14T03:00:00Z, and do not start it after |
+| `--bound-to ID` | cancel it when that Job ends, such as the login session in $JOB_ID |
+| `--retries N` | start it again, up to N more times, when an attempt fails; not when it is cancelled |
+| `--after ID[,ID...]` | start only after these Jobs succeeded; if one fails, this one fails without starting |
+| `--after-any ID[,ID...]` | start only after these Jobs ended, however they ended |
+| `--as dynamic\|NAME` | run under a uid of its own that owns none of your files, or as the account NAME (root and wheel, system service) |
+| `--image IMAGE` | run inside an image's root file system; what it changes is kept apart |
+| `--fs HOST:INSIDE[:ro\|rw]` | with --image: show a host path at INSIDE, read-only unless :rw |
 | `--on USER@HOST` | run on the job service of another host over ssh |
 | `--ssh-key FILE` | the ssh key used with --on |
 | `--ssh-option KEY=VALUE` | an ssh option used with --on |
 | `--send PATH` | copy PATH to the other host before the start |
 | `--fetch PATH` | copy PATH back from the other host after the end |
 | `--confine` | let the Job write only in its own tree |
+| `--preemptible` | let a waiting Job of the same Queue with a higher priority stop it; it is then retried |
+| `--lasting` | keep the Job running until its last process ends, not only its command, as a program that forks or a launcher needs |
 | `--allow-write PATH` | also allow writing under PATH; implies --confine |
 | `--cpu-request N` | CPUs counted at admission |
 | `--memory-request SIZE` | memory counted at admission |
@@ -191,17 +213,27 @@ create held work without starting it.
 | `--pids N` | earlier spelling: reserve N processes and threads and limit the Job to them |
 | `--write-budget SIZE` | bytes it may write before the service stops it; not a file system quota |
 | `--disk SIZE` | earlier spelling of --write-budget |
-| `--device NAME` | an exclusive device to hold |
+| `--device NAME` | a hold no other running Job may share, such as a disk; made on first use |
 | `--net default\|none\|URL\|ns:NAME\|profile:NAME` | the host network, none, a proxy or tunnel, a configured namespace or a named profile |
 | `--net-secret-file FILE` | a private file with user:password for the proxy |
 | `--bandwidth RATE` | network rate each way, for example 5Mbit |
 | `--monitor M` | the monitor its windows belong on |
+| `--deadline +DURATION\|TIME` | stop it at this time, such as +2h or 2026-10-14T03:00:00Z, and do not start it after |
+| `--bound-to ID` | cancel it when that Job ends, such as the login session in $JOB_ID |
+| `--retries N` | start it again, up to N more times, when an attempt fails; not when it is cancelled |
+| `--after ID[,ID...]` | start only after these Jobs succeeded; if one fails, this one fails without starting |
+| `--after-any ID[,ID...]` | start only after these Jobs ended, however they ended |
+| `--as dynamic\|NAME` | run under a uid of its own that owns none of your files, or as the account NAME (root and wheel, system service) |
+| `--image IMAGE` | run inside an image's root file system; what it changes is kept apart |
+| `--fs HOST:INSIDE[:ro\|rw]` | with --image: show a host path at INSIDE, read-only unless :rw |
 | `--on USER@HOST` | run on the job service of another host over ssh |
 | `--ssh-key FILE` | the ssh key used with --on |
 | `--ssh-option KEY=VALUE` | an ssh option used with --on |
 | `--send PATH` | copy PATH to the other host before the start |
 | `--fetch PATH` | copy PATH back from the other host after the end |
 | `--confine` | let the Job write only in its own tree |
+| `--preemptible` | let a waiting Job of the same Queue with a higher priority stop it; it is then retried |
+| `--lasting` | keep the Job running until its last process ends, not only its command, as a program that forks or a launcher needs |
 | `--allow-write PATH` | also allow writing under PATH; implies --confine |
 | `--cpu-request N` | CPUs counted at admission |
 | `--memory-request SIZE` | memory counted at admission |
@@ -264,17 +296,27 @@ replace the command and environment of held or queued work.
 | `--pids N` | earlier spelling: reserve N processes and threads and limit the Job to them |
 | `--write-budget SIZE` | bytes it may write before the service stops it; not a file system quota |
 | `--disk SIZE` | earlier spelling of --write-budget |
-| `--device NAME` | an exclusive device to hold |
+| `--device NAME` | a hold no other running Job may share, such as a disk; made on first use |
 | `--net default\|none\|URL\|ns:NAME\|profile:NAME` | the host network, none, a proxy or tunnel, a configured namespace or a named profile |
 | `--net-secret-file FILE` | a private file with user:password for the proxy |
 | `--bandwidth RATE` | network rate each way, for example 5Mbit |
 | `--monitor M` | the monitor its windows belong on |
+| `--deadline +DURATION\|TIME` | stop it at this time, such as +2h or 2026-10-14T03:00:00Z, and do not start it after |
+| `--bound-to ID` | cancel it when that Job ends, such as the login session in $JOB_ID |
+| `--retries N` | start it again, up to N more times, when an attempt fails; not when it is cancelled |
+| `--after ID[,ID...]` | start only after these Jobs succeeded; if one fails, this one fails without starting |
+| `--after-any ID[,ID...]` | start only after these Jobs ended, however they ended |
+| `--as dynamic\|NAME` | run under a uid of its own that owns none of your files, or as the account NAME (root and wheel, system service) |
+| `--image IMAGE` | run inside an image's root file system; what it changes is kept apart |
+| `--fs HOST:INSIDE[:ro\|rw]` | with --image: show a host path at INSIDE, read-only unless :rw |
 | `--on USER@HOST` | run on the job service of another host over ssh |
 | `--ssh-key FILE` | the ssh key used with --on |
 | `--ssh-option KEY=VALUE` | an ssh option used with --on |
 | `--send PATH` | copy PATH to the other host before the start |
 | `--fetch PATH` | copy PATH back from the other host after the end |
 | `--confine` | let the Job write only in its own tree |
+| `--preemptible` | let a waiting Job of the same Queue with a higher priority stop it; it is then retried |
+| `--lasting` | keep the Job running until its last process ends, not only its command, as a program that forks or a launcher needs |
 | `--allow-write PATH` | also allow writing under PATH; implies --confine |
 | `--cpu-request N` | CPUs counted at admission |
 | `--memory-request SIZE` | memory counted at admission |
@@ -321,7 +363,8 @@ release held work for scheduling.
 
 | Option | Meaning |
 |---|---|
-| `--dry-run` | show what would happen and change nothing |
+| `-n, --dry-run` | show what would happen and change nothing |
+| `--guard NAME` | override the hold one guard set on this Job; audited |
 | `--json` | print the result as JSON |
 | `--format text\|json` | json prints one versioned envelope with schema_version, kind and data |
 | `-h, --help` | show this help |
@@ -351,7 +394,7 @@ start a new attempt of a completed Job.
 | `--current-env` | use the environment of this shell instead of the saved one |
 | `-q, --queue PATH` | the Queue to use |
 | `--allow-lost` | accept Jobs whose execution state is unknown |
-| `--dry-run` | show what would happen and change nothing |
+| `-n, --dry-run` | show what would happen and change nothing |
 | `--json` | print the result as JSON |
 | `--format text\|json` | json prints one versioned envelope with schema_version, kind and data |
 | `-h, --help` | show this help |
@@ -406,7 +449,7 @@ cancel a Job.
 | Option | Meaning |
 |---|---|
 | `--session NAME` | the label of the calling session |
-| `--dry-run` | show what would happen and change nothing |
+| `-n, --dry-run` | show what would happen and change nothing |
 | `--json` | print the result as JSON |
 | `--format text\|json` | json prints one versioned envelope with schema_version, kind and data |
 | `-h, --help` | show this help |
@@ -433,7 +476,7 @@ freeze the processes of a running Job.
 | Option | Meaning |
 |---|---|
 | `--timeout DURATION` | how long to wait, for example 30s |
-| `--dry-run` | show what would happen and change nothing |
+| `-n, --dry-run` | show what would happen and change nothing |
 | `--json` | print the result as JSON |
 | `--format text\|json` | json prints one versioned envelope with schema_version, kind and data |
 | `-h, --help` | show this help |
@@ -460,7 +503,7 @@ let a suspended Job run again.
 | Option | Meaning |
 |---|---|
 | `--timeout DURATION` | how long to wait, for example 30s |
-| `--dry-run` | show what would happen and change nothing |
+| `-n, --dry-run` | show what would happen and change nothing |
 | `--json` | print the result as JSON |
 | `--format text\|json` | json prints one versioned envelope with schema_version, kind and data |
 | `-h, --help` | show this help |
@@ -487,7 +530,7 @@ send a signal to the processes of a Job.
 | Option | Meaning |
 |---|---|
 | `-s, --signal SIGNAL` | the signal by name or number; TERM when absent |
-| `--dry-run` | show what would happen and change nothing |
+| `-n, --dry-run` | show what would happen and change nothing |
 | `--json` | print the result as JSON |
 | `--format text\|json` | json prints one versioned envelope with schema_version, kind and data |
 | `-h, --help` | show this help |
@@ -514,7 +557,7 @@ change resource controls of a running Job.
 | Option | Meaning |
 |---|---|
 | `--allow-oom` | allow lowering memory.max; processes may be killed |
-| `--dry-run` | show what would happen and change nothing |
+| `-n, --dry-run` | show what would happen and change nothing |
 | `--json` | print the result as JSON |
 | `--cpu-limit N\|unlimited` | CPU time limit in CPUs |
 | `--cpu-weight N` | CPU weight from 1 through 10000 |
@@ -571,12 +614,14 @@ With --format json the envelope kind is `resource_update`.
 
 change the admission priority of a waiting Job.
 
+Short form: `job prio`
+
     job reprioritize [OPTIONS] ID[-ID][,ID...]...
 
 | Option | Meaning |
 |---|---|
 | `--priority N` | admission priority from -1000 through 1000 |
-| `--dry-run` | show what would happen and change nothing |
+| `-n, --dry-run` | show what would happen and change nothing |
 | `--json` | print the result as JSON |
 | `--format text\|json` | json prints one versioned envelope with schema_version, kind and data |
 | `-h, --help` | show this help |
@@ -603,7 +648,7 @@ move a held or queued Job into another Queue.
 | Option | Meaning |
 |---|---|
 | `-q, --queue PATH` | the Queue to use |
-| `--dry-run` | show what would happen and change nothing |
+| `-n, --dry-run` | show what would happen and change nothing |
 | `--json` | print the result as JSON |
 | `--format text\|json` | json prints one versioned envelope with schema_version, kind and data |
 | `-h, --help` | show this help |
@@ -629,7 +674,7 @@ remove the record of a completed Job.
 
 | Option | Meaning |
 |---|---|
-| `--dry-run` | show what would happen and change nothing |
+| `-n, --dry-run` | show what would happen and change nothing |
 | `--allow-lost` | accept Jobs whose execution state is unknown |
 | `--json` | print the result as JSON |
 | `--format text\|json` | json prints one versioned envelope with schema_version, kind and data |
@@ -659,6 +704,7 @@ join the shared terminal of a Job started with --pty.
 | Option | Meaning |
 |---|---|
 | `--detach-key KEY\|none` | the key that, followed by d, leaves the terminal |
+| `--history` | show the lines that scrolled away and keep new ones in this terminal's own scrollback |
 | `-h, --help` | show this help |
 
 | Operand | Meaning |
@@ -671,19 +717,63 @@ join the shared terminal of a Job started with --pty.
 | N | the exit status of the Job itself; 128+S when signal S ended it |
 | 125 | usage error or service failure |
 
+### job report
+
+report the progress of this Job, or that it waits for an answer.
+
+    job report [OPTIONS]
+
+| Option | Meaning |
+|---|---|
+| `--done N` | how much is done |
+| `--total N` | how much there is in all |
+| `--unit WORD` | what is counted, such as files or bytes |
+| `--text LINE` | one line on what happens now |
+| `--clear-progress` | take the progress away |
+| `--question LINE` | the question the Job waits for an answer to |
+| `--choice LINE` | a possible answer; repeat for each |
+| `--clear-question` | say that the Job no longer waits for an answer |
+| `--paused` | say that the program paused its work and goes on when told |
+| `--resumed` | say that the program goes on with its work |
+| `--json` | print the result as JSON |
+| `-h, --help` | show this help |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | success |
+| 125 | usage error or service failure |
+
+### job mcp
+
+serve the reading commands as tools to a language model over standard input and output.
+
+    job mcp
+
+| Option | Meaning |
+|---|---|
+| `-h, --help` | show this help |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | success |
+| 125 | usage error or service failure |
+
 ## Inspection
 
 ### job list
 
 list Jobs; held, queued and running ones unless asked otherwise.
 
+Short form: `job ls`
+
     job list [OPTIONS]
 
 | Option | Meaning |
 |---|---|
-| `--all` | include completed Jobs |
+| `-a, --all` | include completed Jobs |
 | `--state STATE[,STATE...]` | only Jobs in these states |
 | `--limit N` | list at most N Jobs, the most recent ones; 200 when absent |
+| `--order memory\|cpu` | list running Jobs by memory in use or by CPU in use, largest first, and the rest after them by ID |
 | `--label KEY=VALUE` | only entries that carry this label; repeat to require several |
 | `-q, --queue PATH` | the Queue to use |
 | `--id ID[-ID][,ID...]` | only these Jobs, in every state unless --state says otherwise |
@@ -1031,6 +1121,8 @@ show the network namespaces and profiles the service configuration names.
 
 list the configured network namespaces and profiles.
 
+Short form: `job net ls`
+
     job net list [OPTIONS]
 
 | Option | Meaning |
@@ -1065,9 +1157,143 @@ show one network namespace or profile with its rules.
 
 ## Organization
 
+### job image import
+
+make an image from a root file system: one EROFS file, named by its fs-verity digest.
+
+    job image import [OPTIONS] SOURCE
+
+| Option | Meaning |
+|---|---|
+| `--name NAME` | a name that points at the image |
+| `--kernel-verity` | have the kernel check every block it reads; on btrfs this turns the file system's verity feature on for good |
+| `-h, --help` | show this help |
+
+| Operand | Meaning |
+|---|---|
+| `SOURCE` | a directory or a tar file (.tar, .tar.gz, .tar.xz) holding a root file system |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | success |
+| 125 | usage error or service failure |
+
+### job image commit
+
+make a new image from an ended Job's image and what the Job changed in it.
+
+    job image commit [OPTIONS] ID
+
+| Option | Meaning |
+|---|---|
+| `--name NAME` | a name that points at the image |
+| `--kernel-verity` | have the kernel check every block it reads; on btrfs this turns the file system's verity feature on for good |
+| `-h, --help` | show this help |
+
+| Operand | Meaning |
+|---|---|
+| `ID` | the number of a Job |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | success |
+| 125 | usage error or service failure |
+
+### job image build
+
+build an image from a recipe: each fetch and run step is a Job in the image so far, committed and cached by its base and its words.
+
+    job image build [OPTIONS]
+
+| Option | Meaning |
+|---|---|
+| `-f RECIPE` | the recipe, a TOML file with from, fetch and run |
+| `--name NAME` | a name that points at the image |
+| `-h, --help` | show this help |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | success |
+| 125 | usage error or service failure |
+
+### job image sign
+
+sign an image with a P-256 key; where trusted keys are installed, a Job starts only in an image one of them signed.
+
+    job image sign [OPTIONS] IMAGE
+
+| Option | Meaning |
+|---|---|
+| `--key FILE` | a PKCS#8 P-256 private key in PEM |
+| `-h, --help` | show this help |
+
+| Operand | Meaning |
+|---|---|
+| `IMAGE` | an image name, or at least twelve hex digits of its digest |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | success |
+| 125 | usage error or service failure |
+
+### job image list
+
+the images of your service with their digests and names.
+
+    job image list
+
+| Option | Meaning |
+|---|---|
+| `-h, --help` | show this help |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | success |
+| 125 | usage error or service failure |
+
+### job image show
+
+one image, after checking that its file still has its digest.
+
+    job image show IMAGE
+
+| Option | Meaning |
+|---|---|
+| `-h, --help` | show this help |
+
+| Operand | Meaning |
+|---|---|
+| `IMAGE` | an image name, or at least twelve hex digits of its digest |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | success |
+| 125 | usage error or service failure |
+
+### job image remove
+
+delete an image and the names that point at it.
+
+    job image remove IMAGE
+
+| Option | Meaning |
+|---|---|
+| `-h, --help` | show this help |
+
+| Operand | Meaning |
+|---|---|
+| `IMAGE` | an image name, or at least twelve hex digits of its digest |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | success |
+| 125 | usage error or service failure |
+
 ### job queue create
 
 create an object without settings of its own.
+
+Short form: `job q create`
 
     job queue create [OPTIONS] PATH
 
@@ -1077,6 +1303,8 @@ create an object without settings of its own.
 | `--json` | print the result as JSON |
 | `--label KEY=VALUE` | a label for classification; it never affects scheduling or policy |
 | `--max-running N\|unlimited` | how many of its Jobs run at once |
+| `--max-running-per-user N\|unlimited` | how many of one user's Jobs run at once |
+| `--max-waiting-per-user N\|unlimited` | how many of one user's Jobs may wait; more are refused |
 | `--parallel N\|all` | earlier spelling of --max-running |
 | `--cores N` | cores its Jobs hold together at most |
 | `--mem SIZE` | memory its Jobs hold together at most |
@@ -1144,6 +1372,8 @@ With --format json the envelope kind is `queue_create`.
 
 list the objects of this kind.
 
+Short form: `job q ls`
+
     job queue list [OPTIONS]
 
 | Option | Meaning |
@@ -1163,6 +1393,8 @@ With --format json the envelope kind is `queue_list`.
 ### job queue show
 
 show an object with its effective configuration.
+
+Short form: `job q show`
 
     job queue show [OPTIONS] PATH
 
@@ -1187,6 +1419,8 @@ With --format json the envelope kind is `queue_show`.
 
 set local defaults and constraints.
 
+Short form: `job q set`
+
     job queue set [OPTIONS] PATH
 
 | Option | Meaning |
@@ -1194,6 +1428,8 @@ set local defaults and constraints.
 | `--json` | print the result as JSON |
 | `--label KEY=VALUE` | a label for classification; it never affects scheduling or policy |
 | `--max-running N\|unlimited` | how many of its Jobs run at once |
+| `--max-running-per-user N\|unlimited` | how many of one user's Jobs run at once |
+| `--max-waiting-per-user N\|unlimited` | how many of one user's Jobs may wait; more are refused |
 | `--parallel N\|all` | earlier spelling of --max-running |
 | `--cores N` | cores its Jobs hold together at most |
 | `--mem SIZE` | memory its Jobs hold together at most |
@@ -1268,6 +1504,8 @@ With --format json the envelope kind is `queue_set`.
 
 remove local settings so that inheritance applies again.
 
+Short form: `job q unset`
+
     job queue unset [OPTIONS] PATH [KEY...]
 
 | Option | Meaning |
@@ -1291,6 +1529,8 @@ With --format json the envelope kind is `queue_unset`.
 ### job queue rename
 
 rename an object without changing its identity.
+
+Short form: `job q rename`
 
     job queue rename [OPTIONS] PATH NAME
 
@@ -1316,6 +1556,8 @@ With --format json the envelope kind is `queue_rename`.
 
 move an inactive object into another Group.
 
+Short form: `job q move`
+
     job queue move [OPTIONS] PATH
 
 | Option | Meaning |
@@ -1340,6 +1582,8 @@ With --format json the envelope kind is `queue_move`.
 
 refuse new submissions.
 
+Short form: `job q close`
+
     job queue close [OPTIONS] PATH
 
 | Option | Meaning |
@@ -1362,6 +1606,8 @@ With --format json the envelope kind is `queue_close`.
 ### job queue open
 
 accept new submissions again.
+
+Short form: `job q open`
 
     job queue open [OPTIONS] PATH
 
@@ -1386,12 +1632,14 @@ With --format json the envelope kind is `queue_open`.
 
 change resource controls of an existing subtree.
 
+Short form: `job q update`
+
     job queue update [OPTIONS] PATH
 
 | Option | Meaning |
 |---|---|
 | `--allow-oom` | allow lowering memory.max; processes may be killed |
-| `--dry-run` | show what would happen and change nothing |
+| `-n, --dry-run` | show what would happen and change nothing |
 | `--json` | print the result as JSON |
 | `--cpu-limit N\|unlimited` | CPU time limit in CPUs |
 | `--cpu-weight N` | CPU weight from 1 through 10000 |
@@ -1422,11 +1670,13 @@ With --format json the envelope kind is `queue_update`.
 
 freeze every running Job below the path.
 
+Short form: `job q suspend`
+
     job queue suspend [OPTIONS] PATH
 
 | Option | Meaning |
 |---|---|
-| `--recursive` | include everything below the path |
+| `-r, --recursive` | include everything below the path |
 | `--timeout DURATION` | how long to wait, for example 30s |
 | `--json` | print the result as JSON |
 | `--format text\|json` | json prints one versioned envelope with schema_version, kind and data |
@@ -1449,11 +1699,13 @@ With --format json the envelope kind is `queue_suspend`.
 
 let every suspended Job below the path run again.
 
+Short form: `job q continue`
+
     job queue continue [OPTIONS] PATH
 
 | Option | Meaning |
 |---|---|
-| `--recursive` | include everything below the path |
+| `-r, --recursive` | include everything below the path |
 | `--timeout DURATION` | how long to wait, for example 30s |
 | `--json` | print the result as JSON |
 | `--format text\|json` | json prints one versioned envelope with schema_version, kind and data |
@@ -1476,12 +1728,14 @@ With --format json the envelope kind is `queue_continue`.
 
 cancel every Job below the path.
 
+Short form: `job q cancel`
+
     job queue cancel [OPTIONS] PATH
 
 | Option | Meaning |
 |---|---|
-| `--recursive` | include everything below the path |
-| `--dry-run` | show what would happen and change nothing |
+| `-r, --recursive` | include everything below the path |
+| `-n, --dry-run` | show what would happen and change nothing |
 | `--json` | print the result as JSON |
 | `--format text\|json` | json prints one versioned envelope with schema_version, kind and data |
 | `-h, --help` | show this help |
@@ -1503,12 +1757,14 @@ With --format json the envelope kind is `queue_cancel`.
 
 remove an object and the records of its completed Jobs.
 
+Short form: `job q remove`
+
     job queue remove [OPTIONS] PATH
 
 | Option | Meaning |
 |---|---|
-| `--recursive` | include everything below the path |
-| `--dry-run` | show what would happen and change nothing |
+| `-r, --recursive` | include everything below the path |
+| `-n, --dry-run` | show what would happen and change nothing |
 | `--allow-lost` | accept Jobs whose execution state is unknown |
 | `--json` | print the result as JSON |
 | `--format text\|json` | json prints one versioned envelope with schema_version, kind and data |
@@ -1531,6 +1787,8 @@ With --format json the envelope kind is `queue_remove`.
 
 organize Queues; without a subcommand, show every Queue and its Jobs.
 
+Short form: `job q`
+
     job queue [NAME]
     job queue COMMAND [ARGS...]
 
@@ -1550,6 +1808,8 @@ organize Queues; without a subcommand, show every Queue and its Jobs.
 ### job queue pause
 
 hold the waiting Jobs of a Queue.
+
+Short form: `job q pause`
 
     job queue pause [OPTIONS] NAME
 
@@ -1574,6 +1834,8 @@ With --format json the envelope kind is `queue_pause`.
 
 let the waiting Jobs of a Queue start again.
 
+Short form: `job q resume`
+
     job queue resume [OPTIONS] NAME
 
 | Option | Meaning |
@@ -1597,6 +1859,8 @@ With --format json the envelope kind is `queue_resume`.
 
 create an object without settings of its own.
 
+Short form: `job g create`
+
     job group create [OPTIONS] PATH
 
 | Option | Meaning |
@@ -1605,6 +1869,8 @@ create an object without settings of its own.
 | `--json` | print the result as JSON |
 | `--label KEY=VALUE` | a label for classification; it never affects scheduling or policy |
 | `--max-running N\|unlimited` | how many of its Jobs run at once |
+| `--max-running-per-user N\|unlimited` | how many of one user's Jobs run at once |
+| `--max-waiting-per-user N\|unlimited` | how many of one user's Jobs may wait; more are refused |
 | `--parallel N\|all` | earlier spelling of --max-running |
 | `--cores N` | cores its Jobs hold together at most |
 | `--mem SIZE` | memory its Jobs hold together at most |
@@ -1672,6 +1938,8 @@ With --format json the envelope kind is `group_create`.
 
 list the objects of this kind.
 
+Short form: `job g ls`
+
     job group list [OPTIONS]
 
 | Option | Meaning |
@@ -1691,6 +1959,8 @@ With --format json the envelope kind is `group_list`.
 ### job group show
 
 show an object with its effective configuration.
+
+Short form: `job g show`
 
     job group show [OPTIONS] PATH
 
@@ -1715,6 +1985,8 @@ With --format json the envelope kind is `group_show`.
 
 set local defaults and constraints.
 
+Short form: `job g set`
+
     job group set [OPTIONS] PATH
 
 | Option | Meaning |
@@ -1722,6 +1994,8 @@ set local defaults and constraints.
 | `--json` | print the result as JSON |
 | `--label KEY=VALUE` | a label for classification; it never affects scheduling or policy |
 | `--max-running N\|unlimited` | how many of its Jobs run at once |
+| `--max-running-per-user N\|unlimited` | how many of one user's Jobs run at once |
+| `--max-waiting-per-user N\|unlimited` | how many of one user's Jobs may wait; more are refused |
 | `--parallel N\|all` | earlier spelling of --max-running |
 | `--cores N` | cores its Jobs hold together at most |
 | `--mem SIZE` | memory its Jobs hold together at most |
@@ -1789,6 +2063,8 @@ With --format json the envelope kind is `group_set`.
 
 remove local settings so that inheritance applies again.
 
+Short form: `job g unset`
+
     job group unset [OPTIONS] PATH [KEY...]
 
 | Option | Meaning |
@@ -1812,6 +2088,8 @@ With --format json the envelope kind is `group_unset`.
 ### job group rename
 
 rename an object without changing its identity.
+
+Short form: `job g rename`
 
     job group rename [OPTIONS] PATH NAME
 
@@ -1837,6 +2115,8 @@ With --format json the envelope kind is `group_rename`.
 
 move an inactive object into another Group.
 
+Short form: `job g move`
+
     job group move [OPTIONS] PATH
 
 | Option | Meaning |
@@ -1861,6 +2141,8 @@ With --format json the envelope kind is `group_move`.
 
 refuse new submissions.
 
+Short form: `job g close`
+
     job group close [OPTIONS] PATH
 
 | Option | Meaning |
@@ -1883,6 +2165,8 @@ With --format json the envelope kind is `group_close`.
 ### job group open
 
 accept new submissions again.
+
+Short form: `job g open`
 
     job group open [OPTIONS] PATH
 
@@ -1907,12 +2191,14 @@ With --format json the envelope kind is `group_open`.
 
 change resource controls of an existing subtree.
 
+Short form: `job g update`
+
     job group update [OPTIONS] PATH
 
 | Option | Meaning |
 |---|---|
 | `--allow-oom` | allow lowering memory.max; processes may be killed |
-| `--dry-run` | show what would happen and change nothing |
+| `-n, --dry-run` | show what would happen and change nothing |
 | `--json` | print the result as JSON |
 | `--cpu-limit N\|unlimited` | CPU time limit in CPUs |
 | `--cpu-weight N` | CPU weight from 1 through 10000 |
@@ -1943,11 +2229,13 @@ With --format json the envelope kind is `group_update`.
 
 freeze every running Job below the path.
 
+Short form: `job g suspend`
+
     job group suspend [OPTIONS] PATH
 
 | Option | Meaning |
 |---|---|
-| `--recursive` | include everything below the path |
+| `-r, --recursive` | include everything below the path |
 | `--timeout DURATION` | how long to wait, for example 30s |
 | `--json` | print the result as JSON |
 | `--format text\|json` | json prints one versioned envelope with schema_version, kind and data |
@@ -1970,11 +2258,13 @@ With --format json the envelope kind is `group_suspend`.
 
 let every suspended Job below the path run again.
 
+Short form: `job g continue`
+
     job group continue [OPTIONS] PATH
 
 | Option | Meaning |
 |---|---|
-| `--recursive` | include everything below the path |
+| `-r, --recursive` | include everything below the path |
 | `--timeout DURATION` | how long to wait, for example 30s |
 | `--json` | print the result as JSON |
 | `--format text\|json` | json prints one versioned envelope with schema_version, kind and data |
@@ -1997,12 +2287,14 @@ With --format json the envelope kind is `group_continue`.
 
 cancel every Job below the path.
 
+Short form: `job g cancel`
+
     job group cancel [OPTIONS] PATH
 
 | Option | Meaning |
 |---|---|
-| `--recursive` | include everything below the path |
-| `--dry-run` | show what would happen and change nothing |
+| `-r, --recursive` | include everything below the path |
+| `-n, --dry-run` | show what would happen and change nothing |
 | `--json` | print the result as JSON |
 | `--format text\|json` | json prints one versioned envelope with schema_version, kind and data |
 | `-h, --help` | show this help |
@@ -2024,12 +2316,14 @@ With --format json the envelope kind is `group_cancel`.
 
 remove an object and the records of its completed Jobs.
 
+Short form: `job g remove`
+
     job group remove [OPTIONS] PATH
 
 | Option | Meaning |
 |---|---|
-| `--recursive` | include everything below the path |
-| `--dry-run` | show what would happen and change nothing |
+| `-r, --recursive` | include everything below the path |
+| `-n, --dry-run` | show what would happen and change nothing |
 | `--allow-lost` | accept Jobs whose execution state is unknown |
 | `--json` | print the result as JSON |
 | `--format text\|json` | json prints one versioned envelope with schema_version, kind and data |
@@ -2052,6 +2346,8 @@ With --format json the envelope kind is `group_remove`.
 
 organize Groups of Groups and Queues.
 
+Short form: `job g`
+
     job group
     job group COMMAND [ARGS...]
 
@@ -2067,6 +2363,8 @@ organize Groups of Groups and Queues.
 ### job group pause
 
 hold the waiting Jobs below a Group.
+
+Short form: `job g pause`
 
     job group pause [OPTIONS] PATH
 
@@ -2090,6 +2388,8 @@ With --format json the envelope kind is `group_pause`.
 ### job group resume
 
 let the waiting Jobs below a Group start again.
+
+Short form: `job g resume`
 
     job group resume [OPTIONS] PATH
 
@@ -2133,6 +2433,8 @@ With --format json the envelope kind is `profile_list`.
 ### job profile list
 
 list every execution profile revision.
+
+Short form: `job profile ls`
 
     job profile list [OPTIONS]
 
@@ -2196,6 +2498,8 @@ With --format json the envelope kind is `class_list`.
 
 list every scheduling class revision.
 
+Short form: `job class ls`
+
     job class list [OPTIONS]
 
 | Option | Meaning |
@@ -2252,6 +2556,154 @@ check, create, show or reload the service configuration.
 | 0 | success |
 | 125 | usage error or service failure |
 
+### job config candidate
+
+list the changes staged in this management session's candidate.
+
+    job config candidate
+
+| Option | Meaning |
+|---|---|
+| `-h, --help` | show this help |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | success |
+| 125 | usage error or service failure |
+
+### job config diff
+
+show what the candidate would change, setting by setting.
+
+    job config diff
+
+| Option | Meaning |
+|---|---|
+| `-h, --help` | show this help |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | success |
+| 125 | usage error or service failure |
+
+### job config commit
+
+apply the candidate as one change of the history.
+
+    job config commit [OPTIONS]
+
+| Option | Meaning |
+|---|---|
+| `--comment TEXT` | why, kept with the change |
+| `--confirmed MINUTES` | roll the change back by itself unless config confirm follows within MINUTES |
+| `--accept WORD` | accept a consequence the check named, such as insecure, trust or weaker; once per word |
+| `-h, --help` | show this help |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | success |
+| 125 | usage error or service failure |
+
+### job config discard
+
+drop the candidate's staged changes.
+
+    job config discard
+
+| Option | Meaning |
+|---|---|
+| `-h, --help` | show this help |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | success |
+| 125 | usage error or service failure |
+
+### job config keep
+
+keep the changes this session committed with --confirmed.
+
+    job config keep
+
+| Option | Meaning |
+|---|---|
+| `-h, --help` | show this help |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | success |
+| 125 | usage error or service failure |
+
+### job config cancel
+
+roll back now the changes this session committed with --confirmed.
+
+    job config cancel
+
+| Option | Meaning |
+|---|---|
+| `-h, --help` | show this help |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | success |
+| 125 | usage error or service failure |
+
+### job change list
+
+list the committed changes, newest first.
+
+    job change list
+
+| Option | Meaning |
+|---|---|
+| `-h, --help` | show this help |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | success |
+| 125 | usage error or service failure |
+
+### job change show
+
+show one change: who, why, its lines and its diff.
+
+    job change show ID
+
+| Option | Meaning |
+|---|---|
+| `-h, --help` | show this help |
+
+| Operand | Meaning |
+|---|---|
+| `ID` | the number of a change |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | success |
+| 125 | usage error or service failure |
+
+### job change undo
+
+revert a change as a new change, which can be undone in turn, unless a later one touched the same objects.
+
+    job change undo [OPTIONS] ID
+
+| Option | Meaning |
+|---|---|
+| `--confirmed MINUTES` | roll the undo back by itself unless config confirm follows within MINUTES |
+| `--accept WORD` | pass the consequence the check names with WORD, as config commit does |
+| `-h, --help` | show this help |
+
+| Operand | Meaning |
+|---|---|
+| `ID` | the number of a change |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | success |
+| 125 | usage error or service failure |
+
 ### job config check
 
 validate a configuration file.
@@ -2265,6 +2717,55 @@ validate a configuration file.
 | Operand | Meaning |
 |---|---|
 | `FILE` | a configuration file |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | success |
+| 125 | usage error or service failure |
+
+### job config sign
+
+sign the service declarations and rules.toml under /etc/job, so that a system with the manifest key uses no other.
+
+    job config sign [OPTIONS]
+
+| Option | Meaning |
+|---|---|
+| `--key FILE` | a PKCS#8 P-256 private key in PEM |
+| `--sequence N` | the manifest's number, higher than the last one |
+| `--root DIR` | the tree to sign instead of /, such as an image being built |
+| `-h, --help` | show this help |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | success |
+| 125 | usage error or service failure |
+
+### job config confirm
+
+make the TPM keep the sequence of the signed configuration manifest, so that an older one is refused; run after a new system is confirmed.
+
+    job config confirm
+
+| Option | Meaning |
+|---|---|
+| `-h, --help` | show this help |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | success |
+| 125 | usage error or service failure |
+
+### job config verify
+
+check the signed configuration manifest and every file it covers.
+
+    job config verify [OPTIONS]
+
+| Option | Meaning |
+|---|---|
+| `--root DIR` | the tree to sign instead of /, such as an image being built |
+| `-h, --help` | show this help |
 
 | Exit status | Meaning |
 |---|---|
@@ -2315,6 +2816,37 @@ With --format json the envelope kind is `config_show`.
 reload the same profile while the service is drained.
 
     job config reload
+
+| Option | Meaning |
+|---|---|
+| `-h, --help` | show this help |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | success |
+| 125 | usage error or service failure |
+
+### job service
+
+stop the service on purpose.
+
+    job service
+    job service COMMAND [ARGS...]
+
+| Option | Meaning |
+|---|---|
+| `-h, --help` | show this help |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | success |
+| 125 | usage error or service failure |
+
+### job service stop
+
+stop the service on purpose; running Jobs go on, unwatched until a client starts the service again.
+
+    job service stop
 
 | Option | Meaning |
 |---|---|
@@ -2387,7 +2919,24 @@ migrate offline state into a new directory.
 | `--destination PATH` | the new directory to write |
 | `--backup PATH` | where the verified backup goes |
 | `--profile ordinary\|legacy` | the service profile |
-| `--dry-run` | show what would happen and change nothing |
+| `-n, --dry-run` | show what would happen and change nothing |
+| `-h, --help` | show this help |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | success |
+| 125 | usage error or service failure |
+
+### job state dump
+
+write the Job records of the state log as files into a new directory.
+
+    job state dump [OPTIONS]
+
+| Option | Meaning |
+|---|---|
+| `--source PATH` | the state directory to read |
+| `--destination PATH` | the new directory to write |
 | `-h, --help` | show this help |
 
 | Exit status | Meaning |
@@ -2422,6 +2971,7 @@ check the installation and say what is missing.
 |---|---|
 | `--json` | print the result as JSON |
 | `--system` | use the system service, as JOB_SYSTEM=1 does |
+| `--user` | use your own service, not the system service; the opposite of --system |
 | `--format text\|json` | json prints one versioned envelope with schema_version, kind and data |
 | `-h, --help` | show this help |
 
@@ -2431,6 +2981,83 @@ check the installation and say what is missing.
 | 125 | usage error or service failure |
 
 With --format json the envelope kind is `doctor`.
+
+### job mandate list
+
+list the mandates agents administer under.
+
+    job mandate list [OPTIONS]
+
+| Option | Meaning |
+|---|---|
+| `--json` | print the result as JSON |
+| `-h, --help` | show this help |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | success |
+| 125 | usage error or service failure |
+
+### job mandate show
+
+show one mandate and whether it is current.
+
+    job mandate show [OPTIONS] ID
+
+| Option | Meaning |
+|---|---|
+| `--json` | print the result as JSON |
+| `-h, --help` | show this help |
+
+| Operand | Meaning |
+|---|---|
+| `ID` | the number of a mandate |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | success |
+| 125 | usage error or service failure |
+
+### job mandate create
+
+let an agent session administer as you, within a scope.
+
+    job mandate create [OPTIONS]
+
+| Option | Meaning |
+|---|---|
+| `--session ID` | the running session Job of the agent |
+| `--scope AREAS` | all, or the areas it covers, separated by commas |
+| `--actions ACTIONS` | all, or the actions it covers; all when left out |
+| `--until DURATION` | end it after this long; it ends with the session in any case |
+| `--confirm ACTIONS` | actions that wait for your confirmation in the management portal; none when left out |
+| `--json` | print the result as JSON |
+| `-h, --help` | show this help |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | success |
+| 125 | usage error or service failure |
+
+### job mandate delete
+
+revoke a mandate at once.
+
+    job mandate delete [OPTIONS] ID
+
+| Option | Meaning |
+|---|---|
+| `--json` | print the result as JSON |
+| `-h, --help` | show this help |
+
+| Operand | Meaning |
+|---|---|
+| `ID` | the number of a mandate |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | success |
+| 125 | usage error or service failure |
 
 ### job audit
 
@@ -2444,6 +3071,10 @@ read the record of requests that changed something.
 | `--action NAME` | only records of this action |
 | `--since MS` | only records from this Unix time in milliseconds on |
 | `--json` | print the result as JSON |
+| `--verify` | check that every record continues the one before it, instead of listing them |
+| `--journal DIR` | with --verify: a copy of a journal directory, such as one fetched from another machine, instead of this service's |
+| `--head SEQ:HEX` | with --verify: the head after record SEQ, kept elsewhere, which the journal must still have |
+| `--key HEAD:KEY` | with --verify: a key the service printed at its start, which the records after HEAD must carry the tags of |
 | `--format text\|json` | json prints one versioned envelope with schema_version, kind and data |
 | `-h, --help` | show this help |
 
@@ -2494,6 +3125,374 @@ print a completion script for a shell.
 | 0 | success |
 | 125 | usage error or service failure |
 
+### job system
+
+the machine's services and its end, when job-init is process 1.
+
+    job system
+    job system COMMAND [ARGS...]
+
+| Option | Meaning |
+|---|---|
+| `-h, --help` | show this help |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | success |
+| 125 | usage error or service failure |
+
+### job system list
+
+every declared service with its state, Job, main process and how long it has been in that state.
+
+    job system list
+
+| Option | Meaning |
+|---|---|
+| `-h, --help` | show this help |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | success |
+| 125 | usage error or service failure |
+
+### job system status
+
+one service: its declaration, user and capabilities, Job, starts and last end.
+
+    job system status NAME
+
+| Option | Meaning |
+|---|---|
+| `-h, --help` | show this help |
+
+| Operand | Meaning |
+|---|---|
+| `NAME` | a service declared in /etc/job/services |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | success |
+| 125 | usage error or service failure |
+
+### job system start
+
+start a service now, once what it requires is ready.
+
+    job system start NAME
+
+| Option | Meaning |
+|---|---|
+| `-h, --help` | show this help |
+
+| Operand | Meaning |
+|---|---|
+| `NAME` | a service declared in /etc/job/services |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | success |
+| 125 | usage error or service failure |
+
+### job system stop
+
+stop a service's Job and keep it stopped until it is started again.
+
+    job system stop NAME
+
+| Option | Meaning |
+|---|---|
+| `-h, --help` | show this help |
+
+| Operand | Meaning |
+|---|---|
+| `NAME` | a service declared in /etc/job/services |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | success |
+| 125 | usage error or service failure |
+
+### job system restart
+
+stop a service's Job and start a new one.
+
+    job system restart NAME
+
+| Option | Meaning |
+|---|---|
+| `-h, --help` | show this help |
+
+| Operand | Meaning |
+|---|---|
+| `NAME` | a service declared in /etc/job/services |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | success |
+| 125 | usage error or service failure |
+
+### job system enable
+
+start a service at every boot.
+
+    job system enable NAME
+
+| Option | Meaning |
+|---|---|
+| `-h, --help` | show this help |
+
+| Operand | Meaning |
+|---|---|
+| `NAME` | a service declared in /etc/job/services |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | success |
+| 125 | usage error or service failure |
+
+### job system disable
+
+no longer start a service at boot; a running one goes on.
+
+    job system disable NAME
+
+| Option | Meaning |
+|---|---|
+| `-h, --help` | show this help |
+
+| Operand | Meaning |
+|---|---|
+| `NAME` | a service declared in /etc/job/services |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | success |
+| 125 | usage error or service failure |
+
+### job system reset
+
+clear a service's start limit and restart delay.
+
+    job system reset NAME
+
+| Option | Meaning |
+|---|---|
+| `-h, --help` | show this help |
+
+| Operand | Meaning |
+|---|---|
+| `NAME` | a service declared in /etc/job/services |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | success |
+| 125 | usage error or service failure |
+
+### job system logs
+
+the output of a service's current Job.
+
+    job system logs NAME
+
+| Option | Meaning |
+|---|---|
+| `-h, --help` | show this help |
+
+| Operand | Meaning |
+|---|---|
+| `NAME` | a service declared in /etc/job/services |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | success |
+| 125 | usage error or service failure |
+
+### job auth
+
+verify a user's password without handing it to the service; exit 0 when it is right.
+
+    job auth USER
+
+| Option | Meaning |
+|---|---|
+| `-h, --help` | show this help |
+
+| Operand | Meaning |
+|---|---|
+| `USER` | a user name in /etc/passwd |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | success |
+| 125 | usage error or service failure |
+
+### job login
+
+ask on this terminal for a user and a password and run that user's session as a Job; the program of a login service.
+
+    job login
+
+| Option | Meaning |
+|---|---|
+| `-h, --help` | show this help |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | success |
+| 125 | usage error or service failure |
+
+### job key enroll
+
+make a signing key inside the TPM, guarded by a PIN, for job run --elevated; asks for your password first.
+
+    job key enroll
+
+| Option | Meaning |
+|---|---|
+| `-h, --help` | show this help |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | success |
+| 125 | usage error or service failure |
+
+### job session start
+
+start the services declared in ~/.config/job/session/*.toml as Jobs bound to this login session ($JOB_ID).
+
+    job session start [OPTIONS]
+
+| Option | Meaning |
+|---|---|
+| `--bound-to ID` | the Job they end with, instead of $JOB_ID |
+| `-h, --help` | show this help |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | success |
+| 125 | usage error or service failure |
+
+### job passwd
+
+change a password: the current one, then the new one twice; job-auth checks and hashes it and job-broker writes /etc/shadow.
+
+    job passwd [USER]
+
+| Option | Meaning |
+|---|---|
+| `-h, --help` | show this help |
+
+| Operand | Meaning |
+|---|---|
+| `USER` | a user name in /etc/passwd; your own when left out |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | success |
+| 125 | usage error or service failure |
+
+### job key list
+
+the users with an enrolled key.
+
+    job key list
+
+| Option | Meaning |
+|---|---|
+| `-h, --help` | show this help |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | success |
+| 125 | usage error or service failure |
+
+### job key remove
+
+forget a user's enrolled key.
+
+    job key remove USER
+
+| Option | Meaning |
+|---|---|
+| `-h, --help` | show this help |
+
+| Operand | Meaning |
+|---|---|
+| `USER` | a user name in /etc/passwd |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | success |
+| 125 | usage error or service failure |
+
+### job system reboot
+
+restart the machine: running Jobs get their grace, then every process is stopped and the file systems unmounted.
+
+    job system reboot [OPTIONS]
+
+| Option | Meaning |
+|---|---|
+| `-n, --dry-run` | show what would happen and change nothing |
+| `-h, --help` | show this help |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | success |
+| 125 | usage error or service failure |
+
+### job system poweroff
+
+power the machine off: running Jobs get their grace, then every process is stopped and the file systems unmounted.
+
+    job system poweroff [OPTIONS]
+
+| Option | Meaning |
+|---|---|
+| `-n, --dry-run` | show what would happen and change nothing |
+| `-h, --help` | show this help |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | success |
+| 125 | usage error or service failure |
+
+### job system slot
+
+the system's partitions and the images built for them, run as root by the service.
+
+    job system slot [WORD...]
+
+| Option | Meaning |
+|---|---|
+| `-h, --help` | show this help |
+
+| Operand | Meaning |
+|---|---|
+| `WORD` | show, image NAME create from partition a\|b, image NAME configure add\|remove package P, image NAME build, image NAME install inactive, image NAME activate confirm MINUTES, image NAME confirm, image NAME delete, image NAME show, partition a\|b use |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | success |
+| 125 | usage error or service failure |
+
+### job system halt
+
+stop the machine without powering it off: running Jobs get their grace, then every process is stopped and the file systems unmounted.
+
+    job system halt [OPTIONS]
+
+| Option | Meaning |
+|---|---|
+| `-n, --dry-run` | show what would happen and change nothing |
+| `-h, --help` | show this help |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | success |
+| 125 | usage error or service failure |
+
 ### job help
 
 show help for job or for one command.
@@ -2502,7 +3501,7 @@ show help for job or for one command.
 
 | Option | Meaning |
 |---|---|
-| `--all` | print the long text of every part |
+| `-a, --all` | print the long text of every part |
 | `--syntax` | print the syntax reference as Markdown |
 | `-h, --help` | show this help |
 
@@ -2515,11 +3514,226 @@ show help for job or for one command.
 | 0 | success |
 | 125 | usage error or service failure |
 
+### job integration
+
+register programs that watch Jobs, and the rights they hold.
+
+    job integration [OPTIONS]
+    job integration COMMAND [ARGS...]
+
+| Option | Meaning |
+|---|---|
+| `--json` | print the result as JSON |
+| `-h, --help` | show this help |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | success |
+| 125 | usage error or service failure |
+
+### job integration list
+
+list the registered integrations.
+
+Short form: `job integration ls`
+
+    job integration list [OPTIONS]
+
+| Option | Meaning |
+|---|---|
+| `--json` | print the result as JSON |
+| `-h, --help` | show this help |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | success |
+| 125 | usage error or service failure |
+
+### job integration show
+
+show one integration with its bindings.
+
+    job integration show [OPTIONS] NAME
+
+| Option | Meaning |
+|---|---|
+| `--json` | print the result as JSON |
+| `-h, --help` | show this help |
+
+| Operand | Meaning |
+|---|---|
+| `NAME` | the name of the integration |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | success |
+| 125 | usage error or service failure |
+
+### job integration create
+
+register an integration that runs as its own user.
+
+    job integration create [OPTIONS] NAME
+
+| Option | Meaning |
+|---|---|
+| `--external` | it is started by its own service manager |
+| `--user USER` | the Unix user it runs as |
+| `--credential-file PATH` | the file the credential is written to, an absolute path |
+| `--owner USER` | give the credential file to this user; only root can |
+| `--mode MODE` | the mode of the credential file, 400 or 600; 400 unless given |
+| `--json` | print the result as JSON |
+| `-h, --help` | show this help |
+
+| Operand | Meaning |
+|---|---|
+| `NAME` | the name of the integration |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | success |
+| 125 | usage error or service failure |
+
+### job integration credential
+
+replace an integration's credential.
+
+    job integration credential [OPTIONS] NAME
+
+| Option | Meaning |
+|---|---|
+| `--rotate` | draw a new credential and write it to the file |
+| `--credential-file PATH` | the file the credential is written to, an absolute path |
+| `--owner USER` | give the credential file to this user; only root can |
+| `--mode MODE` | the mode of the credential file, 400 or 600; 400 unless given |
+| `--json` | print the result as JSON |
+| `-h, --help` | show this help |
+
+| Operand | Meaning |
+|---|---|
+| `NAME` | the name of the integration |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | success |
+| 125 | usage error or service failure |
+
+### job integration enable
+
+admit an integration's connections again.
+
+    job integration enable [OPTIONS] NAME
+
+| Option | Meaning |
+|---|---|
+| `--json` | print the result as JSON |
+| `-h, --help` | show this help |
+
+| Operand | Meaning |
+|---|---|
+| `NAME` | the name of the integration |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | success |
+| 125 | usage error or service failure |
+
+### job integration disable
+
+close an integration's connections and refuse new ones.
+
+    job integration disable [OPTIONS] NAME
+
+| Option | Meaning |
+|---|---|
+| `--json` | print the result as JSON |
+| `-h, --help` | show this help |
+
+| Operand | Meaning |
+|---|---|
+| `NAME` | the name of the integration |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | success |
+| 125 | usage error or service failure |
+
+### job integration remove
+
+remove an integration that has no bindings.
+
+    job integration remove [OPTIONS] NAME
+
+| Option | Meaning |
+|---|---|
+| `--json` | print the result as JSON |
+| `-h, --help` | show this help |
+
+| Operand | Meaning |
+|---|---|
+| `NAME` | the name of the integration |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | success |
+| 125 | usage error or service failure |
+
+### job integration bind
+
+give an integration named rights on a Queue or Group.
+
+    job integration bind [OPTIONS] NAME
+
+| Option | Meaning |
+|---|---|
+| `--scope SCOPE` | group:PATH, queue:PATH or root |
+| `--read RIGHTS` | read rights, separated by commas: lifecycle, spec, metrics, processes |
+| `--act RIGHTS` | action rights, separated by commas |
+| `--preset NAME` | a named set of rights, stored expanded |
+| `--guard POINT` | ask the integration before a Job in scope starts |
+| `--timeout DURATION` | how long a guard is given to answer, 1s to 1h; no default |
+| `--on-failure RULE` | what a guard's silence means; no default |
+| `--outstanding N` | unanswered requests at most, 16 unless given, at most 256 |
+| `--json` | print the result as JSON |
+| `-h, --help` | show this help |
+
+| Operand | Meaning |
+|---|---|
+| `NAME` | the name of the integration |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | success |
+| 125 | usage error or service failure |
+
+### job integration unbind
+
+remove one binding of an integration.
+
+    job integration unbind [OPTIONS] NAME BINDING
+
+| Option | Meaning |
+|---|---|
+| `--json` | print the result as JSON |
+| `-h, --help` | show this help |
+
+| Operand | Meaning |
+|---|---|
+| `NAME` | the name of the integration |
+| `BINDING` | the binding, such as scan/1 |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | success |
+| 125 | usage error or service failure |
+
 ## Earlier spellings
 
 ### job queue add
 
 earlier spelling of queue create.
+
+Short form: `job q add`
 
     job queue add [OPTIONS] NAME
 
@@ -2553,6 +3767,8 @@ earlier spelling of queue create.
 
 cancel every Job waiting in a Queue.
 
+Short form: `job q clear`
+
     job queue clear NAME
 
 | Option | Meaning |
@@ -2571,6 +3787,8 @@ cancel every Job waiting in a Queue.
 ### job queue rm
 
 earlier spelling of queue remove.
+
+Short form: `job q rm`
 
     job queue rm [OPTIONS] NAME
 

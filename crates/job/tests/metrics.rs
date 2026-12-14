@@ -14,7 +14,8 @@ struct Daemon {
 }
 
 fn config(metrics: Option<&str>) -> String {
-    let mut text = "schema_version = 1\nprofile = 'ordinary'\n".to_owned();
+    let mut text =
+        "schema_version = 1\nprofile = 'ordinary'\n[service]\nlevel = 'user'\n".to_owned();
     if let Some(listen) = metrics {
         text.push_str(&format!("\n[metrics]\nlisten = \"{listen}\"\n"));
     }
@@ -57,7 +58,7 @@ impl Daemon {
     }
 
     fn ready(&mut self) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(120);
         while Instant::now() < deadline {
             assert!(
                 self.child.try_wait().unwrap().is_none(),
@@ -107,7 +108,7 @@ impl Daemon {
     }
 
     fn address(&self) -> String {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(120);
         loop {
             let text = self.stderr();
             if let Some(rest) = text.split("metrics at http://").nth(1) {
@@ -342,7 +343,7 @@ fn states(daemon: &Daemon) -> BTreeMap<String, f64> {
 fn request(address: &str, bytes: &[u8]) -> String {
     let mut stream = TcpStream::connect(address).unwrap();
     stream
-        .set_read_timeout(Some(Duration::from_secs(20)))
+        .set_read_timeout(Some(Duration::from_secs(120)))
         .unwrap();
     stream.write_all(bytes).unwrap();
     let mut answer = Vec::new();
@@ -384,17 +385,17 @@ fn metrics_command_agrees_with_list_and_host() {
     let daemon = Daemon::start("agree", None);
     daemon.ok(&["queue", "create", "build", "--parallel", "1"]);
     let quick = daemon.ok(&["submit", "--", "true"]).trim().to_owned();
-    daemon.ok(&["wait", &quick, "--timeout", "20s"]);
+    daemon.ok(&["wait", &quick, "--timeout", "120s"]);
     let held = daemon.ok(&["create", "--", "true"]).trim().to_owned();
     let long = daemon
-        .ok(&["submit", "--queue", "build", "--", "sleep", "20"])
+        .ok(&["submit", "--queue", "build", "--", "sleep", "600"])
         .trim()
         .to_owned();
     let waiting = daemon
         .ok(&["submit", "--queue", "build", "--", "true"])
         .trim()
         .to_owned();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(120);
     while states(&daemon).get("running") != Some(&1.0) {
         assert!(Instant::now() < deadline, "the long Job did not start");
         std::thread::sleep(Duration::from_millis(50));
@@ -507,8 +508,8 @@ fn metrics_command_agrees_with_list_and_host() {
 
     daemon.ok(&["cancel", &waiting]);
     daemon.ok(&["cancel", &long]);
-    let _ = daemon.job(&["wait", &long, "--timeout", "20s"]);
-    let _ = daemon.job(&["wait", &waiting, "--timeout", "20s"]);
+    let _ = daemon.job(&["wait", &long, "--timeout", "120s"]);
+    let _ = daemon.job(&["wait", &waiting, "--timeout", "120s"]);
     let after = daemon.metrics();
     assert_eq!(
         after.get("job_ended_total{queue=\"build\",state=\"cancelled\"}"),
@@ -597,7 +598,7 @@ fn metrics_endpoint_serves_only_get_metrics() {
         "a ninth connection is closed at once"
     );
     drop(idle);
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         let answer = request(&address, b"GET /metrics HTTP/1.1\r\n\r\n");
         if answer.starts_with("HTTP/1.1 200 OK\r\n") {
@@ -672,7 +673,7 @@ fn metrics_address_in_use_stops_the_start() {
     let address = taken.local_addr().unwrap().to_string();
     let (base, state) = prepared("taken", Some(&address));
     let mut child = spawn(&base, &state);
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(120);
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
             break status;

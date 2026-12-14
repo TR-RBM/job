@@ -17,14 +17,16 @@ static STORE: Mutex<Store> = Mutex::new(Store {
     health: None,
 });
 
+pub type Owner = Option<Option<u32>>;
+
 struct Store {
-    lines: VecDeque<(u64, Arc<str>)>,
+    lines: VecDeque<(u64, Arc<str>, Owner)>,
     nodes: Option<HashMap<u64, String>>,
     health: Option<String>,
 }
 
 pub enum Since {
-    Lines(Vec<(u64, Arc<str>)>),
+    Lines(Vec<(u64, Arc<str>, Owner)>),
     Gone,
 }
 
@@ -35,12 +37,16 @@ fn locked() -> MutexGuard<'static, Store> {
 }
 
 fn publish(store: &mut Store, kind: &str, members: &str) {
+    published(store, kind, members, None);
+}
+
+fn published(store: &mut Store, kind: &str, members: &str, owner: Owner) {
     let seq = LAST.load(Ordering::SeqCst) + 1;
     let line = format!(
         "{{\"push\":\"{kind}\",\"seq\":{seq},\"at_ms\":{},{members}}}",
         crate::shim::now_ms()
     );
-    store.lines.push_back((seq, Arc::from(line)));
+    store.lines.push_back((seq, Arc::from(line), owner));
     while store.lines.len() > KEPT {
         store.lines.pop_front();
     }
@@ -61,7 +67,7 @@ pub fn job(row: &Row) {
     }
     let mut members = String::from("\"row\":");
     row.write(&mut members);
-    publish(&mut locked(), "job", &members);
+    published(&mut locked(), "job", &members, Some(row.owner_uid));
 }
 
 pub fn job_removed(id: u64) {
@@ -126,7 +132,7 @@ pub fn since(after: u64, most: usize) -> Since {
         return Since::Lines(Vec::new());
     }
     let store = locked();
-    let Some((first, _)) = store.lines.front() else {
+    let Some((first, _, _)) = store.lines.front() else {
         return Since::Gone;
     };
     if after + 1 < *first {

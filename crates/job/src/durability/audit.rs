@@ -44,6 +44,12 @@ pub struct Settings {
     pub keep_files: u32,
     #[serde(default = "default_rotate")]
     pub rotate_bytes: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub heartbeat_s: u64,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 impl Default for Settings {
@@ -51,6 +57,7 @@ impl Default for Settings {
         Self {
             keep_files: default_keep(),
             rotate_bytes: default_rotate(),
+            heartbeat_s: 0,
         }
     }
 }
@@ -61,9 +68,14 @@ impl Settings {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if self.keep_files == 0 || self.rotate_bytes == 0 {
+        if self.rotate_bytes == 0 {
             return Err(super::message(
-                "audit keep_files and rotate_bytes must be at least 1",
+                "audit rotate_bytes must be at least 1; keep_files 0 keeps every file",
+            ));
+        }
+        if self.heartbeat_s > 0 && self.heartbeat_s < MIN_HEARTBEAT_S {
+            return Err(super::message(
+                "audit heartbeat_s must be 0, which writes no heartbeat, or at least 10",
             ));
         }
         Ok(())
@@ -115,6 +127,136 @@ struct Journal {
     suppressed: u64,
     lines: u64,
     deferred: bool,
+    head: [u8; 32],
+    since_checkpoint: u64,
+    last_ms: u64,
+    key: [u8; 32],
+    fresh: bool,
+}
+
+const MAC_FIELD: &[u8] = b",\"mac\":\"";
+const MAC_TAIL: usize = 8 + 64 + 2;
+
+pub fn mac(key: &[u8; 32], message: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut inner_key = [0x36u8; 64];
+    let mut outer_key = [0x5cu8; 64];
+    for (at, byte) in key.iter().enumerate() {
+        inner_key[at] ^= byte;
+        outer_key[at] ^= byte;
+    }
+    let inner = Sha256::new()
+        .chain_update(inner_key)
+        .chain_update(message)
+        .finalize();
+    Sha256::new()
+        .chain_update(outer_key)
+        .chain_update(inner)
+        .finalize()
+        .into()
+}
+
+pub fn ratchet(key: &[u8; 32]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::new()
+        .chain_update(b"job audit key\0")
+        .chain_update(key)
+        .finalize()
+        .into()
+}
+
+fn sealed(mut line: Vec<u8>, key: &[u8; 32], fresh: bool) -> Vec<u8> {
+    if line.last() != Some(&b'}') {
+        return line;
+    }
+    line.pop();
+    if fresh {
+        line.extend_from_slice(b",\"epoch\":true");
+    }
+    line.push(b'}');
+    let tag = mac(key, &line);
+    line.pop();
+    line.extend_from_slice(MAC_FIELD);
+    line.extend_from_slice(hex(&tag).as_bytes());
+    line.extend_from_slice(b"\"}");
+    line
+}
+
+fn unsealed(line: &[u8]) -> Option<(Vec<u8>, [u8; 32])> {
+    if line.len() < MAC_TAIL + 1 || !line.ends_with(b"\"}") {
+        return None;
+    }
+    let start = line.len() - MAC_TAIL;
+    if &line[start..start + MAC_FIELD.len()] != MAC_FIELD {
+        return None;
+    }
+    let tag = unhex(std::str::from_utf8(&line[start + MAC_FIELD.len()..line.len() - 2]).ok()?)?;
+    let mut message = line[..start].to_vec();
+    message.push(b'}');
+    Some((message, tag))
+}
+
+fn fresh_key() -> [u8; 32] {
+    use std::io::Read;
+    let mut key = [0u8; 32];
+    if fs::File::open("/dev/urandom")
+        .and_then(|mut random| random.read_exact(&mut key))
+        .is_err()
+    {
+        use sha2::{Digest, Sha256};
+        key = Sha256::digest(format!(
+            "{:?}{}",
+            std::time::SystemTime::now(),
+            std::process::id()
+        ))
+        .into();
+    }
+    key
+}
+
+const CHECKPOINT_EVERY: u64 = 256;
+
+const MIN_HEARTBEAT_S: u64 = 10;
+
+pub fn head_after(line: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let prev = serde_json::from_slice::<Value>(line)
+        .ok()
+        .and_then(|value| value.get("prev").and_then(Value::as_str).and_then(unhex))
+        .unwrap_or([0u8; 32]);
+    let mut hasher = Sha256::new();
+    hasher.update(prev);
+    hasher.update(line);
+    hasher.finalize().into()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn unhex(text: &str) -> Option<[u8; 32]> {
+    if text.len() != 64 {
+        return None;
+    }
+    let mut bytes = [0u8; 32];
+    for (at, slot) in bytes.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(text.get(at * 2..at * 2 + 2)?, 16).ok()?;
+    }
+    Some(bytes)
+}
+
+fn chained(mut line: Vec<u8>, head: &[u8; 32]) -> Vec<u8> {
+    if line.last() == Some(&b'}') {
+        line.pop();
+        line.extend_from_slice(format!(",\"prev\":\"{}\"}}", hex(head)).as_bytes());
+    }
+    line
+}
+
+fn last_line(bytes: &[u8]) -> Option<&[u8]> {
+    bytes
+        .split(|byte| *byte == b'\n')
+        .rfind(|line| serde_json::from_slice::<Entry>(line).is_ok())
 }
 
 static GROUP: crate::pacing::Group = crate::pacing::Group::new();
@@ -205,12 +347,26 @@ impl Journal {
         sync(&directory)?;
         let (found, _) = entries(&existing);
         let mut last = found.iter().map(|entry| entry.seq).max();
+        let mut head = last_line(&existing).map(head_after);
+        let mut last_seq_seen = found.last().map(|entry| entry.seq);
         if last.is_none()
             && let Some(first) = rotated(&directory)?.last().copied()
         {
-            let (older, _) = entries(&fs::read(directory.join(format!("{first}.jsonl")))?);
+            let older_bytes = fs::read(directory.join(format!("{first}.jsonl")))?;
+            let (older, _) = entries(&older_bytes);
             last = Some(older.iter().map(|entry| entry.seq).max().unwrap_or(first));
+            head = last_line(&older_bytes).map(head_after);
+            last_seq_seen = older.last().map(|entry| entry.seq);
         }
+        if let (Some(seq), Some(head)) = (last_seq_seen, head) {
+            crate::service::log::info(&format!("job audit head seq {seq} head {}", hex(&head)));
+        }
+        let key = fresh_key();
+        crate::service::log::info(&format!(
+            "job audit key after head {} key {}",
+            hex(&head.unwrap_or([0u8; 32])),
+            hex(&key)
+        ));
         Ok(Self {
             directory,
             file,
@@ -224,6 +380,11 @@ impl Journal {
             suppressed: 0,
             lines: 0,
             deferred: false,
+            head: head.unwrap_or([0u8; 32]),
+            since_checkpoint: 0,
+            last_ms: crate::shim::now_ms(),
+            key,
+            fresh: true,
         })
     }
 
@@ -250,19 +411,33 @@ impl Journal {
     }
 
     fn write(&mut self, entry: &Entry) -> io::Result<()> {
-        let mut line = serde_json::to_vec(entry)?;
+        let mut line = sealed(
+            chained(serde_json::to_vec(entry)?, &self.head),
+            &self.key,
+            self.fresh,
+        );
         if line.len() + 1 > LINE_LIMIT {
             let mut short = entry.clone();
             short.params = json!({"truncated": true, "bytes": line.len()});
             short.result = clip(&short.result, RESULT_LIMIT / 2).0;
             short.truncated = true;
-            line = serde_json::to_vec(&short)?;
+            line = sealed(
+                chained(serde_json::to_vec(&short)?, &self.head),
+                &self.key,
+                self.fresh,
+            );
         }
+        let head = head_after(&line);
         line.push(b'\n');
         if let Err(error) = self.put(&line) {
             self.torn = true;
             return Err(error);
         }
+        self.head = head;
+        self.key = ratchet(&self.key);
+        self.fresh = false;
+        self.since_checkpoint += 1;
+        self.last_ms = self.last_ms.max(entry.at_ms);
         self.size += line.len() as u64;
         self.first_seq.get_or_insert(entry.seq);
         self.next_seq = self.next_seq.max(entry.seq + 1);
@@ -277,7 +452,10 @@ impl Journal {
         fs::rename(self.directory.join(CURRENT), self.directory.join(&closed))?;
         let mut files = rotated(&self.directory)?;
         let mut dropped = Vec::new();
-        while files.len() + 1 > self.settings.keep_files as usize && !files.is_empty() {
+        while self.settings.keep_files > 0
+            && files.len() + 1 > self.settings.keep_files as usize
+            && !files.is_empty()
+        {
             let oldest = files.remove(0);
             fs::remove_file(self.directory.join(format!("{oldest}.jsonl")))?;
             dropped.push(oldest);
@@ -327,7 +505,35 @@ impl Journal {
         let written = self.write(&entry);
         WRITABLE.store(written.is_ok(), std::sync::atomic::Ordering::Relaxed);
         written?;
+        if self.since_checkpoint >= CHECKPOINT_EVERY {
+            self.checkpoint()?;
+        }
         Ok(entry.seq)
+    }
+
+    fn checkpoint(&mut self) -> io::Result<()> {
+        let entry = Entry {
+            seq: self.next_seq,
+            at_ms: crate::shim::now_ms(),
+            action: "audit-checkpoint".to_owned(),
+            target: None,
+            peer_uid: None,
+            peer_pid: None,
+            session: None,
+            params: json!({"head_before": hex(&self.head)}),
+            result: "ok".to_owned(),
+            operation: None,
+            phase: None,
+            truncated: false,
+        };
+        self.write(&entry)?;
+        self.since_checkpoint = 0;
+        crate::service::log::info(&format!(
+            "job audit checkpoint seq {} head {}",
+            entry.seq,
+            hex(&self.head)
+        ));
+        Ok(())
     }
 
     fn limited(&mut self, entry: Entry) -> io::Result<()> {
@@ -393,6 +599,35 @@ pub fn open(store: &Store, settings: &Settings) -> io::Result<()> {
     Ok(())
 }
 
+pub fn heartbeat(now_ms: u64) {
+    let mut guard = journal();
+    let Some(journal) = guard.as_mut() else {
+        return;
+    };
+    let every_ms = journal.settings.heartbeat_s.saturating_mul(1000);
+    if every_ms == 0 || now_ms.saturating_sub(journal.last_ms) < every_ms {
+        return;
+    }
+    let entry = Entry {
+        seq: 0,
+        at_ms: now_ms,
+        action: "audit-heartbeat".to_owned(),
+        target: None,
+        peer_uid: None,
+        peer_pid: None,
+        session: None,
+        params: json!({"every_s": journal.settings.heartbeat_s}),
+        result: "ok".to_owned(),
+        operation: None,
+        phase: None,
+        truncated: false,
+    };
+    if let Err(error) = journal.append(entry, None) {
+        journal.last_ms = now_ms;
+        complain(&error);
+    }
+}
+
 pub fn configure(settings: &Settings) {
     if let Some(journal) = JOURNAL
         .lock()
@@ -435,6 +670,9 @@ fn scrub(value: &mut Value) {
             for (key, inner) in map.iter_mut() {
                 if key == "env" {
                     *inner = names(inner);
+                } else if let ("credential_sha256", Value::String(digest)) = (key.as_str(), &*inner)
+                {
+                    *inner = Value::String(format!("{}…", digest.get(..8).unwrap_or("")));
                 } else if let ("argv", Value::Array(argv)) = (key.as_str(), &*inner) {
                     *inner = command(argv);
                 } else {
@@ -656,10 +894,10 @@ fn journal() -> std::sync::MutexGuard<'static, Option<Journal>> {
 }
 
 fn complain(error: &io::Error) {
-    eprintln!(
+    crate::service::log::warning(&format!(
         "{}: {error}",
         super::message("cannot write the audit record")
-    );
+    ));
 }
 
 fn entry(pending: &Pending) -> Entry {
@@ -796,6 +1034,69 @@ fn event(action: &str, peer: Option<super::peer::Peer>, target: Option<&str>, pa
     }
 }
 
+pub fn guard_decision(
+    peer: Option<super::peer::Peer>,
+    target: &str,
+    params: Value,
+) -> io::Result<()> {
+    let target = clip(target, TARGET_LIMIT);
+    let entry = Entry {
+        seq: 0,
+        at_ms: crate::shim::now_ms(),
+        action: "guard-decision".to_owned(),
+        truncated: target.1,
+        target: Some(target.0),
+        peer_uid: peer.map(|peer| peer.uid),
+        peer_pid: peer.map(|peer| peer.pid),
+        session: None,
+        params,
+        result: "ok".to_owned(),
+        operation: None,
+        phase: None,
+    };
+    let position = {
+        let mut journal = journal();
+        let Some(journal) = journal.as_mut() else {
+            return Ok(());
+        };
+        journal.append(entry, None)?;
+        journal.lines
+    };
+    settle(position)
+}
+
+pub fn integration_read(
+    peer: Option<super::peer::Peer>,
+    action: &str,
+    target: &str,
+    params: Value,
+) -> io::Result<()> {
+    let target = clip(target, TARGET_LIMIT);
+    let entry = Entry {
+        seq: 0,
+        at_ms: crate::shim::now_ms(),
+        action: action.to_owned(),
+        truncated: target.1,
+        target: Some(target.0),
+        peer_uid: peer.map(|peer| peer.uid),
+        peer_pid: peer.map(|peer| peer.pid),
+        session: None,
+        params,
+        result: "ok".to_owned(),
+        operation: None,
+        phase: None,
+    };
+    let position = {
+        let mut journal = journal();
+        let Some(journal) = journal.as_mut() else {
+            return Ok(());
+        };
+        journal.append(entry, None)?;
+        journal.lines
+    };
+    settle(position)
+}
+
 pub fn refused(peer: Option<super::peer::Peer>, reason: &str) {
     event(
         "connection-refused",
@@ -803,6 +1104,322 @@ pub fn refused(peer: Option<super::peer::Peer>, reason: &str) {
         None,
         json!({"reason": clip(reason, RESULT_LIMIT).0}),
     );
+}
+
+pub fn preempted(victim: u64, attempt: u64, waiter: u64, priorities: (i32, i32)) {
+    let entry = Entry {
+        seq: 0,
+        at_ms: crate::shim::now_ms(),
+        action: "preempt".to_owned(),
+        target: Some(victim.to_string()),
+        peer_uid: None,
+        peer_pid: None,
+        session: None,
+        params: json!({
+            "attempt": attempt,
+            "for": waiter,
+            "priority": priorities.0,
+            "for_priority": priorities.1,
+        }),
+        result: "ok".to_owned(),
+        operation: None,
+        phase: None,
+        truncated: false,
+    };
+    if let Some(journal) = journal().as_mut()
+        && let Err(error) = journal.append(entry, None)
+    {
+        complain(&error);
+    }
+}
+
+pub fn authentication(peer: Option<super::peer::Peer>, user: &str, result: &str, reason: &str) {
+    let target = clip(user, TARGET_LIMIT);
+    let entry = Entry {
+        seq: 0,
+        at_ms: crate::shim::now_ms(),
+        action: "authenticate".to_owned(),
+        truncated: target.1,
+        target: Some(target.0),
+        peer_uid: peer.map(|peer| peer.uid),
+        peer_pid: peer.map(|peer| peer.pid),
+        session: None,
+        params: json!({"reason": clip(reason, RESULT_LIMIT).0}),
+        result: result.to_owned(),
+        operation: None,
+        phase: None,
+    };
+    if let Some(journal) = journal().as_mut()
+        && let Err(error) = journal.limited(entry)
+    {
+        complain(&error);
+    }
+}
+
+pub fn management(
+    peer: Option<super::peer::Peer>,
+    person: &str,
+    session: &str,
+    words: &[String],
+    result: &str,
+) {
+    let target = clip(person, TARGET_LIMIT);
+    let line = clip(&words.join(" "), RESULT_LIMIT);
+    let params = if line.1 {
+        json!({"words": line.0})
+    } else {
+        json!({"words": line.0, "argv": words})
+    };
+    let entry = Entry {
+        seq: 0,
+        at_ms: crate::shim::now_ms(),
+        action: "management".to_owned(),
+        truncated: target.1 || line.1,
+        target: Some(target.0),
+        peer_uid: peer.map(|peer| peer.uid),
+        peer_pid: peer.map(|peer| peer.pid),
+        session: Some(session.to_owned()),
+        params,
+        result: result.to_owned(),
+        operation: None,
+        phase: None,
+    };
+    if let Some(journal) = journal().as_mut()
+        && let Err(error) = journal.limited(entry)
+    {
+        complain(&error);
+    }
+}
+
+pub fn domain_read(
+    uid: u32,
+    person: Option<&str>,
+    session: Option<&str>,
+    words: &[String],
+    named: &[String],
+) {
+    let target = clip(person.unwrap_or(""), TARGET_LIMIT);
+    let line = clip(&words.join(" "), RESULT_LIMIT);
+    let entry = Entry {
+        seq: 0,
+        at_ms: crate::shim::now_ms(),
+        action: "domain-read".to_owned(),
+        truncated: target.1 || line.1,
+        target: Some(target.0),
+        peer_uid: Some(uid),
+        peer_pid: None,
+        session: session.map(str::to_owned),
+        params: json!({"words": line.0, "persons": named}),
+        result: "ok".to_owned(),
+        operation: None,
+        phase: None,
+    };
+    if let Some(journal) = journal().as_mut()
+        && let Err(error) = journal.limited(entry)
+    {
+        complain(&error);
+    }
+}
+
+pub fn domain_write(
+    uid: u32,
+    person: Option<&str>,
+    session: Option<&str>,
+    route: &str,
+    result: &str,
+) {
+    let target = clip(person.unwrap_or(""), TARGET_LIMIT);
+    let route = clip(route, RESULT_LIMIT);
+    let entry = Entry {
+        seq: 0,
+        at_ms: crate::shim::now_ms(),
+        action: "domain-write".to_owned(),
+        truncated: target.1 || route.1,
+        target: Some(target.0),
+        peer_uid: Some(uid),
+        peer_pid: None,
+        session: session.map(str::to_owned),
+        params: json!({"route": route.0}),
+        result: result.to_owned(),
+        operation: None,
+        phase: None,
+    };
+    if let Some(journal) = journal().as_mut()
+        && let Err(error) = journal.limited(entry)
+    {
+        complain(&error);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Recalled {
+    pub seq: u64,
+    pub at_ms: u64,
+    pub words: Vec<String>,
+    pub result: String,
+    pub exit_status: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Recall {
+    pub lines: Vec<Recalled>,
+    pub more: bool,
+    pub cursor: Option<u64>,
+}
+
+pub const RECALL_FILES: usize = 8;
+pub const RECALL_BYTES: u64 = 64 << 20;
+
+const CHANNEL_RECORDS: [&str; 3] = ["claim", "end", "lock"];
+
+fn recalled(entry: Entry, person: &str) -> Option<Recalled> {
+    if entry.action != "management"
+        || entry.truncated
+        || entry.target.as_deref() != Some(person)
+        || entry.result == "asked"
+        || entry.result == "view"
+    {
+        return None;
+    }
+    let words: Vec<String> = match entry.params.get("argv").and_then(Value::as_array) {
+        Some(argv) => argv
+            .iter()
+            .map(|word| word.as_str().map(str::to_owned))
+            .collect::<Option<_>>()?,
+        None => entry
+            .params
+            .get("words")?
+            .as_str()?
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect(),
+    };
+    if words.is_empty() || CHANNEL_RECORDS.iter().any(|record| words == [*record]) {
+        return None;
+    }
+    let exit_status = entry
+        .result
+        .strip_prefix("exit ")
+        .and_then(|status| status.parse::<i64>().ok());
+    Some(Recalled {
+        seq: entry.seq,
+        at_ms: entry.at_ms,
+        words,
+        result: entry.result,
+        exit_status,
+    })
+}
+
+fn tail(path: &Path, room: u64) -> io::Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = File::open(path)?;
+    let size = file.metadata()?.len();
+    if size <= room {
+        let mut bytes = Vec::with_capacity(size as usize);
+        file.read_to_end(&mut bytes)?;
+        return Ok(bytes);
+    }
+    file.seek(SeekFrom::Start(size - room))?;
+    let mut bytes = Vec::with_capacity(room as usize);
+    file.take(room).read_to_end(&mut bytes)?;
+    let start = bytes
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .map_or(bytes.len(), |at| at + 1);
+    Ok(bytes.split_off(start))
+}
+
+pub fn recall_in(
+    directory: &Path,
+    person: &str,
+    contains: Option<&str>,
+    before: Option<u64>,
+    limit: usize,
+) -> io::Result<Recall> {
+    let mut files = vec![(None, directory.join(CURRENT))];
+    files.extend(
+        rotated(directory)?
+            .into_iter()
+            .rev()
+            .filter(|first| before.is_none_or(|before| *first < before))
+            .map(|first| (Some(first), directory.join(format!("{first}.jsonl")))),
+    );
+    let mut found: Vec<Recalled> = Vec::new();
+    let mut read = 0u64;
+    let mut scanned = 0usize;
+    let mut lowest: Option<u64> = None;
+    for (first, path) in files {
+        let size = match fs::metadata(&path) {
+            Ok(metadata) => metadata.len(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if scanned > 0 && (scanned == RECALL_FILES || read + size > RECALL_BYTES) {
+            let cursor = lowest.filter(|lowest| before.is_none_or(|before| *lowest < before));
+            return Ok(Recall {
+                lines: found,
+                more: cursor.is_some(),
+                cursor,
+            });
+        }
+        let bytes = match tail(&path, RECALL_BYTES) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        let whole = bytes.len() as u64 >= size;
+        read += size.min(RECALL_BYTES);
+        scanned += 1;
+        let entries = entries(&bytes).0;
+        let oldest = match first {
+            Some(first) if whole => Some(first),
+            _ => entries.first().map(|entry| entry.seq),
+        };
+        if let Some(oldest) = oldest {
+            lowest = Some(lowest.map_or(oldest, |lowest: u64| lowest.min(oldest)));
+        }
+        for entry in entries.into_iter().rev() {
+            if before.is_some_and(|before| entry.seq >= before) {
+                continue;
+            }
+            let Some(line) = recalled(entry, person) else {
+                continue;
+            };
+            if contains.is_some_and(|text| !line.words.join(" ").contains(text)) {
+                continue;
+            }
+            if found.last().is_some_and(|newer| newer.words == line.words) {
+                continue;
+            }
+            if found.len() == limit {
+                let cursor = found.last().map(|last| last.seq);
+                return Ok(Recall {
+                    lines: found,
+                    more: true,
+                    cursor,
+                });
+            }
+            found.push(line);
+        }
+    }
+    Ok(Recall {
+        lines: found,
+        more: false,
+        cursor: None,
+    })
+}
+
+pub fn recall(
+    person: &str,
+    contains: Option<&str>,
+    before: Option<u64>,
+    limit: usize,
+) -> io::Result<Recall> {
+    let directory = journal()
+        .as_ref()
+        .map(|journal| journal.directory.clone())
+        .ok_or_else(|| io::Error::other(super::message("the audit journal is not open")))?;
+    recall_in(&directory, person, contains, before, limit)
 }
 
 pub fn unreadable(line: &[u8]) {
@@ -849,6 +1466,140 @@ pub fn validate(store: &Store) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Verified {
+    pub chained: u64,
+    pub before_chain: u64,
+    pub unreadable: u64,
+    pub first_seq: Option<u64>,
+    pub last_seq: Option<u64>,
+    pub head: String,
+    pub heads: std::collections::BTreeMap<u64, Vec<String>>,
+    pub authenticated: u64,
+    pub unauthenticated: u64,
+}
+
+pub type Key = ([u8; 32], [u8; 32]);
+
+pub fn key_text(text: &str) -> Option<Key> {
+    let (head, key) = text.split_once(':')?;
+    Some((unhex(head)?, unhex(key)?))
+}
+
+pub fn verify_lines(files: &[(String, Vec<u8>)], keys: &[Key]) -> Result<Verified, String> {
+    let mut verified = Verified {
+        chained: 0,
+        before_chain: 0,
+        unreadable: 0,
+        first_seq: None,
+        last_seq: None,
+        head: hex(&[0u8; 32]),
+        heads: std::collections::BTreeMap::new(),
+        authenticated: 0,
+        unauthenticated: 0,
+    };
+    let mut previous: Option<[u8; 32]> = None;
+    let mut current: Option<[u8; 32]> = None;
+    for (name, bytes) in files {
+        for (number, line) in bytes.split(|byte| *byte == b'\n').enumerate() {
+            if line.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            let Ok(value) = serde_json::from_slice::<Value>(line) else {
+                verified.unreadable += 1;
+                continue;
+            };
+            let Ok(entry) = serde_json::from_value::<Entry>(value.clone()) else {
+                verified.unreadable += 1;
+                continue;
+            };
+            match value.get("prev").and_then(Value::as_str) {
+                Some(prev) => {
+                    if let Some(expected) = previous
+                        && unhex(prev) != Some(expected)
+                    {
+                        return Err(format!(
+                            "the journal was changed at seq {} ({name}, line {}): it does not continue the line before it",
+                            entry.seq,
+                            number + 1
+                        ));
+                    }
+                    verified.chained += 1;
+                }
+                None if verified.chained > 0 => {
+                    return Err(format!(
+                        "the journal was changed at seq {} ({name}, line {}): a line without its link follows linked lines",
+                        entry.seq,
+                        number + 1
+                    ));
+                }
+                None => verified.before_chain += 1,
+            }
+            if value.get("epoch") == Some(&Value::Bool(true)) {
+                let prev = value.get("prev").and_then(Value::as_str).and_then(unhex);
+                current = keys
+                    .iter()
+                    .find(|(head, _)| Some(*head) == prev)
+                    .map(|(_, key)| *key);
+            }
+            if let Some((message, tag)) = unsealed(line) {
+                match current {
+                    Some(key) if mac(&key, &message) == tag => {
+                        verified.authenticated += 1;
+                        current = Some(ratchet(&key));
+                    }
+                    Some(_) => {
+                        return Err(format!(
+                            "the journal was changed at seq {} ({name}, line {}): it does not carry the tag of its key",
+                            entry.seq,
+                            number + 1
+                        ));
+                    }
+                    None => verified.unauthenticated += 1,
+                }
+            }
+            let head = head_after(line);
+            previous = Some(head);
+            verified.first_seq.get_or_insert(entry.seq);
+            verified.last_seq = Some(entry.seq);
+            verified.head = hex(&head);
+            verified
+                .heads
+                .entry(entry.seq)
+                .or_default()
+                .push(hex(&head));
+        }
+    }
+    Ok(verified)
+}
+
+pub fn verify(store: &Store, keys: &[Key]) -> Result<Verified, String> {
+    verify_directory(&directory(store), keys)
+}
+
+pub fn verify_directory(directory: &Path, keys: &[Key]) -> Result<Verified, String> {
+    let mut paths: Vec<PathBuf> = rotated(directory)
+        .map_err(|error| format!("{}: {error}", directory.display()))?
+        .into_iter()
+        .map(|first| directory.join(format!("{first}.jsonl")))
+        .collect();
+    paths.push(directory.join(CURRENT));
+    let mut files = Vec::new();
+    for path in paths {
+        match fs::read(&path) {
+            Ok(bytes) => files.push((
+                path.file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                bytes,
+            )),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("{}: {error}", path.display())),
+        }
+    }
+    verify_lines(&files, keys)
 }
 
 pub struct Filter {
@@ -916,4 +1667,389 @@ fn paired(found: Vec<Entry>, filter: &Filter) -> Vec<Entry> {
         .collect();
     shown.sort_by_key(|entry| entry.seq);
     shown
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(seq: u64) -> Entry {
+        Entry {
+            seq,
+            at_ms: seq,
+            action: "cancel".to_owned(),
+            target: Some(seq.to_string()),
+            peer_uid: Some(1000),
+            peer_pid: None,
+            session: None,
+            params: json!({}),
+            result: "ok".to_owned(),
+            operation: None,
+            phase: None,
+            truncated: false,
+        }
+    }
+
+    fn journal(count: u64) -> Vec<Vec<u8>> {
+        let mut head = [0u8; 32];
+        (1..=count)
+            .map(|seq| {
+                let line = chained(serde_json::to_vec(&entry(seq)).unwrap(), &head);
+                head = head_after(&line);
+                line
+            })
+            .collect()
+    }
+
+    fn file(lines: &[Vec<u8>]) -> Vec<(String, Vec<u8>)> {
+        vec![("current.jsonl".to_owned(), lines.join(&b'\n'))]
+    }
+
+    fn sealed_journal(count: u64, key: [u8; 32], change: Option<u64>) -> Vec<Vec<u8>> {
+        let mut head = [0u8; 32];
+        let mut key = key;
+        (1..=count)
+            .map(|seq| {
+                let mut written = entry(seq);
+                if change == Some(seq) {
+                    written.result = "refused".to_owned();
+                }
+                let line = sealed(
+                    chained(serde_json::to_vec(&written).unwrap(), &head),
+                    &key,
+                    seq == 1,
+                );
+                head = head_after(&line);
+                key = ratchet(&key);
+                line
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_tag_and_the_ratchet_match_python_hmac() {
+        let key: [u8; 32] = std::array::from_fn(|at| at as u8);
+        assert_eq!(
+            hex(&mac(&key, b"job audit")),
+            "5371d86c526225e7981a6451fb4d2d4a7abb2778a40a67fad624670869c718fb"
+        );
+        assert_eq!(
+            hex(&ratchet(&key)),
+            "8d12caf3a181bd6afcabd9572b535c3d122026e09b627cbc00eff88f58482ca5"
+        );
+    }
+
+    #[test]
+    fn records_carry_the_tags_of_the_given_key() {
+        let key = [7u8; 32];
+        let verified =
+            verify_lines(&file(&sealed_journal(5, key, None)), &[([0u8; 32], key)]).unwrap();
+        assert_eq!(verified.authenticated, 5);
+        let unknown = verify_lines(&file(&sealed_journal(5, key, None)), &[]).unwrap();
+        assert_eq!((unknown.authenticated, unknown.unauthenticated), (0, 5));
+    }
+
+    #[test]
+    fn a_journal_rewritten_without_the_key_fails_its_tags() {
+        let key = [7u8; 32];
+        let forged = sealed_journal(5, [9u8; 32], Some(3));
+        let broken = verify_lines(&file(&forged), &[([0u8; 32], key)]).unwrap_err();
+        assert!(
+            broken.contains("seq 1") && broken.contains("tag"),
+            "{broken}"
+        );
+    }
+
+    #[test]
+    fn an_untouched_journal_is_linked_from_end_to_end() {
+        let verified = verify_lines(&file(&journal(5)), &[]).unwrap();
+        assert_eq!(verified.chained, 5);
+        assert_eq!((verified.first_seq, verified.last_seq), (Some(1), Some(5)));
+    }
+
+    #[test]
+    fn a_changed_line_breaks_the_link_to_the_next() {
+        let mut lines = journal(5);
+        lines[2] = String::from_utf8(lines[2].clone())
+            .unwrap()
+            .replace("\"ok\"", "\"refused\"")
+            .into_bytes();
+        let broken = verify_lines(&file(&lines), &[]).unwrap_err();
+        assert!(broken.contains("seq 4"), "{broken}");
+    }
+
+    #[test]
+    fn a_removed_line_breaks_the_link() {
+        let mut lines = journal(5);
+        lines.remove(1);
+        assert!(
+            verify_lines(&file(&lines), &[])
+                .unwrap_err()
+                .contains("seq 3")
+        );
+    }
+
+    #[test]
+    fn rewriting_every_later_line_changes_the_head() {
+        let original = verify_lines(&file(&journal(5)), &[]).unwrap();
+        let mut head = [0u8; 32];
+        let forged: Vec<Vec<u8>> = (1..=5)
+            .map(|seq| {
+                let mut changed = entry(seq);
+                if seq == 2 {
+                    changed.result = "refused".to_owned();
+                }
+                let line = chained(serde_json::to_vec(&changed).unwrap(), &head);
+                head = head_after(&line);
+                line
+            })
+            .collect();
+        let rewritten = verify_lines(&file(&forged), &[]).unwrap();
+        assert_ne!(rewritten.head, original.head);
+    }
+
+    #[test]
+    fn lines_from_before_the_chain_are_counted_apart() {
+        let mut lines = vec![serde_json::to_vec(&entry(1)).unwrap()];
+        let mut head = head_after(&lines[0]);
+        for seq in 2..=3 {
+            let line = chained(serde_json::to_vec(&entry(seq)).unwrap(), &head);
+            head = head_after(&line);
+            lines.push(line);
+        }
+        let verified = verify_lines(&file(&lines), &[]).unwrap();
+        assert_eq!((verified.before_chain, verified.chained), (1, 2));
+    }
+
+    #[test]
+    fn a_head_kept_before_the_end_of_a_request_still_matches_after_it() {
+        let mut lines = journal(3);
+        let kept = verify_lines(&file(&lines), &[]).unwrap();
+        let mut end = entry(3);
+        end.phase = Some(END.to_owned());
+        let head = head_after(lines.last().unwrap());
+        lines.push(chained(serde_json::to_vec(&end).unwrap(), &head));
+        let later = verify_lines(&file(&lines), &[]).unwrap();
+        assert!(later.heads[&3].contains(&kept.head));
+        assert_ne!(later.head, kept.head);
+    }
+
+    #[test]
+    fn a_heartbeat_shorter_than_ten_seconds_is_refused() {
+        let every = |heartbeat_s| Settings {
+            heartbeat_s,
+            ..Settings::default()
+        };
+        assert!(every(0).validate().is_ok());
+        assert!(every(9).validate().is_err());
+        assert!(every(10).validate().is_ok());
+    }
+
+    #[test]
+    fn a_line_cut_short_is_skipped() {
+        let mut lines = journal(3);
+        lines.insert(2, b"{\"seq\":9,\"at_".to_vec());
+        let verified = verify_lines(&file(&lines), &[]).unwrap();
+        assert_eq!((verified.chained, verified.unreadable), (3, 1));
+    }
+}
+
+#[cfg(test)]
+mod keeping_tests {
+    use super::*;
+
+    #[test]
+    fn keeping_every_file_is_a_valid_setting_and_no_rotation_size_is_not() {
+        let all = Settings {
+            keep_files: 0,
+            rotate_bytes: 1024,
+            heartbeat_s: 0,
+        };
+        assert!(all.validate().is_ok());
+        let none = Settings {
+            keep_files: 8,
+            rotate_bytes: 0,
+            heartbeat_s: 0,
+        };
+        assert!(none.validate().is_err());
+    }
+}
+
+#[cfg(test)]
+mod recall_tests {
+    use super::*;
+
+    fn line(seq: u64, person: &str, words: &[&str], result: &str) -> String {
+        let words: Vec<String> = words.iter().map(|word| word.to_string()).collect();
+        serde_json::to_string(&Entry {
+            seq,
+            at_ms: 1_000 + seq,
+            action: "management".to_owned(),
+            target: Some(person.to_owned()),
+            peer_uid: Some(1001),
+            peer_pid: Some(77),
+            session: Some(format!("console:{person}:9")),
+            params: json!({"words": words.join(" "), "argv": words}),
+            result: result.to_owned(),
+            operation: None,
+            phase: None,
+            truncated: false,
+        })
+        .unwrap()
+    }
+
+    fn written(name: &str, files: &[(&str, Vec<String>)]) -> PathBuf {
+        let directory =
+            std::env::temp_dir().join(format!("job-recall-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).unwrap();
+        for (file, lines) in files {
+            fs::write(directory.join(file), lines.join("\n") + "\n").unwrap();
+        }
+        directory
+    }
+
+    fn words(found: &[Recalled]) -> Vec<String> {
+        found.iter().map(|line| line.words.join(" ")).collect()
+    }
+
+    #[test]
+    fn the_persons_own_lines_come_back_newest_first_across_rotated_files() {
+        let directory = written(
+            "order",
+            &[
+                (
+                    "1.jsonl",
+                    vec![
+                        line(1, "tim", &["queue", "builds", "show"], "asked"),
+                        line(2, "tim", &["queue", "builds", "show"], "exit 0"),
+                    ],
+                ),
+                (
+                    "current.jsonl",
+                    vec![
+                        line(3, "ann", &["host", "show"], "exit 0"),
+                        line(4, "tim", &["change", "7", "undo"], "exit 1"),
+                        line(5, "tim", &["claim"], "granted"),
+                    ],
+                ),
+            ],
+        );
+        let recall = recall_in(&directory, "tim", None, None, 50).unwrap();
+        let found = recall.lines;
+        assert_eq!(words(&found), ["change 7 undo", "queue builds show"]);
+        assert_eq!(found[0].exit_status, Some(1));
+        assert!(!recall.more);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_cursor_a_limit_and_a_text_page_through_the_lines() {
+        let directory = written(
+            "paging",
+            &[(
+                "current.jsonl",
+                (1..=6)
+                    .map(|seq| line(seq, "tim", &["queue", &format!("q{seq}"), "show"], "exit 0"))
+                    .collect(),
+            )],
+        );
+        let first = recall_in(&directory, "tim", None, None, 2).unwrap();
+        assert_eq!(words(&first.lines), ["queue q6 show", "queue q5 show"]);
+        assert!(first.more);
+        assert_eq!(first.cursor, Some(first.lines[1].seq));
+        let next = recall_in(&directory, "tim", None, first.cursor, 2).unwrap();
+        assert_eq!(words(&next.lines), ["queue q4 show", "queue q3 show"]);
+        let matching = recall_in(&directory, "tim", Some("q2"), None, 50).unwrap();
+        assert_eq!(words(&matching.lines), ["queue q2 show"]);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_word_with_a_space_comes_back_as_one_word_and_a_repeat_once() {
+        let directory = written(
+            "words",
+            &[(
+                "current.jsonl",
+                vec![
+                    line(
+                        1,
+                        "tim",
+                        &["configuration", "commit", "comment", "two words"],
+                        "exit 0",
+                    ),
+                    line(2, "tim", &["job", "9", "output", "follow"], "gone"),
+                    line(3, "tim", &["host", "show"], "refused"),
+                    line(4, "tim", &["host", "show"], "refused"),
+                ],
+            )],
+        );
+        let found = recall_in(&directory, "tim", None, None, 50).unwrap().lines;
+        assert_eq!(found.len(), 3);
+        assert_eq!(
+            (found[0].result.as_str(), found[0].exit_status),
+            ("refused", None)
+        );
+        assert_eq!(
+            (found[1].result.as_str(), found[1].exit_status),
+            ("gone", None)
+        );
+        assert_eq!(found[2].words[3], "two words");
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_scan_stops_at_its_bound_of_files_and_says_where_to_go_on() {
+        let mut files: Vec<(String, Vec<String>)> = (0..12u64)
+            .map(|n| {
+                let seq = 1 + n * 2;
+                (
+                    format!("{seq}.jsonl"),
+                    vec![
+                        line(seq, "ann", &["host", "show"], "exit 0"),
+                        line(seq + 1, "ann", &["host", "show"], "exit 0"),
+                    ],
+                )
+            })
+            .collect();
+        files.push((
+            "current.jsonl".to_owned(),
+            vec![line(30, "tim", &["queue", "q1", "show"], "exit 0")],
+        ));
+        let named: Vec<(&str, Vec<String>)> = files
+            .iter()
+            .map(|(name, lines)| (name.as_str(), lines.clone()))
+            .collect();
+        let directory = written("bound", &named);
+        let first = recall_in(&directory, "tim", Some("nothing"), None, 50).unwrap();
+        assert!(first.lines.is_empty());
+        assert!(first.more);
+        let cursor = first.cursor.unwrap();
+        assert_eq!(cursor, 11);
+        let next = recall_in(&directory, "tim", Some("nothing"), Some(cursor), 50).unwrap();
+        assert!(!next.more, "{next:?}");
+        assert!(next.cursor.is_none());
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn the_channels_own_records_of_a_claim_a_lock_and_an_end_are_not_recalled() {
+        let directory = written(
+            "channel",
+            &[(
+                "current.jsonl",
+                vec![
+                    line(1, "tim", &["claim"], "granted"),
+                    line(2, "tim", &["host", "show"], "exit 0"),
+                    line(3, "tim", &["lock"], "locked"),
+                    line(4, "tim", &["lock"], "not unlocked"),
+                    line(5, "tim", &["lock"], "unlocked"),
+                    line(6, "tim", &["end"], "closed"),
+                ],
+            )],
+        );
+        let recall = recall_in(&directory, "tim", None, None, 50).unwrap();
+        assert_eq!(words(&recall.lines), ["host show"]);
+        let _ = fs::remove_dir_all(&directory);
+    }
 }

@@ -268,12 +268,7 @@ const CATALOGUE: &[(&str, &str)] = &[
 ];
 
 pub fn message(english: &str, values: &[(&str, String)]) -> String {
-    let locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
-        .iter()
-        .filter_map(|name| std::env::var(name).ok())
-        .find(|v| !v.is_empty())
-        .unwrap_or_default();
-    let template = if locale.starts_with("de") {
+    let template = if crate::reader::german() {
         CATALOGUE
             .iter()
             .find(|(key, _)| *key == english)

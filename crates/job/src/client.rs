@@ -8,8 +8,18 @@ const PING_TIMEOUT_S: u64 = 2;
 
 pub fn call(socket: &Path, request: &Request) -> io::Result<Response> {
     crate::commands::output::contacted();
-    let versioned = crate::durability::negotiation::envelope(request);
     let mut stream = UnixStream::connect(socket)?;
+    send(&mut stream, request)?;
+    receive(stream)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "the service closed the connection without an answer",
+        )
+    })
+}
+
+fn send(stream: &mut UnixStream, request: &Request) -> io::Result<()> {
+    let versioned = crate::durability::negotiation::envelope(request);
     if matches!(request, Request::Ping) {
         stream.set_read_timeout(Some(std::time::Duration::from_secs(PING_TIMEOUT_S)))?;
     }
@@ -21,12 +31,132 @@ pub fn call(socket: &Path, request: &Request) -> io::Result<Response> {
     }
     let mut bytes = serde_json::to_vec(&versioned)?;
     bytes.push(b'\n');
-    stream.write_all(&bytes)?;
+    stream.write_all(&bytes)
+}
+
+fn receive(stream: UnixStream) -> io::Result<Option<Response>> {
     let mut line = String::new();
-    BufReader::new(stream).read_line(&mut line)?;
+    match BufReader::new(stream).read_line(&mut line) {
+        Ok(0) => return Ok(None),
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::ConnectionReset => return Ok(None),
+        Err(error) => return Err(error),
+    }
     serde_json::from_str(&line)
         .map(crate::durability::negotiation::understood)
+        .map(Some)
         .map_err(io::Error::other)
+}
+
+const ATTEMPTS: usize = 5;
+
+pub fn reads_only(request: &Request) -> bool {
+    match request {
+        Request::Ping
+        | Request::Host
+        | Request::Status { .. }
+        | Request::Wait { .. }
+        | Request::Queue
+        | Request::Explain { .. }
+        | Request::Attempts { .. }
+        | Request::Pressure { .. }
+        | Request::PressureControl
+        | Request::Output { .. }
+        | Request::LogQuery { .. }
+        | Request::Attach { .. }
+        | Request::Config { reload: false } => true,
+        Request::ResourceUpdateStatus { abandon, .. } => !abandon,
+        Request::Object { operation, .. } => matches!(
+            operation,
+            crate::objects::Operation::List | crate::objects::Operation::Show { .. }
+        ),
+        Request::Extended { call } => call.read_only(),
+        Request::Versioned { request, .. } => reads_only(request),
+        _ => false,
+    }
+}
+
+fn keyed(request: &mut Request) -> bool {
+    match request {
+        Request::Submit {
+            idempotency_key, ..
+        }
+        | Request::Create {
+            idempotency_key, ..
+        } => {
+            if idempotency_key.is_none() {
+                *idempotency_key = Some(automatic_key());
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+pub const AUTOMATIC_KEY: &str = "auto:";
+
+fn automatic_key() -> String {
+    let mut bytes = [0u8; 16];
+    let read = unsafe { libc::getrandom(bytes.as_mut_ptr().cast(), bytes.len(), 0) };
+    if read != bytes.len() as isize {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        bytes[..16].copy_from_slice(&(now ^ u128::from(std::process::id())).to_le_bytes());
+    }
+    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("{AUTOMATIC_KEY}{hex}")
+}
+
+pub fn request(socket: &Path, request: &Request) -> Result<Response, String> {
+    crate::commands::output::contacted();
+    let mut request = request.clone();
+    let on_demand = matches!(
+        crate::ondemand::reach(),
+        crate::ondemand::Reach::OnDemand(_)
+    );
+    let keyed = if on_demand {
+        keyed(&mut request)
+    } else {
+        matches!(
+            &request,
+            Request::Submit {
+                idempotency_key: Some(_),
+                ..
+            } | Request::Create {
+                idempotency_key: Some(_),
+                ..
+            }
+        )
+    };
+    let repeatable = keyed || reads_only(&request);
+    for _ in 0..ATTEMPTS {
+        let (mut stream, started) = crate::ondemand::connect(socket)?;
+        let sent = send(&mut stream, &request);
+        if let Some(started) = started {
+            started.confirm()?;
+        }
+        let answer = match sent {
+            Ok(()) => receive(stream).map_err(|error| error.to_string())?,
+            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => None,
+            Err(error) if error.kind() == io::ErrorKind::ConnectionReset => None,
+            Err(error) => return Err(error.to_string()),
+        };
+        if let Some(response) = answer {
+            return Ok(response);
+        }
+        if !repeatable {
+            return Err(crate::ondemand::message(
+                "the service ended before it answered; the request may have been carried out, so it is not repeated; look at the state before asking again",
+                &[],
+            ));
+        }
+    }
+    Err(crate::ondemand::message(
+        "the service closed {count} connections in a row without an answer; nothing was repeated beyond that",
+        &[("count", ATTEMPTS.to_string())],
+    ))
 }
 
 pub fn argv_of(words: &[String]) -> Vec<String> {

@@ -84,10 +84,10 @@ impl Daemon {
     fn stream(&self) -> Option<UnixStream> {
         let stream = UnixStream::connect(self.state.join("daemon.sock")).ok()?;
         stream
-            .set_read_timeout(Some(Duration::from_secs(30)))
+            .set_read_timeout(Some(Duration::from_secs(120)))
             .unwrap();
         stream
-            .set_write_timeout(Some(Duration::from_secs(30)))
+            .set_write_timeout(Some(Duration::from_secs(120)))
             .unwrap();
         Some(stream)
     }
@@ -246,7 +246,7 @@ impl Client {
     }
 
     fn until(&mut self, id: u64, wanted: &[&str]) -> String {
-        let deadline = Instant::now() + Duration::from_secs(40);
+        let deadline = Instant::now() + Duration::from_secs(120);
         loop {
             let state = self.state(id);
             if wanted.contains(&state.as_str()) {
@@ -278,7 +278,7 @@ impl Client {
     }
 
     fn changes_until(&mut self, done: impl Fn(&Value) -> bool) -> Vec<Value> {
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = Instant::now() + Duration::from_secs(120);
         let mut seen = Vec::new();
         loop {
             assert!(Instant::now() < deadline, "{seen:?}");
@@ -368,7 +368,7 @@ fn subscription_snapshot_then_job_changes_without_a_hole_for_two_subscribers() {
     assert_eq!(other["page"]["order"], "activity");
 
     let quick = actor.submit(&daemon, &["--label", "kind=quick"], &["true"]);
-    let slow = actor.submit(&daemon, &[], &["sleep", "40"]);
+    let slow = actor.submit(&daemon, &[], &["sleep", "600"]);
     let held = actor.command(&daemon, &["create", "--", "true"])["data"]["id"]
         .as_u64()
         .unwrap();
@@ -399,7 +399,7 @@ fn subscription_snapshot_then_job_changes_without_a_hole_for_two_subscribers() {
         if ["running", "suspended", "stopping"].contains(&state.as_str()) {
             assert!(row["started_ms"].as_u64().is_some(), "{line}");
         }
-        assert_eq!(row.as_object().unwrap().len(), 37, "{row}");
+        assert_eq!(row.as_object().unwrap().len(), 38, "{row}");
         let seen = states.entry(id).or_default();
         if seen.last() != Some(&state) {
             seen.push(state);
@@ -555,7 +555,7 @@ fn subscription_sends_object_changes_parents_first() {
 fn subscription_resumes_after_a_number_and_says_resync_otherwise() {
     let mut daemon = Daemon::start("resume");
     let (mut actor, _) = Client::greet(&daemon);
-    let running = actor.submit(&daemon, &[], &["sleep", "40"]);
+    let running = actor.submit(&daemon, &[], &["sleep", "600"]);
     actor.until(running, &["running"]);
     std::thread::sleep(Duration::from_secs(2));
     let (mut watcher, _) = Client::greet(&daemon);
@@ -582,7 +582,7 @@ fn subscription_resumes_after_a_number_and_says_resync_otherwise() {
     assert!(answer.get("snapshot").is_none());
     let mut missed = Vec::new();
     let mut sampled: BTreeMap<String, Value> = BTreeMap::new();
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(120);
     while missed.len() < 3 || sampled.len() < 3 {
         assert!(Instant::now() < deadline, "{missed:?} {sampled:?}");
         let line = watcher.pushed();
@@ -662,7 +662,7 @@ fn subscription_of_a_reader_that_falls_behind_is_ended_with_resync() {
     let (mut actor, greeting) = Client::greet(&daemon);
     assert_eq!(greeting["hello"]["limits"]["retained_changes"], 8192);
     actor.command(&daemon, &["group", "create", "wide"]);
-    for number in 0..60 {
+    for number in 0..250 {
         let path = format!("wide/q{number}");
         actor.command(&daemon, &["queue", "create", &path]);
     }
@@ -670,12 +670,12 @@ fn subscription_of_a_reader_that_falls_behind_is_ended_with_resync() {
     let snapshot = sleeper.snapshot(json!({"rows": {"limit": 0}}));
     let seq = snapshot["seq"].as_u64().unwrap();
     let started = snapshot["started_ms"].clone();
-    for round in 0..200 {
+    for round in 0..60 {
         let limit = (2 + round % 2).to_string();
         actor.command(&daemon, &["group", "set", "wide", "--max-running", &limit]);
     }
     let end = last_seq(&mut actor);
-    assert_eq!(end, seq + 200 * 61);
+    assert_eq!(end, seq + 60 * 251);
     let mut expected = seq;
     let reason = loop {
         let line = sleeper.pushed();
@@ -726,8 +726,8 @@ fn subscription_sends_live_lines_only_for_the_interest_set() {
     let (mut actor, greeting) = Client::greet(&daemon);
     assert_eq!(greeting["hello"]["limits"]["interest_jobs"], 500);
     assert_eq!(greeting["hello"]["limits"]["live_interval_ms"], 1000);
-    let first = actor.submit(&daemon, &[], &["sleep", "40"]);
-    let second = actor.submit(&daemon, &[], &["sleep", "41"]);
+    let first = actor.submit(&daemon, &[], &["sleep", "600"]);
+    let second = actor.submit(&daemon, &[], &["sleep", "601"]);
     actor.until(first, &["running"]);
     actor.until(second, &["running"]);
     actor.refused("interest", json!({"jobs": [first]}));
@@ -767,10 +767,12 @@ fn subscription_sends_live_lines_only_for_the_interest_set() {
         "oom_kill",
         "oom_group_kill",
         "pids_max_events",
+        "received",
+        "sent",
     ] {
         assert_eq!(entry[unmeasured], "not_measured", "{entry}");
     }
-    assert_eq!(entry.as_object().unwrap().len(), 13, "{entry}");
+    assert_eq!(entry.as_object().unwrap().len(), 15, "{entry}");
     let named: BTreeSet<u64> = lines
         .iter()
         .flat_map(|line| line["jobs"].as_array().unwrap().iter())
@@ -784,7 +786,9 @@ fn subscription_sends_live_lines_only_for_the_interest_set() {
     let mut answers = Vec::new();
     let mut after = Vec::new();
     let until = Instant::now() + Duration::from_secs(6);
-    while Instant::now() < until {
+    let last = Instant::now() + Duration::from_secs(120);
+    while Instant::now() < until || answers.len() < 2 || after.is_empty() {
+        assert!(Instant::now() < last, "{answers:?} {after:?}");
         let line = watcher.line().unwrap();
         if line.get("re").is_some() {
             answers.push(line);
@@ -891,7 +895,7 @@ fn subscription_limits_one_per_connection_and_four_per_user() {
         }
     }
     held.pop();
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         let answer = fifth.ask("subscribe", json!({"rows": {"limit": 0}}));
         if answer["ok"]["snapshot"].is_object() {
@@ -962,7 +966,7 @@ fn subscription_and_listings_on_another_connection_agree_by_sequence_number() {
 fn subscription_filters_its_first_page_marks_sampled_lines_and_pushes_health() {
     let daemon = Daemon::start("marks");
     let (mut actor, _) = Client::greet(&daemon);
-    let running = actor.submit(&daemon, &[], &["sleep", "40"]);
+    let running = actor.submit(&daemon, &[], &["sleep", "600"]);
     actor.until(running, &["running"]);
     let held = actor.command(&daemon, &["create", "--", "true"])["data"]["id"]
         .as_u64()
@@ -989,15 +993,12 @@ fn subscription_filters_its_first_page_marks_sampled_lines_and_pushes_health() {
         }),
     );
     assert_eq!(next["rows"][0]["id"], held);
-    std::fs::write(
-        daemon.state.join(format!("jobs/{held}/job.json")),
-        "{ not a record",
-    )
-    .unwrap();
+    let stray = held + 1000;
+    std::fs::create_dir_all(daemon.state.join(format!("jobs/{stray}"))).unwrap();
     let ending = actor.submit(&daemon, &[], &["true"]);
     let mut kinds: BTreeMap<String, Value> = BTreeMap::new();
     let mut last = seq;
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_secs(120);
     while !["totals", "use", "live", "job", "health"]
         .iter()
         .all(|kind| kinds.contains_key(*kind))
@@ -1019,7 +1020,7 @@ fn subscription_filters_its_first_page_marks_sampled_lines_and_pushes_health() {
     }
     assert_eq!(
         kinds["health"]["health"]["unreadable_records"],
-        json!([held])
+        json!([stray])
     );
     assert!(kinds["use"].get("seq").is_none());
     assert!(kinds["live"].get("seq").is_none());

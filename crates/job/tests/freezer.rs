@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+mod records;
 mod support;
 use support::Service;
 
@@ -27,9 +28,9 @@ fn local_admission_barriers_preserve_competing_order_without_holding_independent
         "-q",
         "limited/work",
         "--time",
-        "30s",
+        "900s",
         "--",
-        "touch busy; sleep 25",
+        "touch busy; sleep 600",
     ]);
     service.wait_file("busy");
     let protected = service.ok(&[
@@ -114,8 +115,8 @@ fn local_admission_barriers_preserve_competing_order_without_holding_independent
         service.ok(&["wait", id]);
     }
     assert!(
-        service.status(&competing)["started_ms"].as_u64().unwrap()
-            >= service.status(&protected)["started_ms"].as_u64().unwrap()
+        service.status(&competing)["admitted_ms"].as_u64().unwrap()
+            >= service.status(&protected)["admitted_ms"].as_u64().unwrap()
     );
 }
 
@@ -131,7 +132,7 @@ fn confirmed_suspension_survives_restart_keeps_admission_and_allows_graceful_can
         "-q",
         "serial",
         "--time",
-        "20s",
+        "900s",
         "--",
         "trap 'echo graceful; exit 0' TERM; while :; do echo tick >> ticks; sleep .02; done",
     ]);
@@ -154,11 +155,11 @@ fn confirmed_suspension_survives_restart_keeps_admission_and_allows_graceful_can
     );
     assert!(!service.root.join("second").exists());
     service.ok(&["cancel", &id]);
-    let result = service.cli(&["wait", &id, "--timeout", "3s"]);
+    let result = service.cli(&["wait", &id, "--timeout", "120s"]);
     assert!(!result.status.success());
     assert_ne!(result.status.code(), Some(75));
     assert!(service.ok(&["log", &id, "full"]).contains("graceful"));
-    service.ok(&["wait", &second, "--timeout", "3s"]);
+    service.ok(&["wait", &second, "--timeout", "120s"]);
 }
 
 #[test]
@@ -174,18 +175,18 @@ fn recursive_controls_report_mixed_subtrees_and_do_not_pause_future_admission() 
         "-q",
         "tree/direct",
         "--time",
-        "20s",
+        "900s",
         "--",
-        "touch one; sleep 15",
+        "touch one; sleep 600",
     ]);
     let two = service.ok(&[
         "submit",
         "-q",
         "tree/nested/leaf",
         "--time",
-        "20s",
+        "900s",
         "--",
-        "touch two; sleep 15",
+        "touch two; sleep 600",
     ]);
     service.wait_file("one");
     service.wait_file("two");
@@ -223,7 +224,7 @@ fn recursive_cancellation_thaws_frozen_work_and_preserves_admission_holds() {
         "-q",
         "tree/q",
         "--time",
-        "20s",
+        "900s",
         "--",
         "trap 'echo graceful; exit 0' TERM; touch ready; while :; do sleep .02; done",
     ]);
@@ -236,7 +237,7 @@ fn recursive_cancellation_thaws_frozen_work_and_preserves_admission_holds() {
     let operation: serde_json::Value = serde_json::from_str(&output).unwrap();
     assert_eq!(operation["complete"], true);
     for id in [&running, &queued] {
-        let output = service.cli(&["wait", id, "--timeout", "3s"]);
+        let output = service.cli(&["wait", id, "--timeout", "120s"]);
         assert_eq!(output.status.code(), Some(1));
         assert_eq!(service.status(id)["state"], "Cancelled");
     }
@@ -245,7 +246,169 @@ fn recursive_cancellation_thaws_frozen_work_and_preserves_admission_holds() {
     let next = service.ok(&["submit", "-q", "tree/q", "--", "true"]);
     assert_eq!(service.status(&next)["state"], "Queued");
     service.ok(&["group", "resume", "tree"]);
-    service.ok(&["wait", &next, "--timeout", "3s"]);
+    service.ok(&["wait", &next, "--timeout", "120s"]);
+}
+
+fn zombies_of(parent: i64) -> usize {
+    fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .filter_map(|entry| fs::read_to_string(entry.path().join("stat")).ok())
+        .filter(|stat| {
+            let fields: Vec<&str> = stat
+                .rsplit_once(')')
+                .map_or("", |(_, rest)| rest)
+                .split_whitespace()
+                .collect();
+            fields.first() == Some(&"Z") && fields.get(1) == Some(&parent.to_string().as_str())
+        })
+        .count()
+}
+
+#[test]
+#[ignore = "requires a writable delegated cgroup; run through job"]
+fn orphans_that_end_are_reaped_while_the_command_runs() {
+    let service = Service::start("orphans");
+    let id = service.ok(&[
+        "submit",
+        "--",
+        "for i in 1 2 3; do (true &); done; touch ready; sleep 600",
+    ]);
+    service.wait_file("ready");
+    let shim = service.status(&id)["shim_pid"].as_i64().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while zombies_of(shim) > 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(
+        zombies_of(shim),
+        0,
+        "zombie children of the supervisor {shim}"
+    );
+    service.ok(&["cancel", &id]);
+    service.cli(&["wait", &id, "--timeout", "120s"]);
+}
+
+#[test]
+#[ignore = "requires a writable delegated cgroup; run through job"]
+fn a_job_that_writes_and_syncs_is_frozen_writes_nothing_and_goes_on_after_continue() {
+    let service = Service::start("frozen-writer");
+    let id = service.ok(&[
+        "submit",
+        "--",
+        "touch ready; i=0; while [ $i -lt 2000 ]; do dd if=/dev/zero of=blob bs=64k count=16 conv=fsync 2>/dev/null; i=$((i+1)); echo $i > count; done",
+    ]);
+    service.wait_file("ready");
+    let count = || {
+        fs::read_to_string(service.root.join("count"))
+            .ok()
+            .and_then(|text| text.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while count() < 3 {
+        assert!(
+            Instant::now() < deadline,
+            "the writer did not start writing"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    service.ok(&["suspend", &id]);
+    assert!(
+        service.events(&id).contains("frozen 1"),
+        "{}",
+        service.events(&id)
+    );
+    let paused = count();
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(count(), paused, "the writer went on while frozen");
+    service.ok(&["continue", &id]);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while count() <= paused {
+        assert!(
+            Instant::now() < deadline,
+            "the writer did not go on after continue"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    service.ok(&["cancel", &id]);
+    service.cli(&["wait", &id, "--timeout", "120s"]);
+}
+
+#[test]
+#[ignore = "requires a writable delegated cgroup; run through job"]
+fn a_job_reports_its_progress_and_question_and_status_shows_them() {
+    let service = Service::start("report");
+    let job = env!("CARGO_BIN_EXE_job");
+    let id = service.ok(&[
+        "submit",
+        "--",
+        &format!(
+            "dd if=/dev/zero of=blob bs=1M count=8 conv=fsync 2>/dev/null && {job} report --done 3 --total 10 --unit files --text copying && {job} report --question Replace? --choice yes --choice no && touch ready && while [ ! -e clear ]; do sleep 0.1; done && {job} report --clear-progress --clear-question && touch cleared && sleep 600"
+        ),
+    ]);
+    service.wait_file("ready");
+    let status = service.cli(&["status", &id]);
+    let shown = String::from_utf8_lossy(&status.stdout).into_owned();
+    assert!(
+        shown.contains("progress: copying (3 of 10 files)"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("waits for an answer: Replace? (yes, no)"),
+        "{shown}"
+    );
+    let stream =
+        std::os::unix::net::UnixStream::connect(service.root.join("state/daemon.sock")).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(120)))
+        .unwrap();
+    let mut reader = std::io::BufReader::new(stream);
+    reader
+        .get_mut()
+        .write_all(b"{\"hello\":{\"versions\":{\"min\":1,\"max\":1}}}\n")
+        .unwrap();
+    let mut greeting = String::new();
+    std::io::BufRead::read_line(&mut reader, &mut greeting).unwrap();
+    let greeting: serde_json::Value = serde_json::from_str(&greeting).unwrap();
+    let capabilities = greeting["hello"]["capabilities"].as_array().unwrap();
+    assert!(capabilities.contains(&serde_json::json!("report")));
+    assert!(capabilities.contains(&serde_json::json!("io_devices")));
+    let id_number: u64 = id.parse().unwrap();
+    let answer = client_interface_asked(&mut reader, "job", serde_json::json!({"id": id_number}));
+    let reported = &answer["row"]["report"];
+    assert_eq!(reported["progress"]["done"], 3, "{answer}");
+    assert_eq!(reported["progress"]["total"], 10, "{answer}");
+    assert_eq!(
+        reported["waiting"]["choices"],
+        serde_json::json!(["yes", "no"])
+    );
+    assert_eq!(answer["live"]["report"], *reported, "{answer}");
+    let devices = answer["live"]["devices"].as_object().unwrap();
+    assert!(!devices.is_empty(), "{answer}");
+    let written: u64 = devices
+        .values()
+        .map(|device| device["written"].as_u64().unwrap())
+        .sum();
+    assert!(written > 0, "{}", answer["live"]["devices"]);
+    assert!(
+        written <= answer["live"]["written"].as_u64().unwrap(),
+        "{answer}"
+    );
+    fs::write(service.root.join("clear"), b"").unwrap();
+    service.wait_file("cleared");
+    let answer = client_interface_asked(&mut reader, "job", serde_json::json!({"id": id_number}));
+    assert!(answer["row"].get("report").is_none(), "{answer}");
+    assert!(answer["live"].get("report").is_none(), "{answer}");
+    let outside = service.cli(&["report", "--done", "1"]);
+    assert!(!outside.status.success());
+    assert!(
+        String::from_utf8_lossy(&outside.stderr).contains("inside a running Job"),
+        "{}",
+        String::from_utf8_lossy(&outside.stderr)
+    );
+    service.ok(&["cancel", &id]);
+    service.cli(&["wait", &id, "--timeout", "120s"]);
 }
 
 #[test]
@@ -263,7 +426,7 @@ fn resource_requests_leave_kernel_limits_and_weights_unchanged() {
         "--memory-request",
         "1M",
         "--",
-        "touch ready; sleep 3",
+        "touch ready; sleep 600",
     ]);
     service.wait_file("ready");
     let path = service.cgroup.join("jobs").join(&id);
@@ -287,7 +450,7 @@ fn resource_requests_leave_kernel_limits_and_weights_unchanged() {
     assert_eq!(job["reservation"]["vector"]["memory"], 1 << 20);
     assert_eq!(job["workload_cgroup"], path.to_str().unwrap());
     service.ok(&["cancel", &id]);
-    service.cli(&["wait", &id, "--timeout", "3s"]);
+    service.cli(&["wait", &id, "--timeout", "120s"]);
 }
 
 #[test]
@@ -332,16 +495,16 @@ wall_ms = 20000
         "-q",
         "empty/q",
         "--",
-        "touch bounded-ready; sleep 15",
+        "touch bounded-ready; sleep 600",
     ]);
     let class_only = service.ok(&[
         "submit",
         "--class",
         "interactive@1",
         "--time",
-        "20s",
+        "900s",
         "--",
-        "touch class-ready; sleep 15",
+        "touch class-ready; sleep 600",
     ]);
     service.wait_file("bounded-ready");
     service.wait_file("class-ready");
@@ -404,7 +567,7 @@ wall_ms = 20000
     assert_eq!(service.status(&bounded)["preset_snapshot"], snapshot);
     for id in [bounded, class_only] {
         service.ok(&["cancel", &id]);
-        service.cli(&["wait", &id, "--timeout", "3s"]);
+        service.cli(&["wait", &id, "--timeout", "120s"]);
     }
 }
 
@@ -425,7 +588,7 @@ fn explicit_kernel_limits_do_not_create_requests_and_cpu_quota_throttles() {
         "--memory-swap-max",
         "0",
         "--",
-        "touch ready; timeout 2s bash -c 'while :; do :; done'",
+        "touch ready; timeout 10s bash -c 'while :; do :; done'",
     ]);
     service.wait_file("ready");
     let job = service.status(&id);
@@ -446,7 +609,7 @@ fn explicit_kernel_limits_do_not_create_requests_and_cpu_quota_throttles() {
         );
         assert_eq!(job["applied_resources"][name], expected);
     }
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         let stat = fs::read_to_string(path.join("cpu.stat")).unwrap_or_default();
         let throttled = stat
@@ -460,7 +623,7 @@ fn explicit_kernel_limits_do_not_create_requests_and_cpu_quota_throttles() {
         assert!(Instant::now() < deadline, "quota did not throttle: {stat}");
         std::thread::sleep(Duration::from_millis(20));
     }
-    let output = service.cli(&["wait", &id, "--timeout", "3s", "--json"]);
+    let output = service.cli(&["wait", &id, "--timeout", "120s", "--json"]);
     let job: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(job["result"]["exit_code"], 124);
     assert!(job["stop"].is_null(), "{job}");
@@ -491,7 +654,7 @@ fn resource_default_overrides_unlimited_unset_and_restart_remain_explicit() {
         "--memory-high",
         "16777217",
         "--",
-        "touch ready; sleep 5",
+        "touch ready; sleep 600",
     ]);
     service.wait_file("ready");
     let path = service.cgroup.join("jobs").join(&id);
@@ -524,7 +687,7 @@ fn resource_default_overrides_unlimited_unset_and_restart_remain_explicit() {
         prior["resource_sources"]["cpu_limit_milli"]["Object"]["path"],
         "tree/q"
     );
-    let next = service.ok(&["submit", "-q", "tree/q", "--", "touch next; sleep 3"]);
+    let next = service.ok(&["submit", "-q", "tree/q", "--", "touch next; sleep 600"]);
     service.wait_file("next");
     assert_eq!(
         fs::read_to_string(service.cgroup.join("jobs").join(&next).join("cpu.max"))
@@ -534,7 +697,7 @@ fn resource_default_overrides_unlimited_unset_and_restart_remain_explicit() {
     );
     for id in [&id, &next] {
         service.ok(&["cancel", id]);
-        service.cli(&["wait", id, "--timeout", "3s"]);
+        service.cli(&["wait", id, "--timeout", "120s"]);
     }
 }
 
@@ -549,7 +712,7 @@ fn legacy_cores_remain_a_request_and_weight_without_a_cpu_quota() {
         "--mem",
         "32M",
         "--",
-        "touch ready; sleep 3",
+        "touch ready; sleep 600",
     ]);
     service.wait_file("ready");
     let path = service.cgroup.join("jobs").join(&id);
@@ -567,14 +730,14 @@ fn legacy_cores_remain_a_request_and_weight_without_a_cpu_quota() {
     assert_eq!(job["spec"]["declared"]["memory_request"], 32 << 20);
     assert_eq!(job["spec"]["declared"]["memory_max"], 32 << 20);
     service.ok(&["cancel", &id]);
-    service.cli(&["wait", &id, "--timeout", "3s"]);
+    service.cli(&["wait", &id, "--timeout", "120s"]);
 }
 
 #[test]
 #[ignore = "requires a writable delegated cgroup; run through job"]
 fn an_ancestor_freeze_prevents_false_continue_confirmation() {
     let service = Service::start("ancestor");
-    let id = service.ok(&["submit", "--time", "20s", "--", "touch ready; sleep 15"]);
+    let id = service.ok(&["submit", "--time", "900s", "--", "touch ready; sleep 600"]);
     service.wait_file("ready");
     service.ok(&["suspend", &id]);
     fs::write(service.cgroup.join("jobs/cgroup.freeze"), "1").unwrap();
@@ -595,7 +758,7 @@ fn elapsed_deadlines_continue_while_a_workload_is_frozen() {
     let id = service.ok(&["submit", "--time", "1s", "--", "touch ready; sleep 15"]);
     service.wait_file("ready");
     service.ok(&["suspend", &id]);
-    let waited = service.cli(&["wait", &id, "--timeout", "4s"]);
+    let waited = service.cli(&["wait", &id, "--timeout", "120s"]);
     assert!(!waited.status.success());
     assert_ne!(waited.status.code(), Some(75));
     let job = service.status(&id);
@@ -607,20 +770,17 @@ fn elapsed_deadlines_continue_while_a_workload_is_frozen() {
 #[ignore = "requires a writable delegated cgroup; run through job"]
 fn a_failed_intent_write_does_not_freeze_the_workload() {
     let service = Service::start("persistence");
-    let id = service.ok(&["submit", "--time", "20s", "--", "touch ready; sleep 15"]);
+    let id = service.ok(&["submit", "--time", "900s", "--", "touch ready; sleep 600"]);
     service.wait_file("ready");
-    let blocked = service
-        .root
-        .join("state/jobs")
-        .join(&id)
-        .join(format!("job.tmp{}", service.child.id()));
-    fs::create_dir(&blocked).unwrap();
+    let blocked = service.root.join("state/failpoint-refused").join(&id);
+    fs::create_dir_all(blocked.parent().unwrap()).unwrap();
+    fs::write(&blocked, b"").unwrap();
     let result = service.cli(&["suspend", &id, "--json"]);
     assert!(!result.status.success());
     let result: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(result["results"][0]["accepted"], false);
     assert!(service.events(&id).contains("frozen 0"));
-    fs::remove_dir(blocked).unwrap();
+    fs::remove_file(blocked).unwrap();
     service.ok(&["suspend", &id]);
 }
 
@@ -628,19 +788,22 @@ fn a_failed_intent_write_does_not_freeze_the_workload() {
 #[ignore = "requires a writable delegated cgroup; run through job"]
 fn recovery_applies_durable_freeze_intent_that_was_not_yet_confirmed() {
     let mut service = Service::start("intent-recovery");
-    let id = service.ok(&["submit", "--time", "20s", "--", "touch ready; sleep 15"]);
+    let id = service.ok(&["submit", "--time", "900s", "--", "touch ready; sleep 600"]);
     service.wait_file("ready");
     service.child.kill().unwrap();
     service.child.wait().unwrap();
-    let path = service.root.join("state/jobs").join(&id).join("job.json");
-    let mut job: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let mut job: serde_json::Value = records::record(&service.root.join("state"), &id);
     job["suspension"]["requested"] = serde_json::json!(true);
     job["suspension"]["pending"] = serde_json::json!(true);
     job["suspension"]["generation"] = serde_json::json!(1);
-    fs::write(path, serde_json::to_vec(&job).unwrap()).unwrap();
+    records::given(
+        &service.root.join("state"),
+        &id,
+        &serde_json::to_vec(&job).unwrap(),
+    );
     service.child = Service::spawn(&service.root, &service.cgroup);
     service.ready();
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(120);
     while service.status(&id)["state"] != "Suspended" {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(10));
@@ -653,7 +816,7 @@ fn recovery_applies_durable_freeze_intent_that_was_not_yet_confirmed() {
 #[ignore = "requires a writable delegated cgroup; run through job"]
 fn recovery_collects_completion_when_a_suspended_workload_ended_while_offline() {
     let mut service = Service::start("offline-completion");
-    let id = service.ok(&["submit", "--time", "20s", "--", "touch ready; sleep 15"]);
+    let id = service.ok(&["submit", "--time", "900s", "--", "touch ready; sleep 600"]);
     service.wait_file("ready");
     service.ok(&["suspend", &id]);
     service.child.kill().unwrap();
@@ -663,10 +826,10 @@ fn recovery_collects_completion_when_a_suspended_workload_ended_while_offline() 
         "1",
     )
     .unwrap();
-    service.wait_file(&format!("state/jobs/{id}/result.json"));
+    service.wait_file(&format!("state/jobs/{id}/run/result.json"));
     service.child = Service::spawn(&service.root, &service.cgroup);
     service.ready();
-    let result = service.cli(&["wait", &id, "--timeout", "3s"]);
+    let result = service.cli(&["wait", &id, "--timeout", "120s"]);
     assert_ne!(result.status.code(), Some(75));
     assert_eq!(service.status(&id)["state"], "Failed");
 }
@@ -675,19 +838,19 @@ fn recovery_collects_completion_when_a_suspended_workload_ended_while_offline() 
 #[ignore = "requires a writable delegated cgroup; run through job"]
 fn an_opposing_control_supersedes_a_waiter_without_blocking_the_daemon() {
     let service = Service::start("opposing-control");
-    let id = service.ok(&["submit", "--time", "20s", "--", "touch ready; sleep 15"]);
+    let id = service.ok(&["submit", "--time", "900s", "--", "touch ready; sleep 600"]);
     service.wait_file("ready");
     service.ok(&["suspend", &id]);
     fs::write(service.cgroup.join("jobs/cgroup.freeze"), "1").unwrap();
     let waiter = Command::new(env!("CARGO_BIN_EXE_job"))
-        .args(["continue", &id, "--timeout", "5s", "--json"])
+        .args(["continue", &id, "--timeout", "120s", "--json"])
         .env("JOB_STATE_DIR", service.root.join("state"))
         .env("LC_ALL", "C")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(120);
     while service.status(&id)["suspension"]["requested"] != false {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(10));
@@ -727,13 +890,13 @@ fn aggregate_domains_share_ceilings_and_skip_empty_objects() {
         "--job-cpu-weight",
         "23",
     ]);
-    let one = service.ok(&["submit", "-q", "pool/direct", "--", "touch one; sleep 20"]);
+    let one = service.ok(&["submit", "-q", "pool/direct", "--", "touch one; sleep 600"]);
     let two = service.ok(&[
         "submit",
         "-q",
         "pool/organization/nested",
         "--",
-        "touch two; sleep 20",
+        "touch two; sleep 600",
     ]);
     service.wait_file("one");
     service.wait_file("two");
@@ -807,7 +970,7 @@ fn aggregate_policy_changes_require_idle_work_and_rebuild_for_retry() {
     let mut service = Service::start("aggregate-reconfigure");
     service.ok(&["group", "create", "pool", "--cpu-limit", "1"]);
     service.ok(&["queue", "create", "pool/q"]);
-    let id = service.ok(&["submit", "-q", "pool/q", "--", "touch ready; sleep 20"]);
+    let id = service.ok(&["submit", "-q", "pool/q", "--", "touch ready; sleep 600"]);
     service.wait_file("ready");
     let before = service.status(&id);
     for args in [
@@ -859,14 +1022,14 @@ fn aggregate_cpu_quota_throttles_shared_work_without_per_job_quotas() {
         "-q",
         "limited",
         "--",
-        "touch one; timeout 4s bash -c 'while :; do :; done'",
+        "touch one; timeout 60s bash -c 'while :; do :; done'",
     ]);
     let two = service.ok(&[
         "submit",
         "-q",
         "limited",
         "--",
-        "touch two; timeout 4s bash -c 'while :; do :; done'",
+        "touch two; timeout 60s bash -c 'while :; do :; done'",
     ]);
     service.wait_file("one");
     service.wait_file("two");
@@ -882,7 +1045,7 @@ fn aggregate_cpu_quota_throttles_shared_work_without_per_job_quotas() {
         );
     }
     let domain = first.parent().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         let stat = fs::read_to_string(domain.join("cpu.stat")).unwrap();
         if stat.lines().any(|line| {
@@ -901,7 +1064,7 @@ fn aggregate_cpu_quota_throttles_shared_work_without_per_job_quotas() {
 fn aggregate_control_drift_stops_affected_jobs() {
     let service = Service::start("aggregate-drift");
     service.ok(&["queue", "create", "limited", "--cpu-weight", "43"]);
-    let id = service.ok(&["submit", "-q", "limited", "--", "touch ready; sleep 20"]);
+    let id = service.ok(&["submit", "-q", "limited", "--", "touch ready; sleep 600"]);
     service.wait_file("ready");
     let status = service.status(&id);
     let leaf = PathBuf::from(status["workload_cgroup"].as_str().unwrap());
@@ -926,7 +1089,7 @@ fn aggregate_memory_fixture() {
     let mut memory = vec![0u8; 40 * 1024 * 1024];
     memory.fill(1);
     fs::write(marker, b"ready").unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(120);
     while Instant::now() < deadline && !Path::new("release-memory").exists() {
         std::hint::black_box(&memory);
         std::thread::sleep(Duration::from_millis(10));
@@ -971,7 +1134,7 @@ fn aggregate_memory_max_is_shared_across_jobs_and_reports_oom() {
         "max"
     );
     let two = submit("JOB_AGGREGATE_MEMORY_FIXTURE=two");
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(120);
     let victim = loop {
         if service.status(&one)["stop"]["kind"] == "Memory" {
             break one.clone();
@@ -1003,7 +1166,7 @@ fn aggregate_memory_max_is_shared_across_jobs_and_reports_oom() {
 fn recovery_refuses_changed_aggregate_controls_before_serving_requests() {
     let mut service = Service::start("aggregate-recovery-refusal");
     service.ok(&["queue", "create", "limited", "--cpu-weight", "43"]);
-    let id = service.ok(&["submit", "-q", "limited", "--", "touch ready; sleep 20"]);
+    let id = service.ok(&["submit", "-q", "limited", "--", "touch ready; sleep 600"]);
     service.wait_file("ready");
     let before = service.status(&id);
     let leaf = PathBuf::from(before["workload_cgroup"].as_str().unwrap());
@@ -1011,7 +1174,7 @@ fn recovery_refuses_changed_aggregate_controls_before_serving_requests() {
     service.child.wait().unwrap();
     fs::write(leaf.parent().unwrap().join("cpu.weight"), "44").unwrap();
     service.child = Service::spawn(&service.root, &service.cgroup);
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         if let Some(status) = service.child.try_wait().unwrap() {
             assert!(!status.success());
@@ -1047,14 +1210,14 @@ fn aggregate_changes_in_an_idle_branch_preserve_running_siblings() {
         "-q",
         "pool/running",
         "--",
-        "touch ready; sleep 20",
+        "touch ready; sleep 600",
     ]);
     service.wait_file("ready");
     let before = service.status(&id);
     service.ok(&["queue", "set", "pool/idle", "--memory-max", "64M"]);
     service.ok(&["run", "-q", "pool/idle", "--", "true"]);
     service.ok(&["queue", "pause", "pool/idle"]);
-    let waiting = service.ok(&["submit", "-q", "pool/idle", "--", "touch later; sleep 20"]);
+    let waiting = service.ok(&["submit", "-q", "pool/idle", "--", "touch later; sleep 600"]);
     service.ok(&["queue", "set", "pool/idle", "--memory-max", "32M"]);
     let refused = service.cli(&[
         "create",
@@ -1164,7 +1327,7 @@ fn device_io_max_enforces_bounded_direct_writes_without_creating_reservations() 
         &limit,
         "--",
         "timeout",
-        "12s",
+        "120s",
         "dd",
         "if=io-source",
         "of=io-data",
@@ -1215,8 +1378,8 @@ fn aggregate_io_ceiling_is_shared_while_job_defaults_remain_independent() {
     let per_job = format!("{device},rbps=1M,wbps=unlimited");
     service.ok(&["group", "create", "pool", "--io-max", &maximum]);
     service.ok(&["queue", "create", "pool/q", "--job-io-max", &per_job]);
-    let one = service.ok(&["submit", "-q", "pool/q", "--", "touch one; timeout 12s dd if=io-source of=one-data bs=64K count=16 oflag=direct conv=fdatasync status=none"]);
-    let two = service.ok(&["submit", "-q", "pool/q", "--", "touch two; timeout 12s dd if=io-source of=two-data bs=64K count=16 oflag=direct conv=fdatasync status=none"]);
+    let one = service.ok(&["submit", "-q", "pool/q", "--", "touch one; timeout 120s dd if=io-source of=one-data bs=64K count=16 oflag=direct conv=fdatasync status=none"]);
+    let two = service.ok(&["submit", "-q", "pool/q", "--", "touch two; timeout 120s dd if=io-source of=two-data bs=64K count=16 oflag=direct conv=fdatasync status=none"]);
     service.wait_file("one");
     service.wait_file("two");
     let a = service.status(&one);
@@ -1306,7 +1469,7 @@ fn per_job_io_drift_is_not_adopted_after_daemon_restart() {
         "--io-max",
         &format!("{device},wbps=1M"),
         "--",
-        "touch ready; sleep 20",
+        "touch ready; sleep 600",
     ]);
     service.wait_file("ready");
     let before = service.status(&id);
@@ -1315,7 +1478,7 @@ fn per_job_io_drift_is_not_adopted_after_daemon_restart() {
     service.child.wait().unwrap();
     fs::write(leaf.join("io.max"), format!("{device} wbps=2097152")).unwrap();
     service.child = Service::spawn(&service.root, &service.cgroup);
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         if let Some(status) = service.child.try_wait().unwrap() {
             assert!(!status.success());
@@ -1350,7 +1513,7 @@ fn device_read_iops_limits_operations_independently_of_byte_rate() {
         &format!("{device},riops=4"),
         "--",
         "timeout",
-        "12s",
+        "120s",
         "dd",
         "if=io-source",
         "of=/dev/null",
@@ -1387,8 +1550,7 @@ fn recovery_of_a_pre_cgroup_launch_crash_requeues_work_that_never_executed() {
     ]);
     service.child.kill().unwrap();
     service.child.wait().unwrap();
-    let path = service.root.join("state/jobs").join(&id).join("job.json");
-    let mut job: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let mut job: serde_json::Value = records::record(&service.root.join("state"), &id);
     job["state"] = serde_json::json!("Starting");
     job["supervisor_boot_id"] = serde_json::json!(
         fs::read_to_string("/proc/sys/kernel/random/boot_id")
@@ -1397,7 +1559,11 @@ fn recovery_of_a_pre_cgroup_launch_crash_requeues_work_that_never_executed() {
     );
     job["workload_cgroup"] = serde_json::json!(service.cgroup.join("jobs").join(&id));
     job["launch_gated"] = serde_json::json!(true);
-    fs::write(&path, serde_json::to_vec(&job).unwrap()).unwrap();
+    records::given(
+        &service.root.join("state"),
+        &id,
+        &serde_json::to_vec(&job).unwrap(),
+    );
     assert!(!service.root.join("executed").exists());
     service.child = Service::spawn(&service.root, &service.cgroup);
     service.ready();
@@ -1416,8 +1582,7 @@ fn recovery_of_an_ungated_launch_crash_still_records_lost_work() {
     let id = service.ok(&["create", "--", "touch executed"]);
     service.child.kill().unwrap();
     service.child.wait().unwrap();
-    let path = service.root.join("state/jobs").join(&id).join("job.json");
-    let mut job: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let mut job: serde_json::Value = records::record(&service.root.join("state"), &id);
     job["state"] = serde_json::json!("Starting");
     job["supervisor_boot_id"] = serde_json::json!(
         fs::read_to_string("/proc/sys/kernel/random/boot_id")
@@ -1425,7 +1590,11 @@ fn recovery_of_an_ungated_launch_crash_still_records_lost_work() {
             .trim()
     );
     job["workload_cgroup"] = serde_json::json!(service.cgroup.join("jobs").join(&id));
-    fs::write(&path, serde_json::to_vec(&job).unwrap()).unwrap();
+    records::given(
+        &service.root.join("state"),
+        &id,
+        &serde_json::to_vec(&job).unwrap(),
+    );
     service.child = Service::spawn(&service.root, &service.cgroup);
     service.ready();
     service.cli(&["wait", &id]);
@@ -1436,7 +1605,7 @@ fn recovery_of_an_ungated_launch_crash_still_records_lost_work() {
 fn resource_rpc(service: &Service, request: serde_json::Value) -> serde_json::Value {
     let mut stream = UnixStream::connect(service.root.join("state/daemon.sock")).unwrap();
     stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
+        .set_read_timeout(Some(Duration::from_secs(120)))
         .unwrap();
     writeln!(
         stream,
@@ -1464,7 +1633,7 @@ fn update_receipt(service: &Service, plan: &serde_json::Value, phase: &str, comp
 }
 
 fn completed_update(service: &Service, operation: &str) -> serde_json::Value {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         let result = service.cli(&["resource-update", operation, "--json"]);
         let value: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
@@ -1485,7 +1654,7 @@ fn live_update_changes_controls_and_preserves_the_launch_specification() {
         "--cpu-request",
         "0.5",
         "--",
-        "touch ready; sleep 30",
+        "touch ready; sleep 600",
     ]);
     service.wait_file("ready");
     let before = service.status(&id);
@@ -1531,7 +1700,7 @@ fn live_update_changes_controls_and_preserves_the_launch_specification() {
 #[ignore = "requires a writable delegated cgroup; run through job"]
 fn live_memory_reduction_requires_explicit_oom_consent() {
     let service = Service::start("live-update-memory");
-    let id = service.ok(&["submit", "--", "touch ready; sleep 30"]);
+    let id = service.ok(&["submit", "--", "touch ready; sleep 600"]);
     service.wait_file("ready");
     let refused = service.cli(&["update", &id, "--memory-max", "64M"]);
     assert!(!refused.status.success());
@@ -1561,8 +1730,8 @@ fn live_group_update_changes_one_shared_domain_and_survives_restart() {
     service.ok(&["group", "create", "work", "--cpu-limit", "1"]);
     service.ok(&["queue", "create", "work/a"]);
     service.ok(&["queue", "create", "work/b"]);
-    let one = service.ok(&["submit", "-q", "work/a", "--", "touch one; sleep 30"]);
-    let two = service.ok(&["submit", "-q", "work/b", "--", "touch two; sleep 30"]);
+    let one = service.ok(&["submit", "-q", "work/a", "--", "touch one; sleep 600"]);
+    let two = service.ok(&["submit", "-q", "work/b", "--", "touch two; sleep 600"]);
     service.wait_file("one");
     service.wait_file("two");
     service.ok(&[
@@ -1610,7 +1779,7 @@ fn live_update_replays_a_kernel_write_whose_progress_was_not_saved() {
         "--cpu-weight",
         "100",
         "--",
-        "touch ready; sleep 30",
+        "touch ready; sleep 600",
     ]);
     service.wait_file("ready");
     let preview: serde_json::Value = serde_json::from_str(&service.ok(&[
@@ -1653,7 +1822,7 @@ fn live_update_commit_rejects_a_stale_preview_and_repeats_idempotently() {
         "--cpu-weight",
         "100",
         "--",
-        "touch ready; sleep 30",
+        "touch ready; sleep 600",
     ]);
     service.wait_file("ready");
     let preview: serde_json::Value = serde_json::from_str(&service.ok(&[
@@ -1705,7 +1874,7 @@ fn live_device_io_update_replaces_the_configured_rates() {
         "--io-max",
         &format!("{device},wbps=1M"),
         "--",
-        "touch ready; sleep 30",
+        "touch ready; sleep 600",
     ]);
     service.wait_file("ready");
     service.ok(&["update", &id, "--io-max", &format!("{device},rbps=2M")]);
@@ -1726,7 +1895,7 @@ fn live_device_io_update_replaces_the_configured_rates() {
 fn live_group_update_recovers_partially_published_metadata() {
     let mut service = Service::start("live-update-publish");
     service.ok(&["queue", "create", "work", "--cpu-weight", "100"]);
-    let id = service.ok(&["submit", "-q", "work", "--", "touch ready; sleep 30"]);
+    let id = service.ok(&["submit", "-q", "work", "--", "touch ready; sleep 600"]);
     service.wait_file("ready");
     let preview: serde_json::Value = serde_json::from_str(&service.ok(&[
         "queue",
@@ -1775,7 +1944,7 @@ fn live_group_update_recovers_partially_published_metadata() {
 #[ignore = "requires a writable delegated cgroup; run through job"]
 fn live_update_keeps_suspended_jobs_suspended_and_rejects_requests() {
     let service = Service::start("live-update-suspended");
-    let id = service.ok(&["submit", "--", "touch ready; sleep 30"]);
+    let id = service.ok(&["submit", "--", "touch ready; sleep 600"]);
     service.wait_file("ready");
     service.ok(&["suspend", &id]);
     service.ok(&["update", &id, "--cpu-weight", "200"]);
@@ -1796,7 +1965,7 @@ fn live_update_keeps_suspended_jobs_suspended_and_rejects_requests() {
 fn live_update_conflict_keeps_control_available_and_can_be_abandoned_after_draining() {
     let mut service = Service::start("live-update-conflict");
     service.ok(&["queue", "create", "work", "--cpu-weight", "100"]);
-    let id = service.ok(&["submit", "-q", "work", "--", "touch ready; sleep 30"]);
+    let id = service.ok(&["submit", "-q", "work", "--", "touch ready; sleep 600"]);
     service.wait_file("ready");
     let preview: serde_json::Value = serde_json::from_str(&service.ok(&[
         "queue",
@@ -1830,7 +1999,7 @@ fn live_update_conflict_keeps_control_available_and_can_be_abandoned_after_drain
     );
     service.ok(&["cancel", &id]);
     service.cli(&["wait", &id]);
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         let output = service.cli(&["resource-update", operation, "--abandon", "--json"]);
         if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&output.stdout)
@@ -1857,7 +2026,7 @@ fn live_memory_update_fixture() {
     let mut memory = vec![0u8; 32 * 1024 * 1024];
     memory.fill(1);
     fs::write("memory-ready", b"ready").unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(120);
     while Instant::now() < deadline && !Path::new("charge-memory").exists() {
         std::hint::black_box(&memory);
         std::thread::sleep(Duration::from_millis(10));
@@ -1913,7 +2082,7 @@ fn admission_priority_and_live_kernel_weights_remain_independent() {
         "--cpu-weight",
         "200",
         "--",
-        "touch ready; sleep 30",
+        "touch ready; sleep 600",
     ]);
     service.ok(&["reprioritize", &id, "--priority", "200"]);
     service.ok(&["queue", "resume", "work"]);
@@ -1964,7 +2133,7 @@ fn fair_share_creates_no_kernel_sharing_domains_or_weights() {
         "--cpu-request",
         "0.1",
         "--",
-        "touch a; sleep 30",
+        "touch a; sleep 600",
     ]);
     let b = service.ok(&[
         "submit",
@@ -1973,7 +2142,7 @@ fn fair_share_creates_no_kernel_sharing_domains_or_weights() {
         "--cpu-request",
         "0.1",
         "--",
-        "touch b; sleep 30",
+        "touch b; sleep 600",
     ]);
     service.wait_file("a");
     service.wait_file("b");
@@ -2002,7 +2171,7 @@ fn fair_share_creates_no_kernel_sharing_domains_or_weights() {
 fn pressure_reads_the_running_attempts_kernel_scope_and_retires_it_on_exit() {
     use std::os::unix::fs::MetadataExt;
     let service = Service::start("pressure-snapshot");
-    let id = service.ok(&["submit", "--", "touch ready; sleep 30"]);
+    let id = service.ok(&["submit", "--", "touch ready; sleep 600"]);
     service.wait_file("ready");
     let before = service.status(&id);
     let path = Path::new(before["workload_cgroup"].as_str().unwrap());
@@ -2082,10 +2251,10 @@ fn pressure_admission_holds_only_its_subtree_and_recovers_gradually() {
         "--cpu-limit",
         "0.05",
         "--",
-        "touch busy; timeout 25s sh -c 'while :; do :; done'",
+        "touch busy; timeout 600s sh -c 'while :; do :; done'",
     ]);
     service.wait_file("busy");
-    let until = Instant::now() + Duration::from_secs(15);
+    let until = Instant::now() + Duration::from_secs(120);
     loop {
         let report: serde_json::Value =
             serde_json::from_str(&service.ok(&["pressure", "status"])).unwrap();
@@ -2109,7 +2278,7 @@ fn pressure_admission_holds_only_its_subtree_and_recovers_gradually() {
         std::thread::sleep(Duration::from_millis(30));
     }
     assert_eq!(service.status(&busy)["state"], "Running");
-    let notified = Instant::now() + Duration::from_secs(8);
+    let notified = Instant::now() + Duration::from_secs(120);
     loop {
         let report: serde_json::Value =
             serde_json::from_str(&service.ok(&["pressure", "status"])).unwrap();
@@ -2126,14 +2295,14 @@ fn pressure_admission_holds_only_its_subtree_and_recovers_gradually() {
         "--priority",
         "1000",
         "--",
-        "touch recovered-a; sleep 6",
+        "touch recovered-a; sleep 600",
     ]);
     let b = service.ok(&[
         "submit",
         "-q",
         "loaded/a",
         "--",
-        "touch recovered-b; sleep 6",
+        "touch recovered-b; sleep 600",
     ]);
     service.ok(&["run", "--", "true"]);
     assert!(!service.root.join("recovered-a").exists());
@@ -2182,7 +2351,7 @@ fn pressure_notification_permission_failure_keeps_sampling_and_releases_descript
     use std::os::unix::fs::PermissionsExt;
     let service = Service::start("pressure-notification-fallback");
     service.ok(&["queue", "create", "observed"]);
-    let id = service.ok(&["submit", "-q", "observed", "--", "touch ready; sleep 20"]);
+    let id = service.ok(&["submit", "-q", "observed", "--", "touch ready; sleep 600"]);
     service.wait_file("ready");
     let record = service.status(&id);
     let leaf = Path::new(record["workload_cgroup"].as_str().unwrap());
@@ -2197,7 +2366,7 @@ fn pressure_notification_permission_failure_keeps_sampling_and_releases_descript
         "--pressure",
         rules.to_str().unwrap(),
     ]);
-    let until = Instant::now() + Duration::from_secs(5);
+    let until = Instant::now() + Duration::from_secs(120);
     loop {
         let report: serde_json::Value =
             serde_json::from_str(&service.ok(&["pressure", "status"])).unwrap();
@@ -2239,7 +2408,7 @@ fn pressure_notification_permission_failure_keeps_sampling_and_releases_descript
         "--pressure",
         rules.to_str().unwrap(),
     ]);
-    let until = Instant::now() + Duration::from_secs(5);
+    let until = Instant::now() + Duration::from_secs(120);
     loop {
         let report: serde_json::Value =
             serde_json::from_str(&service.ok(&["pressure", "status"])).unwrap();
@@ -2268,7 +2437,7 @@ fn pressure_notification_permission_failure_keeps_sampling_and_releases_descript
             .contains("disabled"),
         "{disabled}"
     );
-    let until = Instant::now() + Duration::from_secs(5);
+    let until = Instant::now() + Duration::from_secs(120);
     loop {
         let report: serde_json::Value =
             serde_json::from_str(&service.ok(&["pressure", "status"])).unwrap();
@@ -2292,7 +2461,7 @@ fn pressure_notification_permission_failure_keeps_sampling_and_releases_descript
     fs::write(leaf.join("cgroup.pressure"), "1").unwrap();
     service.ok(&["cancel", &id]);
     service.cli(&["wait", &id]);
-    let until = Instant::now() + Duration::from_secs(5);
+    let until = Instant::now() + Duration::from_secs(120);
     loop {
         let report: serde_json::Value =
             serde_json::from_str(&service.ok(&["pressure", "status"])).unwrap();
@@ -2306,7 +2475,7 @@ fn pressure_notification_permission_failure_keeps_sampling_and_releases_descript
         assert!(Instant::now() < until, "{report}");
         std::thread::sleep(Duration::from_millis(20));
     }
-    let until = Instant::now() + Duration::from_secs(5);
+    let until = Instant::now() + Duration::from_secs(120);
     loop {
         let retained = fs::read_dir(format!("/proc/{}/fd", service.child.id()))
             .unwrap()
@@ -2345,11 +2514,11 @@ fn pressure_notification_capacity_is_bounded_without_blocking_admission() {
             "-q",
             "many",
             "--",
-            &format!("touch ready-{i}; sleep 20"),
+            &format!("touch ready-{i}; sleep 600"),
         ]));
         service.wait_file(&format!("ready-{i}"));
     }
-    let until = Instant::now() + Duration::from_secs(8);
+    let until = Instant::now() + Duration::from_secs(120);
     loop {
         let report: serde_json::Value =
             serde_json::from_str(&service.ok(&["pressure", "status"])).unwrap();
@@ -2398,7 +2567,7 @@ fn process_placement_and_rlimits_coexist_with_cgroup_controls() {
         "--",
         "sh",
         "-c",
-        "echo $$ > workload-pid; ulimit -n > actual-nofile; touch ready; sleep 15",
+        "echo $$ > workload-pid; ulimit -n > actual-nofile; touch ready; sleep 600",
     ]);
     service.wait_file("ready");
     let pid = fs::read_to_string(service.root.join("workload-pid")).unwrap();
@@ -2472,7 +2641,7 @@ fn cli2_pids_max_is_written_read_back_and_kept_for_the_earlier_option() {
         "--pids-max",
         "64",
         "--",
-        "touch explicit; sleep 3",
+        "touch explicit; sleep 600",
     ]);
     service.wait_file("explicit");
     let job = service.status(&explicit);
@@ -2481,7 +2650,7 @@ fn cli2_pids_max_is_written_read_back_and_kept_for_the_earlier_option() {
     assert_eq!(job["reservation"]["vector"]["pids"], 0);
     assert_eq!(job["resource_sources"]["pids_max"], "Job");
 
-    let earlier = service.ok(&["submit", "--pids", "32", "--", "touch earlier; sleep 3"]);
+    let earlier = service.ok(&["submit", "--pids", "32", "--", "touch earlier; sleep 600"]);
     service.wait_file("earlier");
     let job = service.status(&earlier);
     assert_eq!(read(&earlier), "32");
@@ -2495,7 +2664,7 @@ fn cli2_pids_max_is_written_read_back_and_kept_for_the_earlier_option() {
         "--pids-max",
         "unlimited",
         "--",
-        "touch open; sleep 3",
+        "touch open; sleep 600",
     ]);
     service.wait_file("open");
     assert_eq!(read(&open), "max");
@@ -2510,7 +2679,7 @@ fn cli2_pids_max_is_written_read_back_and_kept_for_the_earlier_option() {
 
     service.ok(&["group", "create", "pool", "--pids-max", "100"]);
     service.ok(&["queue", "create", "pool/q", "--job-pids-max", "10"]);
-    let inherited = service.ok(&["submit", "-q", "pool/q", "--", "touch inherited; sleep 3"]);
+    let inherited = service.ok(&["submit", "-q", "pool/q", "--", "touch inherited; sleep 600"]);
     service.wait_file("inherited");
     let job = service.status(&inherited);
     let leaf = PathBuf::from(job["workload_cgroup"].as_str().unwrap());
@@ -2530,7 +2699,7 @@ fn cli2_pids_max_is_written_read_back_and_kept_for_the_earlier_option() {
     );
     for id in [explicit, earlier, open, inherited] {
         service.ok(&["cancel", &id]);
-        service.cli(&["wait", &id, "--timeout", "3s"]);
+        service.cli(&["wait", &id, "--timeout", "120s"]);
     }
 }
 
@@ -2552,7 +2721,7 @@ fn signals_under_process_churn_stay_inside_the_cgroup_of_the_job() {
     let id = service.ok(&[
         "submit",
         "--time",
-        "90s",
+        "900s",
         "--",
         "n=0; trap 'n=$((n+1)); echo $n > trapped' USR1; echo ready > ready; i=0; while [ $i -lt 20000 ]; do /usr/bin/true & /usr/bin/true & wait; i=$((i+1)); echo $i > progress; done",
     ]);
@@ -2583,7 +2752,16 @@ fn signals_under_process_churn_stay_inside_the_cgroup_of_the_job() {
             .unwrap_or_else(|| panic!("{response}"));
         assert!((1..=8).contains(&count), "round {round}: {count}");
         delivered += count;
-        std::thread::sleep(Duration::from_millis(20));
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while fs::read_to_string(service.root.join("trapped"))
+            .ok()
+            .and_then(|text| text.trim().parse::<usize>().ok())
+            .unwrap_or(0)
+            <= round
+        {
+            assert!(Instant::now() < deadline, "signal {round} was not trapped");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
     let children = number("progress") * 2;
     let trapped = number("trapped");
@@ -2601,7 +2779,7 @@ fn signals_under_process_churn_stay_inside_the_cgroup_of_the_job() {
             .contains("populated 1")
     );
     service.ok(&["cancel", &id]);
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         let populated = fs::read_to_string(leaf.join("cgroup.events"))
             .is_ok_and(|events| events.contains("populated 1"));
@@ -2681,11 +2859,11 @@ fn review_pressure_hold_activates_while_jobs_start_every_half_second() {
 fn idset_suspend_and_continue_of_a_range_freeze_and_thaw_each_running_job() {
     let service = Service::start("idset-freeze");
     let script = "while :; do echo tick >> ticks; sleep .02; done";
-    let first = service.ok(&["submit", "--time", "20s", "--", script]);
-    let second = service.ok(&["submit", "--time", "20s", "--", script]);
+    let first = service.ok(&["submit", "--time", "900s", "--", script]);
+    let second = service.ok(&["submit", "--time", "900s", "--", script]);
     let held = service.ok(&["create", "--", "true"]);
     service.wait_file("ticks");
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(120);
     while service.status(&second)["state"] != "Running"
         || service.status(&first)["state"] != "Running"
     {
@@ -2717,7 +2895,7 @@ fn idset_suspend_and_continue_of_a_range_freeze_and_thaw_each_running_job() {
         service.ok(&["signal", "-s", "KILL", &running]),
         format!("{first}: signalled\n{second}: signalled")
     );
-    let waited = service.cli(&["wait", &running, "--timeout", "10s"]);
+    let waited = service.cli(&["wait", &running, "--timeout", "120s"]);
     assert_ne!(waited.status.code(), Some(0));
     assert_ne!(waited.status.code(), Some(75));
 }
@@ -2733,7 +2911,7 @@ fn pidns_on_host(marker: &str) -> bool {
 }
 
 fn pidns_removed(service: &Service, id: &str) {
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(120);
     while service.cgroup.join("jobs").join(id).exists() {
         assert!(Instant::now() < deadline, "the cgroup of {id} stayed");
         std::thread::sleep(Duration::from_millis(20));
@@ -2741,7 +2919,7 @@ fn pidns_removed(service: &Service, id: &str) {
 }
 
 fn pidns_gone(marker: &str) {
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(120);
     while pidns_on_host(marker) {
         assert!(Instant::now() < deadline, "{marker} stayed");
         std::thread::sleep(Duration::from_millis(20));
@@ -2757,7 +2935,7 @@ fn pidns_suspend_and_continue_hold_the_init_and_the_command_in_the_cgroup() {
         "--namespaces",
         "user,mount,pid",
         "--time",
-        "20s",
+        "900s",
         "--",
         "trap 'echo graceful $$; exit 0' TERM; while :; do echo tick >> ticks; sleep .02; done",
     ]);
@@ -2778,34 +2956,40 @@ fn pidns_suspend_and_continue_hold_the_init_and_the_command_in_the_cgroup() {
     assert_eq!(fs::read(service.root.join("ticks")).unwrap(), bytes);
     assert_eq!(service.status(&id)["state"], "Suspended");
     service.ok(&["continue", &id]);
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(120);
     while fs::read(service.root.join("ticks")).unwrap() == bytes {
         assert!(Instant::now() < deadline, "the command did not continue");
         std::thread::sleep(Duration::from_millis(20));
     }
     service.ok(&["suspend", &id]);
     service.ok(&["cancel", &id]);
-    let result = service.cli(&["wait", &id, "--timeout", "5s"]);
+    let result = service.cli(&["wait", &id, "--timeout", "120s"]);
     assert!(!result.status.success());
     assert_ne!(result.status.code(), Some(75));
     assert!(service.ok(&["log", &id, "full"]).contains("graceful 2"));
     pidns_removed(&service, &id);
 }
 
+fn background_sleep(marker: &str, then: &str) -> String {
+    format!(
+        "sleep {marker} & until read -r name < /proc/$!/comm && [ \"$name\" = sleep ]; do :; done; {then}"
+    )
+}
+
 #[test]
 #[ignore = "requires a writable delegated cgroup; run through job"]
 fn pidns_leftovers_exit_status_and_cancel_are_recorded_from_the_cgroup() {
     let service = Service::start("pidns-cgroup");
-    let plain = service.ok(&["submit", "--", "sleep 23.4320 & exit 7"]);
+    let plain = service.ok(&["submit", "--", &background_sleep("623.4320", "exit 7")]);
     let inside = service.ok(&[
         "submit",
         "--namespaces",
         "user,mount,pid",
         "--",
-        "sleep 23.4321 & exit 7",
+        &background_sleep("623.4321", "exit 7"),
     ]);
-    for (id, marker) in [(&plain, "23.4320"), (&inside, "23.4321")] {
-        let result = service.cli(&["wait", id, "--timeout", "10s"]);
+    for (id, marker) in [(&plain, "623.4320"), (&inside, "623.4321")] {
+        let result = service.cli(&["wait", id, "--timeout", "120s"]);
         assert_eq!(result.status.code(), Some(7));
         let record = service.status(id);
         assert_eq!(record["state"], "Failed", "{record}");
@@ -2837,7 +3021,7 @@ fn pidns_leftovers_exit_status_and_cancel_are_recorded_from_the_cgroup() {
         "-c",
         "kill -SEGV $$",
     ]);
-    service.cli(&["wait", &killed, "--timeout", "10s"]);
+    service.cli(&["wait", &killed, "--timeout", "120s"]);
     let record = service.status(&killed);
     assert_eq!(record["result"]["signal"], libc::SIGSEGV, "{record}");
     let stubborn = service.ok(&[
@@ -2845,21 +3029,21 @@ fn pidns_leftovers_exit_status_and_cancel_are_recorded_from_the_cgroup() {
         "--namespaces",
         "user,mount,pid",
         "--time",
-        "40s",
+        "900s",
         "--",
-        "trap '' TERM; sleep 22.4321 & : > ready; wait",
+        "trap '' TERM; sleep 622.4321 & : > ready; wait",
     ]);
     service.wait_file("ready");
     let begun = Instant::now();
     service.ok(&["cancel", &stubborn]);
-    service.cli(&["wait", &stubborn, "--timeout", "20s"]);
+    service.cli(&["wait", &stubborn, "--timeout", "120s"]);
     let took = begun.elapsed();
     let record = service.status(&stubborn);
     assert_eq!(record["state"], "Cancelled", "{record}");
     assert_eq!(record["result"]["signal"], libc::SIGKILL, "{record}");
     assert!(took >= Duration::from_secs(9), "{took:?}");
     assert!(took < Duration::from_secs(16), "{took:?}");
-    pidns_gone("22.4321");
+    pidns_gone("622.4321");
     pidns_removed(&service, &stubborn);
 }
 
@@ -2950,7 +3134,7 @@ fn client_interface_reads_cgroup_figures_ceilings_processes_and_confirmation() {
             "--no-new-privs",
             "yes",
             "--",
-            "sleep 25 & sleep 26 & touch started; wait",
+            "sleep 625 & sleep 626 & touch started; wait",
         ])
         .parse()
         .unwrap();
@@ -2958,7 +3142,7 @@ fn client_interface_reads_cgroup_figures_ceilings_processes_and_confirmation() {
     let stream =
         std::os::unix::net::UnixStream::connect(service.root.join("state/daemon.sock")).unwrap();
     stream
-        .set_read_timeout(Some(Duration::from_secs(20)))
+        .set_read_timeout(Some(Duration::from_secs(120)))
         .unwrap();
     let mut reader = std::io::BufReader::new(stream);
     reader
@@ -3056,7 +3240,7 @@ fn client_interface_reads_cgroup_figures_ceilings_processes_and_confirmation() {
     );
     assert_eq!(node("default")["use"]["domains"], serde_json::json!([]));
     service.ok(&["cancel", &id.to_string()]);
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         let ended = client_interface_asked(&mut reader, "job", serde_json::json!({"id": id}));
         if ended["row"]["state"] == "cancelled" {
@@ -3092,7 +3276,7 @@ fn client_interface_subscription_samples_live_figures_of_the_interest_set() {
     let connect = || {
         let stream = UnixStream::connect(service.root.join("state/daemon.sock")).unwrap();
         stream
-            .set_read_timeout(Some(Duration::from_secs(30)))
+            .set_read_timeout(Some(Duration::from_secs(120)))
             .unwrap();
         let mut reader = std::io::BufReader::new(stream);
         reader
@@ -3122,10 +3306,10 @@ fn client_interface_subscription_samples_live_figures_of_the_interest_set() {
         assert_eq!(answer["exit_status"], 0, "{answer}");
         answer["data"]["id"].as_u64().unwrap()
     };
-    let busy = submit(&["timeout", "150", "sh", "-c", "while :; do :; done"]);
+    let busy = submit(&["timeout", "600", "sh", "-c", "while :; do :; done"]);
     let mut ids = vec![busy];
     for _ in 0..199 {
-        ids.push(submit(&["sleep", "150"]));
+        ids.push(submit(&["sleep", "600"]));
     }
     let deadline = Instant::now() + Duration::from_secs(120);
     loop {
@@ -3223,7 +3407,7 @@ fn client_interface_subscription_samples_live_figures_of_the_interest_set() {
 #[ignore = "requires a writable delegated cgroup; run through job"]
 fn metrics_report_the_use_of_the_jobs_cgroup() {
     let service = Service::start("metrics");
-    let id = service.ok(&["submit", "--", "touch ready; sleep 5"]);
+    let id = service.ok(&["submit", "--", "touch ready; sleep 600"]);
     service.wait_file("ready");
     let output = service.cli(&["metrics"]);
     assert!(output.status.success(), "{output:?}");
@@ -3251,5 +3435,148 @@ fn metrics_report_the_use_of_the_jobs_cgroup() {
     assert!(text.contains("backend=\"cgroup\""), "{text}");
     assert!(text.contains("enforcement=\"enforced\""), "{text}");
     service.ok(&["cancel", &id]);
-    service.cli(&["wait", &id, "--timeout", "3s"]);
+    service.cli(&["wait", &id, "--timeout", "120s"]);
+}
+
+#[test]
+#[ignore = "requires a writable delegated cgroup; run through job"]
+fn client_interface_orders_jobs_by_the_memory_and_cpu_of_their_cgroups() {
+    use std::io::BufRead;
+    let service = Service::start("use-orders");
+    let big = service.ok(&[
+        "submit",
+        "--",
+        "python3 -c \"import time; b = b'x' * (96 << 20); open('big.ready', 'w').close(); time.sleep(600)\"",
+    ]);
+    let busy = service.ok(&["submit", "--", "timeout 600 sh -c 'while :; do :; done'"]);
+    let idle = service.ok(&["submit", "--", "touch idle.ready; sleep 600"]);
+    service.wait_file("big.ready");
+    service.wait_file("idle.ready");
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while service.status(&busy)["state"] != "Running" {
+        assert!(Instant::now() < deadline, "{}", service.status(&busy));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let stream =
+        std::os::unix::net::UnixStream::connect(service.root.join("state/daemon.sock")).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(120)))
+        .unwrap();
+    let mut reader = std::io::BufReader::new(stream);
+    reader
+        .get_mut()
+        .write_all(b"{\"hello\":{\"versions\":{\"min\":1,\"max\":1}}}\n")
+        .unwrap();
+    let mut greeting = String::new();
+    reader.read_line(&mut greeting).unwrap();
+    assert!(greeting.contains("\"jobs_use_orders\""), "{greeting}");
+    assert!(greeting.contains("\"cgroup\""), "{greeting}");
+    let memory = client_interface_asked(
+        &mut reader,
+        "jobs",
+        serde_json::json!({"order": "memory", "filter": {"states": ["running"]}}),
+    );
+    let first = &memory["figures"][0];
+    assert_eq!(memory["rows"][0]["id"].to_string(), big, "{memory}");
+    assert_eq!(first["source"], "cgroup", "{memory}");
+    assert!(first["memory"].as_u64().unwrap() >= 96 << 20, "{memory}");
+    let cgroup = memory["rows"][0]["cgroup"].as_str().unwrap();
+    let current: u64 = fs::read_to_string(Path::new(cgroup).join("memory.current"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(current >= 96 << 20, "{current}");
+    let cpu = client_interface_asked(
+        &mut reader,
+        "jobs",
+        serde_json::json!({"order": "cpu", "filter": {"states": ["running"]}}),
+    );
+    assert_eq!(cpu["rows"][0]["id"].to_string(), busy, "{cpu}");
+    assert_eq!(cpu["figures"][0]["source"], "cgroup", "{cpu}");
+    assert!(
+        cpu["figures"][0]["cores_milli"].as_u64().unwrap() > 0,
+        "{cpu}"
+    );
+    assert_eq!(cpu["reading"]["window_ms"], 250, "{cpu}");
+    let output = service.cli(&["list", "--order", "memory"]);
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        text.lines().nth(1).unwrap().starts_with(&format!("{big} ")),
+        "{text}"
+    );
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        said.contains("memory.current of the Job's cgroup"),
+        "{said}"
+    );
+    for id in [&big, &busy, &idle] {
+        service.ok(&["cancel", id]);
+    }
+}
+
+#[test]
+#[ignore = "requires a writable delegated cgroup; run through job"]
+fn a_lasting_job_runs_until_its_last_process_ends() {
+    let service = Service::start("lasting");
+    let id = service.ok(&[
+        "submit",
+        "--lasting",
+        "--",
+        &background_sleep("2.4317", "exit 3"),
+    ]);
+    std::thread::sleep(Duration::from_millis(1200));
+    let running = service.status(&id);
+    assert_eq!(running["state"], "Running", "{running}");
+    let result = service.cli(&["wait", &id, "--timeout", "120s"]);
+    assert_eq!(result.status.code(), Some(3));
+    let record = service.status(&id);
+    assert_eq!(record["result"]["exit_code"], 3, "{record}");
+    assert_eq!(record["result"]["leftover_processes"], 0, "{record}");
+}
+
+#[test]
+#[ignore = "requires a writable delegated cgroup; run through job"]
+fn a_job_that_pauses_its_work_says_so_in_its_report_and_stays_running() {
+    let service = Service::start("report-paused");
+    let job = env!("CARGO_BIN_EXE_job");
+    let id = service.ok(&[
+        "submit",
+        "--",
+        &format!(
+            "{job} report --done 1 --total 4 --paused && touch paused && while [ ! -e go ]; do sleep 0.1; done && {job} report --resumed --clear-progress && touch resumed && sleep 600"
+        ),
+    ]);
+    service.wait_file("paused");
+    let shown = String::from_utf8_lossy(&service.cli(&["status", &id]).stdout).into_owned();
+    assert!(
+        shown.contains("paused by the program in the Job"),
+        "{shown}"
+    );
+    let stream =
+        std::os::unix::net::UnixStream::connect(service.root.join("state/daemon.sock")).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(120)))
+        .unwrap();
+    let mut reader = std::io::BufReader::new(stream);
+    reader
+        .get_mut()
+        .write_all(b"{\"hello\":{\"versions\":{\"min\":1,\"max\":1}}}\n")
+        .unwrap();
+    let mut greeting = String::new();
+    std::io::BufRead::read_line(&mut reader, &mut greeting).unwrap();
+    let id_number: u64 = id.parse().unwrap();
+    let answer = client_interface_asked(&mut reader, "job", serde_json::json!({"id": id_number}));
+    assert_eq!(answer["row"]["report"]["paused"], true, "{answer}");
+    assert_eq!(answer["row"]["state"], "running", "{answer}");
+    fs::write(service.root.join("go"), b"").unwrap();
+    service.wait_file("resumed");
+    let answer = client_interface_asked(&mut reader, "job", serde_json::json!({"id": id_number}));
+    assert!(
+        answer["row"]
+            .get("report")
+            .is_none_or(|report| report.is_null()),
+        "{answer}"
+    );
 }

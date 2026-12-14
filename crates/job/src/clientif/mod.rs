@@ -10,27 +10,38 @@ use crate::daemon::Shared;
 use crate::daemon::client_service;
 use crate::model::Backend;
 
-mod args;
-mod base64;
+pub mod args;
+pub(crate) mod base64;
 pub mod changes;
+mod channel;
 mod command;
 pub mod confirmed;
+pub mod figures;
+mod grammar;
+mod grant;
 pub mod index;
 pub mod invocation;
 mod jobs;
 pub mod measure;
 mod messages;
+mod names;
 mod native;
 mod output;
+mod peer;
 mod processes;
+mod recall;
 mod record;
+pub mod report;
+mod route;
 mod row;
 mod sample;
-mod spell;
+pub mod scoped;
+pub(crate) mod spell;
 mod subscribe;
 mod table;
 mod totals;
 pub mod tree;
+mod watch;
 
 pub use messages::message;
 
@@ -46,6 +57,7 @@ const TURN: Duration = Duration::from_millis(50);
 const WAITING: usize = 64;
 const WAITING_BYTES: usize = 2 * LINE_IN;
 const SHORT: usize = 4096;
+const USE_ORDERS: &str = "jobs_use_orders";
 const REQUESTS: &[&str] = &[
     "subscribe",
     "interest",
@@ -58,6 +70,15 @@ const REQUESTS: &[&str] = &[
     "commands",
     "command",
     "native",
+    "grammar",
+    "names",
+    "claim",
+    "route",
+    "job_of",
+    "peer",
+    "verify",
+    "act",
+    "report",
 ];
 
 static OPEN: Mutex<BTreeMap<u32, usize>> = Mutex::new(BTreeMap::new());
@@ -162,8 +183,10 @@ fn greeting(shared: &Shared, version: u64, peer: crate::durability::peer::Peer) 
     let own = unsafe { libc::geteuid() };
     let service = facts.service.as_ref();
     let mut capabilities: Vec<&str> = REQUESTS.to_vec();
+    capabilities.push(USE_ORDERS);
     if facts.backend == Backend::Cgroup {
         capabilities.push("cgroup");
+        capabilities.push("io_devices");
     }
     if service.is_some_and(|service| service.socket_group.is_some()) {
         capabilities.push("socket_group");
@@ -182,6 +205,11 @@ fn greeting(shared: &Shared, version: u64, peer: crate::durability::peer::Peer) 
             "uid": service.map_or(own, |service| service.uid),
             "socket_rule": service.map_or("", |service| service.socket_rule.as_str()),
             "socket_group": service.and_then(|service| service.socket_group.clone()),
+            "level": service.map_or("direct", |service| service.level.name()),
+            "pid": service.map_or(0, |service| service.pid),
+            "idle_ms": service.and_then(|service| service.idle_ms),
+            "refused": service.map(|service| service.refused.clone()).unwrap_or_default(),
+            "summary": service.map(|service| service.level.summary()).unwrap_or_default(),
         },
         "backend": match facts.backend {
             Backend::Cgroup => "cgroup",
@@ -275,6 +303,16 @@ impl Lines {
         self.kept().or_else(|| self.taken(wait))
     }
 
+    fn over(stream: UnixStream) -> Self {
+        Self {
+            reader: BufReader::new(stream),
+            partial: Vec::new(),
+            waiting: VecDeque::new(),
+            held: 0,
+            ended: false,
+        }
+    }
+
     fn next(&mut self) -> Read {
         if let Some(read) = self.kept() {
             return read;
@@ -342,6 +380,24 @@ impl Lines {
     }
 }
 
+fn job_of(
+    shared: &Shared,
+    args: &Map<String, Value>,
+    viewer: Option<u32>,
+) -> Result<String, String> {
+    let pid = args
+        .get("pid")
+        .and_then(Value::as_i64)
+        .and_then(|pid| i32::try_from(pid).ok())
+        .filter(|pid| *pid > 0)
+        .ok_or_else(|| message("job_of needs `pid`: the number of a process"))?;
+    let job = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
+        .ok()
+        .and_then(|cgroup| shared.job_of_cgroup(&cgroup))
+        .filter(|id| !shared.foreign(*id, viewer));
+    Ok(json!({"pid": pid, "job": job}).to_string())
+}
+
 fn unreadable(detail: &str) -> Step {
     Step::Close(failure(
         &message(
@@ -367,7 +423,12 @@ struct Talk {
     subscription: Option<subscribe::Subscription>,
 }
 
-fn answered(shared: &Arc<Shared>, line: &[u8], talk: &mut Talk) -> io::Result<Step> {
+fn answered(
+    shared: &Arc<Shared>,
+    line: &[u8],
+    talk: &mut Talk,
+    inflight: &mut Option<crate::service::stop::Inflight>,
+) -> io::Result<Step> {
     if std::str::from_utf8(line).is_err() {
         return Ok(unreadable(&message("it is not valid UTF-8")));
     }
@@ -380,6 +441,31 @@ fn answered(shared: &Arc<Shared>, line: &[u8], talk: &mut Talk) -> io::Result<St
     let Some(Value::Number(id)) = request.get("id") else {
         return Ok(unreadable(&message("id is missing or not a number")));
     };
+    let language = match request.get("language") {
+        None => None,
+        Some(Value::String(tag)) if crate::reader::well_shaped(tag) => Some(tag.as_str()),
+        Some(_) => {
+            return Ok(Step::Answer(format!(
+                "{{\"re\":{id},\"error\":{}}}",
+                json!({"message": crate::reader::within(Some("en"), || message(
+                    "language is not a BCP 47 tag such as en or de-DE: subtags of 1 to 8 letters or digits joined by -, the first of 2 to 8 letters, at most 64 bytes"
+                ))})
+            )));
+        }
+    };
+    crate::reader::within(language, || {
+        answered_in_language(shared, &request, op, id, talk, inflight)
+    })
+}
+
+fn answered_in_language(
+    shared: &Arc<Shared>,
+    request: &Map<String, Value>,
+    op: &str,
+    id: &Number,
+    talk: &mut Talk,
+    inflight: &mut Option<crate::service::stop::Inflight>,
+) -> io::Result<Step> {
     let refused = |text: String| {
         Step::Answer(format!(
             "{{\"re\":{id},\"error\":{}}}",
@@ -392,18 +478,30 @@ fn answered(shared: &Arc<Shared>, line: &[u8], talk: &mut Talk) -> io::Result<St
         Some(Value::Object(args)) => args,
         Some(_) => return Ok(refused(message("args is not an object"))),
     };
-    let result = match op.as_str() {
+    if matches!(op, "subscribe" | "jobs" | "tree" | "totals") {
+        crate::daemon::caught_up(shared);
+    }
+    let viewer = crate::users::restricted(talk.uid);
+    let named = args.get("id").and_then(Value::as_u64);
+    if let Some(id) = named
+        && matches!(op, "output" | "job" | "processes")
+        && shared.foreign(id, viewer)
+    {
+        return Ok(refused(crate::users::foreign_job(id)));
+    }
+    let result = match op {
         "output" if talk.subscription.is_some() => Err(message(
             "output is not accepted on a connection that has a subscription; use a second connection",
         )),
         "output" => {
+            inflight.take();
             output::serve(shared, id, args, &mut talk.lines, &mut talk.writer)?;
             return Ok(Step::Served);
         }
         "subscribe" if talk.subscription.is_some() => Err(message(
             "this connection has a subscription already; a connection carries one",
         )),
-        "subscribe" => subscribe::subscribe(shared, talk.uid, args).map(|(answer, started)| {
+        "subscribe" => subscribe::subscribe(shared, talk.uid, viewer, args).map(|(answer, started)| {
             talk.subscription = started;
             answer
         }),
@@ -413,15 +511,64 @@ fn answered(shared: &Arc<Shared>, line: &[u8], talk: &mut Talk) -> io::Result<St
                 "interest needs a subscription on the same connection; send subscribe first",
             )),
         },
+        "claim" => {
+            inflight.take();
+            channel::claim(
+                shared,
+                id,
+                &talk.writer,
+                crate::durability::peer::current(),
+                args.get("kind").and_then(Value::as_str) == Some("mandate"),
+            )?;
+            return Ok(Step::Served);
+        }
+        "job_of" => job_of(shared, args, viewer),
+        "peer" => {
+            inflight.take();
+            peer::serve(shared, id, &mut talk.lines, &mut talk.writer)?;
+            return Ok(Step::Served);
+        }
+        "verify" => {
+            inflight.take();
+            grant::verify(shared, id, args, &mut talk.lines, &mut talk.writer)?;
+            return Ok(Step::Served);
+        }
+        "act" => {
+            inflight.take();
+            grant::act(shared, id, args, &mut talk.writer)?;
+            return Ok(Step::Served);
+        }
+        "route" => {
+            inflight.take();
+            route::serve(
+                shared,
+                id,
+                args,
+                &mut talk.lines,
+                &mut talk.writer,
+                talk.uid,
+                None,
+            )?;
+            return Ok(Step::Served);
+        }
         "end" => stopped(args),
-        "jobs" => jobs::answer(shared, args),
+        "jobs" => jobs::answer(shared, args, viewer),
         "job" => record::answer(shared, args),
-        "tree" => tree::answer(shared),
+        "report" => report::answer(shared, args),
+        "tree" => tree::answer(shared, viewer),
         "processes" => processes::answer(shared, args),
-        "totals" => Ok(totals::answer(shared)),
+        "totals" => Ok(totals::answer(shared, viewer)),
         "commands" => table::answer(args).map(|answer| answer.to_string()),
         "command" => command::answer(shared, args),
-        "native" => native::answer(shared, args),
+        "native" => native::answer(shared, args, viewer),
+        "grammar" => grammar::answer(shared, args).map(|answer| answer.to_string()),
+        "names" => names::answer(
+            shared,
+            args,
+            viewer,
+            None,
+            &names::caller(shared, &talk.writer, talk.uid),
+        ),
         unknown => Err(message(
             "this service does not know the request `{op}`; the capabilities in the greeting list what it answers",
         )
@@ -493,7 +640,7 @@ fn welcome(shared: &Shared, line: &[u8]) -> Result<(String, Slot, u32), String> 
                 }
             })
             .collect();
-        eprintln!(
+        crate::service::log::info(&format!(
             "job daemon: {}",
             message(
                 "client interface: {client} connected as user {uid}, process {pid}, version {version}"
@@ -502,7 +649,7 @@ fn welcome(shared: &Shared, line: &[u8]) -> Result<(String, Slot, u32), String> 
             .replace("{uid}", &peer.uid.to_string())
             .replace("{pid}", &peer.pid.to_string())
             .replace("{version}", &version.to_string())
-        );
+        ));
     }
     Ok((greeting(shared, version, peer), slot, peer.uid))
 }
@@ -558,11 +705,17 @@ pub fn serve(
         match read {
             Read::End => return Ok(()),
             Read::Long => return send(&mut talk.writer, &too_long()),
-            Read::Line(line) => match answered(shared, &line, &mut talk)? {
-                Step::Answer(answer) => send(&mut talk.writer, &answer)?,
-                Step::Served => {}
-                Step::Close(refusal) => return send(&mut talk.writer, &refusal),
-            },
+            Read::Line(line) => {
+                let mut inflight = Some(crate::service::stop::inflight());
+                if crate::service::stop::stopping() {
+                    return Ok(());
+                }
+                match answered(shared, &line, &mut talk, &mut inflight)? {
+                    Step::Answer(answer) => send(&mut talk.writer, &answer)?,
+                    Step::Served => {}
+                    Step::Close(refusal) => return send(&mut talk.writer, &refusal),
+                }
+            }
         }
     }
 }

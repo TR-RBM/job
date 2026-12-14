@@ -264,7 +264,8 @@ pub fn space_of(path: &Path) -> Option<(Mount, Space)> {
 
 pub fn filesystem_floor(size: u64) -> u64 {
     const FLOOR_SHARE_PERCENT: u64 = 5;
-    size / 100 * FLOOR_SHARE_PERCENT
+    const FLOOR_CEILING: u64 = 10 << 30;
+    (size / 100 * FLOOR_SHARE_PERCENT).min(FLOOR_CEILING)
 }
 
 pub fn host_memory_floor(total: u64) -> u64 {
@@ -340,6 +341,12 @@ mod tests {
     fn the_filesystem_floor_is_five_percent_of_its_size() {
         assert_eq!(filesystem_floor(136_901_013_504), 1_369_010_135 * 5);
         assert_eq!(filesystem_floor(10 << 20), (10 << 20) / 100 * 5);
+    }
+
+    #[test]
+    fn the_filesystem_floor_of_a_large_file_system_is_ten_gibibytes() {
+        assert_eq!(filesystem_floor(3_720_000_000_000), 10 << 30);
+        assert_eq!(filesystem_floor(200 << 30), 10 << 30);
     }
 
     #[test]

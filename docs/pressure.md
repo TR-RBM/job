@@ -156,11 +156,11 @@ Everything above holds new starts and never ends running work. The `legacy` serv
 
 The service checks every 250 milliseconds. There are three conditions.
 
-**Available memory below the floor.** The floor is 12 % of the host's total memory. The condition holds when `MemAvailable` in `/proc/meminfo` is below that floor and, at the same time, the free swap on disk is at or below 12 % of the total swap on disk. Swap on a zram device is not counted as swap on disk, so on a host with no disk swap the memory figure alone decides.
+**Available memory below the floor.** The floor is 12 % of the host's total memory. The condition holds when `MemAvailable` in `/proc/meminfo` is below that floor and, at the same time, the free swap on disk is at or below 12 % of the total swap on disk. Swap on a zram device is not counted as swap on disk, so on a host with no disk swap only the memory figure counts.
 
 **Sustained memory pressure.** The condition holds when the host's memory pressure, the `full` line's `avg10` in `/proc/pressure/memory`, has been at 60 % or more at every check for 30 seconds. One check below 60 % starts the 30 seconds again. On a kernel without that file this condition never holds.
 
-**A file system below its floor.** The floor is 5 % of the size of the file system. The condition holds for a file system that has less free space than that and holds the working directory of at least one running Job.
+**A file system below its floor.** The floor is 5 % of the size of the file system, and at most 10 GiB. The condition holds for a file system that has less free space than that and holds the working directory of at least one running Job.
 
 ### Which Job is stopped
 

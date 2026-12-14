@@ -60,6 +60,23 @@ pub struct Submitted {
     pub dir: PathBuf,
 }
 
+pub fn target(value: &str) -> Result<String, String> {
+    if value.is_empty()
+        || value.starts_with('-')
+        || value
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control())
+    {
+        return Err(format!(
+            "{}: {value:?}",
+            crate::commands::message(
+                "--on needs USER@HOST or HOST, not beginning with a dash and without spaces or control characters"
+            )
+        ));
+    }
+    Ok(value.to_owned())
+}
+
 pub fn ssh(remote: &Remote) -> Command {
     let mut command = Command::new("ssh");
     command.args(["-T", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=15"]);
@@ -73,7 +90,7 @@ pub fn ssh(remote: &Remote) -> Command {
     for option in &remote.options {
         command.arg("-o").arg(option);
     }
-    command.arg(&remote.target).arg(REMOTE_COMMAND);
+    command.arg("--").arg(&remote.target).arg(REMOTE_COMMAND);
     command
 }
 
@@ -149,7 +166,8 @@ fn expand(path: &Path) -> PathBuf {
 fn daemon(request: Request) -> Result<Response, String> {
     let socket = crate::paths::client_socket()
         .unwrap_or_else(|_| Store::default_root().join(crate::paths::STATE_SOCKET));
-    crate::client::call(&socket, &request).map_err(|e| {
+    crate::ondemand::quiet();
+    crate::client::request(&socket, &request).map_err(|e| {
         format!(
             "the job daemon on {} does not answer ({e}); start it, for example with: systemctl --user start jobd, or: jobd",
             crate::host::hostname()

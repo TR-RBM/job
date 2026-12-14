@@ -8,11 +8,14 @@ fn refused(text: String) -> Response {
 }
 
 impl Daemon {
-    pub(super) fn extended(&mut self, call: Call) -> Response {
+    pub(super) fn extended(&mut self, call: Call, owner: Option<u32>) -> Response {
         match call {
-            Call::List { query } => self.listed(&query),
+            Call::List { query } => self.listed(&query, owner),
             Call::Rows => {
                 let mut view = self.queue_view();
+                if let Some(owner) = owner {
+                    view.jobs.retain(|entry| entry.job.owner == Some(owner));
+                }
                 for entry in &mut view.jobs {
                     crate::cli2::listing::brief(&mut entry.job);
                 }
@@ -21,7 +24,30 @@ impl Daemon {
                 }
             }
             Call::Move { id, queue } => self.moved(id, &queue),
+            Call::Complete { query } => Response::Extended {
+                answer: Box::new(Answer::Candidates {
+                    candidates: crate::cli2::candidates::answer(
+                        &query,
+                        &crate::cli2::candidates::Sources {
+                            jobs: &self.jobs,
+                            store: &self.store,
+                            objects: &self.objects,
+                            presets: &self.config.presets,
+                            network: &self.config.network,
+                            devices: &self.devices,
+                            tree: self.tree.as_ref(),
+                            updates: &self.resource_updates,
+                            services: &self.services,
+                            integrations: &self.integrations,
+                            viewer: owner,
+                        },
+                    ),
+                }),
+            },
             Call::Set { .. } => refused(crate::idset::message("a set of Job IDs is needed")),
+            Call::Integration { call } => self.integration(call),
+            Call::Mandate { call } => self.mandate(call),
+            Call::History { call } => self.history_call(call),
             Call::Metrics => refused(crate::metrics::message(
                 "the service gave an unexpected answer",
             )),
@@ -44,13 +70,63 @@ impl Daemon {
         }
     }
 
-    fn listed(&self, query: &Query) -> Response {
+    fn listed(&self, query: &Query, owner: Option<u32>) -> Response {
+        if let Some(word) = &query.order {
+            return refused(
+                message("--order: `{word}` is not an order; write memory or cpu")
+                    .replace("{word}", word),
+            );
+        }
+        let limit = usize::try_from(query.limit.clamp(1, crate::cli2::listing::MAX_LIMIT))
+            .unwrap_or(usize::MAX);
+        let mut jobs: Vec<QueueEntry> = Vec::new();
+        let carried_asked = query
+            .labels
+            .iter()
+            .any(|(key, _)| key == crate::management::CARRIED_LABEL);
+        let more = match self.walked(query, false, |entry| {
+            if owner.is_some() && entry.job.owner != owner {
+                return true;
+            }
+            if !carried_asked && crate::management::carried(&entry.job) {
+                return true;
+            }
+            if jobs.len() == limit {
+                return false;
+            }
+            jobs.push(entry);
+            true
+        }) {
+            Ok(more) => more,
+            Err(text) => return refused(text),
+        };
+        jobs.reverse();
+        Response::Extended {
+            answer: Box::new(Answer::Jobs {
+                listing: Listing {
+                    schema_version: 1,
+                    jobs,
+                    more,
+                    order: None,
+                    figures: None,
+                    reading: None,
+                },
+            }),
+        }
+    }
+
+    fn walked(
+        &self,
+        query: &Query,
+        live_only: bool,
+        mut take: impl FnMut(QueueEntry) -> bool,
+    ) -> Result<bool, String> {
         if let Some(unknown) = query
             .states
             .iter()
             .find(|name| !STATES.contains(&name.as_str()))
         {
-            return refused(format!("unknown Job state {unknown}"));
+            return Err(format!("unknown Job state {unknown}"));
         }
         let queue = match &query.queue {
             Some(path) => match self.objects.resolve(path) {
@@ -58,16 +134,12 @@ impl Daemon {
                     Some(self.objects.path(id))
                 }
                 _ => {
-                    return refused(
-                        message("there is no Queue `{word}`")
-                            .replace("{word}", path.trim_start_matches('/')),
-                    );
+                    return Err(message("there is no Queue `{word}`")
+                        .replace("{word}", path.trim_start_matches('/')));
                 }
             },
             None => None,
         };
-        let limit = usize::try_from(query.limit.clamp(1, crate::cli2::listing::MAX_LIMIT))
-            .unwrap_or(usize::MAX);
         let wanted = |job: &Job| {
             query.states.iter().any(|name| name == state_name(job))
                 && queue
@@ -82,9 +154,7 @@ impl Daemon {
                 })
         };
         let now = crate::shim::now_ms();
-        let mut jobs: Vec<QueueEntry> = Vec::new();
-        let mut more = false;
-        let stored = if query.states.iter().any(|name| ended(name)) {
+        let stored = if !live_only && query.states.iter().any(|name| ended(name)) {
             self.store.job_ids()
         } else {
             Vec::new()
@@ -93,13 +163,12 @@ impl Daemon {
         ids.sort_unstable();
         ids.dedup();
         if let Some(text) = &query.ids {
-            match crate::idset::parse(&[text.as_str()]) {
-                Ok(set) => ids.retain(|id| set.ids.binary_search(id).is_ok()),
-                Err(message) => return refused(message),
-            }
+            let set = crate::idset::parse(&[text.as_str()])?;
+            ids.retain(|id| set.ids.binary_search(id).is_ok());
         }
+        ids.reverse();
         let mut read = 0usize;
-        for id in ids.into_iter().rev() {
+        for id in ids {
             let job = match self.jobs.get(&id) {
                 Some(job) => {
                     let mut snapshot = job.clone();
@@ -108,8 +177,7 @@ impl Daemon {
                 }
                 None => {
                     if read == SCAN_LIMIT {
-                        more = true;
-                        break;
+                        return Ok(true);
                     }
                     read += 1;
                     match self.store.load_job(id) {
@@ -128,25 +196,42 @@ impl Daemon {
             if query.brief {
                 crate::cli2::listing::brief(&mut job);
             }
-            if jobs.len() == limit {
-                more = true;
-                break;
-            }
-            jobs.push(QueueEntry {
+            let entry = QueueEntry {
                 predicted_start_ms: self.predicted_starts.get(&job.id).copied().flatten(),
                 job,
-            });
+            };
+            if !take(entry) {
+                return Ok(true);
+            }
         }
-        jobs.reverse();
-        Response::Extended {
-            answer: Box::new(Answer::Jobs {
-                listing: Listing {
-                    schema_version: 1,
-                    jobs,
-                    more,
-                },
-            }),
-        }
+        Ok(false)
+    }
+
+    pub(super) fn candidates(
+        &self,
+        query: &Query,
+    ) -> Result<(Vec<QueueEntry>, Vec<QueueEntry>, bool), String> {
+        let limit = usize::try_from(query.limit.clamp(1, crate::cli2::listing::MAX_LIMIT))
+            .unwrap_or(usize::MAX);
+        let mut active = Vec::new();
+        self.walked(query, true, |entry| {
+            if entry.job.state.active() {
+                active.push(entry);
+            }
+            true
+        })?;
+        let mut others = Vec::new();
+        let more = self.walked(query, false, |entry| {
+            if entry.job.state.active() {
+                return true;
+            }
+            if others.len() == limit {
+                return false;
+            }
+            others.push(entry);
+            true
+        })?;
+        Ok((active, others, more))
     }
 
     pub(super) fn moved(&mut self, id: u64, queue: &str) -> Response {
@@ -190,5 +275,71 @@ impl Daemon {
             false,
             None,
         )
+    }
+}
+
+pub(super) fn ordered(
+    daemon: std::sync::MutexGuard<'_, Daemon>,
+    query: &Query,
+    measure: crate::clientif::figures::Measure,
+) -> Response {
+    let (active, others, walked_more) = match daemon.candidates(query) {
+        Ok(found) => found,
+        Err(text) => return refused(text),
+    };
+    let mut subjects: Vec<super::client_service::Subject> = active
+        .iter()
+        .filter(|entry| entry.job.spec.declared.on.is_none())
+        .map(|entry| super::client_service::subject(&daemon, &entry.job))
+        .collect();
+    drop(daemon);
+    subjects.sort_unstable_by_key(|subject| subject.id);
+    let remote: Vec<u64> = active
+        .iter()
+        .filter(|entry| entry.job.spec.declared.on.is_some())
+        .map(|entry| entry.job.id)
+        .collect();
+    let reading = crate::clientif::figures::read(measure, &subjects, &remote);
+    let mut measured = Vec::new();
+    let mut unmeasured = others;
+    for entry in active {
+        match reading.figure(entry.job.id, true).value {
+            Ok(value) => measured.push((value, entry)),
+            Err(_) => unmeasured.push(entry),
+        }
+    }
+    measured.sort_by_key(|(value, entry)| (std::cmp::Reverse(*value), entry.job.id));
+    let limit = usize::try_from(query.limit.clamp(1, crate::cli2::listing::MAX_LIMIT))
+        .unwrap_or(usize::MAX);
+    let room = limit.saturating_sub(measured.len());
+    unmeasured.sort_by_key(|entry| std::cmp::Reverse(entry.job.id));
+    let more = walked_more || measured.len() > limit || unmeasured.len() > room;
+    measured.truncate(limit);
+    unmeasured.truncate(room);
+    unmeasured.sort_by_key(|entry| entry.job.id);
+    let jobs: Vec<QueueEntry> = measured
+        .into_iter()
+        .map(|(_, entry)| entry)
+        .chain(unmeasured)
+        .collect();
+    let figures = jobs
+        .iter()
+        .map(|entry| {
+            reading
+                .figure(entry.job.id, entry.job.state.active())
+                .written(entry.job.id, measure)
+        })
+        .collect();
+    Response::Extended {
+        answer: Box::new(Answer::Jobs {
+            listing: Listing {
+                schema_version: 1,
+                jobs,
+                more,
+                order: Some(measure.word().to_owned()),
+                figures: Some(figures),
+                reading: Some(reading.summary()),
+            },
+        }),
     }
 }

@@ -27,7 +27,25 @@ Before replacing an installation of the earlier tool, read what is [open before 
 
 ### 3. The service and its delegated cgroup
 
-The service is `jobd`. It runs in the foreground, logs to standard error and executes all work as its own Unix user. There are two ways to run it.
+The service is `jobd`. It runs in the foreground, logs to standard error and executes all work as its own Unix user. It runs at one of three levels:
+
+| Level | Who starts it | When it ends | Choose it with |
+|---|---|---|---|
+| 1, on demand | the first `job` command that finds no service | after it has been idle for 30 s | nothing on a fresh installation without a configuration file; otherwise `level = "on-demand"` under `[service]` |
+| 2, user service | a service manager, for one user | when stopped | `level = "user"` under `[service]`, and a unit or script that passes `jobd --level user` |
+| 3, system service | the system's service manager | when stopped | `level = "system"`, and `jobd --system --level system` |
+
+**Level 1** needs no setup. `job run -- make` on a fresh account starts the service, prints `[job] started the job service on demand (level 1): state ~/.local/state/job, it ends 30s after the last Job` on standard error, and the service ends 30 s after the last Job has ended and the last client has disconnected. Held Jobs and Jobs in a paused Queue do not keep it; waiting, running and stopping Jobs, pending cancellations, removals and updates and any open connection, a client-interface subscription included, do. Set the period with `idle = "10m"` under `[service]`. `job service stop` stops it on purpose; it names the Jobs that keep running, without time limits or watching, until a command starts the service again. What a level 1 service does not offer, because nothing runs between Jobs: the metrics listener and a shared socket group, which stop its start and which `job config check` refuses, and later time schedules and integrations. It runs in the cgroup of whoever started it, so it watches processes instead of enforcing limits unless `root` under `[cgroup]` names a cgroup prepared for it. The service runs in a session of its own, in `/`, with an environment cut down to the locations of job, `HOME`, `PATH`, `USER`, `LOGNAME`, `TZ`, `TMPDIR`, `SSH_AUTH_SOCK`, `DISPLAY`, `LANG` and the `LC_` and `XDG_` variables; its log names the cgroup it runs in. A command run inside a Job of another state directory says that the service it starts lives in that Job and ends with it. A login manager that kills a session's processes at logout (`KillUserProcesses=yes`) ends it and its Jobs; `job doctor` says when that is set; use level 2 where work must outlive a login.
+
+If a level 1 service crashes while Jobs run, their supervisors start it again, from the program recorded in `STATE/service.json`, as installed at that path now. Jobs that were only waiting when it crashed wait until the next command starts it.
+
+**A configuration file without `level`** means that a service manager starts the service: its clients never start one, and say so when none answers. This keeps an installation from before the levels as it was. Only a host with no configuration file at all, or one that says `level = "on-demand"`, is at level 1.
+
+**A service manager on a level 1 host** still works: every start of `jobd` takes `STATE/start.lock` before it touches a socket, so a managed service and one a client starts never run together, and a managed start that finds the state held by an on-demand service exits with 125 and succeeds after that one has ended. But while the managed service is down, any command starts one on demand. Name the level in the configuration; `job doctor` warns, with the line to add, when it sees a managed `jobd` or an enabled unit while its clients are at level 1, and says which level applies and why.
+
+**On a host with systemd,** `make install` also installs `jobd-on-demand.socket` and `jobd-on-demand.service` for the user manager: the manager holds the socket at `$XDG_RUNTIME_DIR/job/job.sock`, the first connection starts `jobd --on-demand`, which ends when idle and leaves the socket to the manager (`Restart=on-failure`, `StartLimitIntervalSec=0`). `systemctl --user enable --now jobd-on-demand.socket` enables it; it has not been run under systemd yet.
+
+There are two ways to run it under a service manager.
 
 | Purpose | User service | System service (`jobd --system`) |
 |---|---|---|
@@ -38,7 +56,7 @@ The service is `jobd`. It runs in the foreground, logs to standard error and exe
 
 The XDG fallbacks apply (`~/.config`, `~/.local/state`, `~/.cache`). `JOB_CONFIG`, `JOB_STATE_DIR`, `JOB_RUNTIME_DIR` and `JOB_CACHE_DIR` override one location each. Where no location can be derived, the command fails and names the variable to set; nothing falls back to `/tmp`.
 
-**Where the socket is.** The first rule that applies decides:
+**Where the socket is.** The first rule that applies sets the path:
 
 1. `JOB_RUNTIME_DIR` is set: `job.sock` in it.
 2. `JOB_STATE_DIR` is set: `daemon.sock` inside that state directory. A state directory relocated on purpose never shares the socket of the account's ordinary service; this is also what keeps test services apart.
@@ -46,7 +64,7 @@ The XDG fallbacks apply (`~/.config`, `~/.local/state`, `~/.cache`). `JOB_CONFIG
 4. `XDG_RUNTIME_DIR` is set: `$XDG_RUNTIME_DIR/job/job.sock`.
 5. Otherwise (runit, no login session): `daemon.sock` in the state directory, as in earlier versions.
 
-Clients apply the same rules, then also try `daemon.sock` in their state directory. A client of a user service with neither `XDG_RUNTIME_DIR` nor an override, such as a login over ssh without a session manager, also tries `/run/user/UID/job/job.sock`. In every other case the service and its clients must see the same variables. The lock `daemon.lock`, the records, the working directories of remote Jobs (`remote-work`) and the terminal sockets stay in the state directory: a remote Job's directory is its working directory and is named in its record, so it is not disposable cache.
+Clients apply the same rules, then also try `daemon.sock` in their state directory and the socket the running service recorded in `STATE/service.json`. A client of a user service with neither `XDG_RUNTIME_DIR` nor an override, such as a login over ssh without a session manager, also tries `/run/user/UID/job/job.sock`. In every other case the service and its clients must see the same variables. The lock `daemon.lock`, the records, the working directories of remote Jobs (`remote-work`) and the terminal sockets stay in the state directory: a remote Job's directory is its working directory and is named in its record, so it is not disposable cache.
 
 **Which cgroup it manages.** The service takes the first that applies and names the rule in its startup line, in `job doctor` and in `job host --json`: an explicit root (`JOB_CGROUP_ROOT`, or `root` under `[cgroup]` in the configuration); else the delegated cgroup it was started in; else the earlier fixed path `/sys/fs/cgroup/exec`. A root must hold no process but the service. An explicit root that holds others stops the start; a discovered one is skipped and the service runs in monitoring mode instead, saying why.
 
@@ -71,7 +89,7 @@ Verify once on first use, system service shown (add `--user` and drop `--system`
 **systemd, system service** (root):
 
 - **Change:** create the account the unit names, `useradd --system --home-dir /var/lib/job --shell /usr/sbin/nologin job`, or change `User=` and `Group=` in a drop-in (`systemctl edit jobd`); then `systemctl enable --now jobd`.
-- **What the unit does:** `ExecStart=PREFIX/bin/jobd --system`; `RuntimeDirectory=job` and `StateDirectory=job` create `/run/job` and `/var/lib/job` for that account; `Delegate=yes` hands the unit's cgroup to it and `DelegateSubgroup=daemon` (systemd 254 or later) places the service process in `daemon/` below it, which is the layout the service discovers. No `JOB_CGROUP_ROOT` is set. `KillMode=process` makes a stop or restart end the service only, so running Jobs survive and are adopted; stopping the unit does not stop Jobs. `TasksMax=infinity` avoids an implicit per-unit task ceiling. Enclosing slice and host limits still apply.
+- **What the unit does:** `ExecStart=PREFIX/bin/jobd --system --level system`; `RuntimeDirectory=job` and `StateDirectory=job` create `/run/job` and `/var/lib/job` for that account; `Delegate=yes` hands the unit's cgroup to it and `DelegateSubgroup=daemon` (systemd 254 or later) places the service process in `daemon/` below it, which is the layout the service discovers. No `JOB_CGROUP_ROOT` is set. `KillMode=process` makes a stop or restart end the service only, so running Jobs survive and are adopted; stopping the unit does not stop Jobs. `TasksMax=infinity` avoids an implicit per-unit task ceiling. Enclosing slice and host limits still apply.
 - **Clients:** other accounts write `job --system COMMAND` or set `JOB_SYSTEM=1`, and need the socket group below.
 - **Check:** `systemctl status jobd`; `job doctor --system`; `job --system queue` (the option before the command selects the system service for one invocation, as `JOB_SYSTEM=1` does).
 - **Undo:** `systemctl disable --now jobd`. Jobs keep running; cancel them first.
@@ -87,12 +105,25 @@ Verify once on first use, system service shown (add `--user` and drop `--system`
 **runit** (root):
 
 - **Change:** `install -d /etc/runit/sv/job && install -m 0755 PREFIX/share/doc/job/runit/run /etc/runit/sv/job/run`, write `/etc/runit/sv/job/conf` with at least `SERVICE_USER=name`, then `ln -s /etc/runit/sv/job /etc/runit/runsvdir/default/job`. The script names no user itself. `conf` may also set `SERVICE_GROUP`, `SOCKET_GROUP` (an extra group for the socket group below), `CG` (default `/sys/fs/cgroup/job`) and `BIN`.
-- **What the run script does at every start:** creates the cgroup `CG` and `CG/daemon`, hands their `cgroup.procs`, `cgroup.subtree_control` and `cgroup.threads` to the service user, moves itself into `CG/daemon`, and starts `jobd --foreground` as that user with `HOME` set. The service discovers `CG` from its own position. It imposes no resource caps.
+- **What the run script does at every start:** creates the cgroup `CG` and `CG/daemon`, hands their `cgroup.procs`, `cgroup.subtree_control` and `cgroup.threads` to the service user, moves itself into `CG/daemon`, and starts `jobd --foreground --level user` as that user with `HOME` set. Put `level = "user"` under `[service]` in that user's configuration, so that no command starts a service on demand while runit restarts this one. The service discovers `CG` from its own position. It imposes no resource caps.
 - **Check:** `sv status job` prints `run`; `job doctor`; `job queue` prints `limits enforced by cgroup; pool …` as its first line.
 - **Undo:** `rm -i /etc/runit/runsvdir/default/job`, then remove the empty cgroup directories once no Job runs.
 - **An existing installation** that uses `/sys/fs/cgroup/exec` and `job daemon` keeps working: `job daemon` remains as an alias of `jobd`, and that path is found by discovery or as the legacy fallback.
 
 **Without a service manager:** run `jobd` in a terminal as your own user. Started from a shell it usually finds no cgroup of its own and watches processes instead of enforcing limits.
+
+### Stopping, readiness and a socket from the service manager
+
+- **Stop:** `SIGTERM` or `SIGINT` stops the service cleanly. It stops accepting, removes the socket it bound, answers every request it has already read within 5 seconds (one read later is closed unanswered), flushes the audit and event journals, writes a snapshot of its state log, `log/snap-….json` in the state directory, which holds the index of unfinished Jobs (the IDs of the Jobs that have not ended), keeps the ten newest runs of each command in the estimate history, and exits with 0. It never cancels, signals or suspends a Job; running Jobs go on and the next start adopts them. A `job wait` or `job run` that was waiting keeps waiting and gets its answer from the next start. A second `SIGTERM` or `SIGINT` during the stop, or before a start has answered, ends the service at once with 143 or 130 and a line saying that nothing was flushed, without the index.
+- **Reload:** `SIGHUP` does what `job config reload` does, with the same refusals; the log says whether the configuration was reloaded, and the audit journal records it as `config-reload`.
+- **The next start:** after a clean stop, or after `job state migrate`, the service reads only the records that index names and answers at once; the records of ended Jobs are read in the background right after, and `job host`, `job metrics`, `job queue show` and the listings, counts and subscriptions of the client interface wait for that. A record of an ended Job that cannot be read is named in the log and left out, after a crash as well; it stops no start, `job host` lists it, and its output is never trimmed. After a crash, a `kill -9` or a loss of power, or when anything else wrote to the state since the clean stop, it reads every record as before. Its start line says which, and why: `read the 3 unfinished Jobs named in the index …` or `read every Job record because the service did not stop cleanly last time …`.
+- **Readiness:** `jobd --ready-fd N` writes `READY=1` and a newline to descriptor `N` once the socket answers, and closes it without writing if the start fails (the reason is in the log); this is the protocol of s6 (`notification-fd`) and dinit (`ready-notification = pipefd:N`). OpenRC's `notify=fd:N` should work the same way and was not tried. With `NOTIFY_SOCKET` set, as under systemd's `Type=notify`, it sends `STATUS=` while it reads its records, `READY=1` with `MAINPID=` once it answers, and `STOPPING=1` when it begins to stop. No libsystemd is involved.
+- **A socket from the manager:** with `LISTEN_FDS` and `LISTEN_PID` (systemd's socket activation) or `jobd --listen-fd N`, the service serves that listening socket instead of binding one. It must be a listening Unix stream socket bound to a path whose directory belongs to the service user; the service gives the directory and the socket the same modes as one it binds. It does not remove that socket when it stops, so a client that connects while the service restarts waits in the backlog instead of being refused. With several descriptors, the one named `job` in `LISTEN_FDNAMES` is used.
+- **What Jobs inherit:** none of it. The service removes `NOTIFY_SOCKET`, `LISTEN_FDS`, `LISTEN_PID` and `LISTEN_FDNAMES` from its environment and marks the descriptors it was given close-on-exec before it starts anything.
+- **Exit status:** 0 after a stop; 2 for wrong options, 75 when another service holds the runtime directory, and 78 when the configuration, the state or a descriptor handed over cannot be used: starting again does not help until someone acts. 70 when a thread of the service panicked, and 125 for any other failure, also when another service holds the state directory (it may be a level 1 service that ends when idle): starting again is safe. A start that finds a `job state` command at work waits for it. A panic in any thread ends the service with 70 rather than leaving it running without that thread; only the starter, which recovers from a failed pass by design and counts it in `job host`, and a command run for the client interface, which is answered as failed, go on.
+- **Log lines:** every line the service writes begins with the time in UTC to the millisecond and a level, `info`, `warning` or `error`.
+- **The shipped definitions** pass `--level`, and otherwise still use `Type=exec`; the runit script uses neither readiness nor a passed socket. To use them now, a drop-in with `Type=notify` (`systemctl edit jobd`) or a socket unit of your own works with the behaviour above; neither has been run under systemd.
+- **Check:** `kill -TERM PID` of `jobd`, then `ls STATE/log/snap-*.json` and the last log line `stopped; N unfinished Jobs are recorded …`; start it again and read its start line.
 
 **Monitoring mode:** a service without a delegated cgroup watches processes and enforces no limit. It says so in its start line, in `job host`, in `job doctor` (check `enforcement`, a warning) and in every Job answer ("limits watched, not enforced"). To forbid that mode, set
 
@@ -112,7 +143,7 @@ By default only the service user is admitted: the runtime directory is 0700, the
 group = "jobusers"
 ```
 
-and restart the service. The runtime directory becomes 0750 and the socket 0660, both owned by the group, and a peer is admitted when it is the service user or its primary or supplementary groups contain the group. The service user must be a member of the group. An unknown group stops the start, and so does a socket that would lie in the private state directory: use a runtime directory (`--system`, `XDG_RUNTIME_DIR` or `JOB_RUNTIME_DIR`).
+and restart the service. The runtime directory becomes 0750 and the socket 0660, both owned by the group, and a peer is admitted when it is the service user or its primary or supplementary groups contain the group. The service user must be a member of the group. The released binaries are linked against musl, which reads groups from `/etc/group` only: a group that exists only in a directory service such as LDAP or SSSD is named by its number as a string, as in `group = "1050"`, or job is built from source. An unknown group stops the start, and so does a socket that would lie in the private state directory: use a runtime directory (`--system`, `XDG_RUNTIME_DIR` or `JOB_RUNTIME_DIR`).
 
 Every admitted client has the same control over every Job, Queue, Group and terminal. Work still runs as the service user. Records that name an actor, such as a priority change, store the peer's user ID.
 
@@ -138,7 +169,7 @@ The ordinary profile does not raise or remove limits imposed by a parent cgroup,
 
 ### 5. The state directory
 
-Default discovery refuses legacy exec state or simultaneous exec/job stores. Migrate explicitly and select the converted directory with JOB_STATE_DIR while the original remains present. New private state roots are owner-only.
+Default discovery refuses a legacy `exec` store, and an `exec` store beside a `job` store. Migrate explicitly and select the converted directory with JOB_STATE_DIR while the original remains present. New private state roots are owner-only.
 
 - **Change:** none. The service keeps records, retained output and history in `$XDG_STATE_HOME/job`, by default `~/.local/state/job` of the service user, or in `/var/lib/job` for a system service, so they survive the end of that user's last login, which removes `/run/user/<uid>` and the socket in it. How much output is kept per Job is set by its output quota, and the service keeps 1 GiB in all unless `budget_bytes` under `[output]` in the configuration says otherwise; see [output recording](output-recording.md), a page of the source tree.
 - **Check:** `job doctor` prints the state directory, its schema version, whether the lock is held, and the socket with its owner, group and mode.
@@ -165,6 +196,12 @@ The format, the rules and the hook that applies them are described in [automatio
 - **Change:** the packages that provide `unshare` and `nsenter` (util-linux), `ip` and `tc` (iproute2), `nft` (nftables) and `slirp4netns`; the kernel must let an unprivileged user create user namespaces. No root at run time.
 - **Check:** `job run --bandwidth 2Mbit -- true` answers `network capped at 2 Mbit/s each way`.
 - **Without it:** a job or queue with a bandwidth is refused at submission, naming what is missing; everything else works.
+
+### Network traffic per Job (optional)
+
+- **Change:** as root, once after the service's cgroup tree exists and again after every start of the machine: `job-netcount attach TREE UID`, where `TREE` is the service's cgroup tree (`cgroup_root` in `job host --json`) and `UID` the user the service runs as. It attaches two counting programs to `TREE/jobs` and ends; nothing privileged keeps running. It needs Linux 5.19 or later, cgroup v2 and the BPF file system, which it mounts at `/sys/fs/bpf` if nothing has. `job-netcount detach TREE` undoes it.
+- **Check:** `job-netcount show TREE` as the service's user lists every Job with what it received and sent.
+- **Without it:** `received` and `sent` in a Job's live figures are `not_measured`; everything else works.
 
 ### 8. Network namespaces and routing profiles (optional)
 
@@ -234,4 +271,4 @@ job queue set mirror --net profile:updates
 
 ### 9. Optional
 
-- **earlyoom**, where it runs, kills at its own thresholds; the legacy profile's host floor of 12 % available memory lies above earlyoom's 6 % so that the service, which knows which job to stop and says why, acts first.
+- **earlyoom**, where it runs, kills at its own thresholds; the legacy profile's host floor of 12 % available memory lies above earlyoom's 6 % so that the service stops a job first and names it and the reason.

@@ -4,7 +4,7 @@ const CATALOGUE: &[(&str, &str)] = &[
     ("no such removal target", "dieses Löschziel existiert nicht"),
     (
         "root Group and default Queue cannot be removed",
-        "Root-Group und Standard-Queue können nicht entfernt werden",
+        "Wurzelgruppe und Standard-Queue können nicht entfernt werden",
     ),
     ("invalid Job record", "ungültiger Job-Datensatz"),
     (
@@ -77,12 +77,7 @@ const CATALOGUE: &[(&str, &str)] = &[
 ];
 
 pub fn message(english: &str) -> String {
-    let locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
-        .iter()
-        .filter_map(|key| std::env::var(key).ok())
-        .find(|value| !value.is_empty())
-        .unwrap_or_default();
-    if locale.starts_with("de") {
+    if crate::reader::german() {
         CATALOGUE
             .iter()
             .find(|(key, _)| *key == english)

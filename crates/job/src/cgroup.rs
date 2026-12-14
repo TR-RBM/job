@@ -325,6 +325,26 @@ impl Tree {
         fs::write(daemon.join("cgroup.procs"), "0")
     }
 
+    pub fn leave_shims() {
+        let Some(own) = Tree::own() else {
+            return;
+        };
+        if own.file_name().is_none_or(|name| name != "shims") {
+            return;
+        }
+        let Some(root) = own.parent() else {
+            return;
+        };
+        if !root.join("jobs").is_dir() {
+            return;
+        }
+        let daemon = root.join("daemon");
+        if !daemon.exists() && fs::create_dir(&daemon).is_err() {
+            return;
+        }
+        let _ = fs::write(daemon.join("cgroup.procs"), "0");
+    }
+
     pub fn jobs(&self) -> PathBuf {
         self.root.join("jobs")
     }

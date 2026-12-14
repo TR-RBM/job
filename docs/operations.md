@@ -75,7 +75,7 @@ The waiting time of a Job runs from the moment it became runnable (submitted, re
 | `state_schema`, `protocol` | the versions it runs with |
 | `backend`, `enforcement` | `Cgroup` and `enforced`, or `Watch` and `monitoring_only` |
 | `cgroup_required` | the setting `[cgroup] required` |
-| `jobs` | number of Job records in each state |
+| `jobs` | number of Job records in each state, counted from what the service holds in memory: every record it read since it started and every record it wrote; a record put into the state directory by hand while the service runs is counted once the service has read it, and one removed by hand is counted until the service starts again |
 | `supervisors_adopted` | supervisors of running Jobs taken over at the last start |
 | `last_recovery_ms`, `recovery_changed_records` | when the last start recovered, and how many Job records it changed |
 | `state_free_bytes` | space left on the file system of the state directory |

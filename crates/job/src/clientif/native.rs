@@ -15,7 +15,11 @@ fn enveloped(request: &Value) -> bool {
     }
 }
 
-pub fn answer(shared: &Shared, args: &Map<String, Value>) -> Result<String, String> {
+pub fn answer(
+    shared: &Shared,
+    args: &Map<String, Value>,
+    viewer: Option<u32>,
+) -> Result<String, String> {
     let request = args
         .get("request")
         .ok_or_else(|| message("native needs request: one request of the internal protocol"))?;
@@ -31,6 +35,9 @@ pub fn answer(shared: &Shared, args: &Map<String, Value>) -> Result<String, Stri
             ));
         }
         Ok(Request::LogQuery { id, attempt, query }) => {
+            if shared.foreign(id, viewer) {
+                return Err(crate::users::foreign_job(id));
+            }
             client_service::queried(shared, id, attempt, &query)
         }
         Ok(known)

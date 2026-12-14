@@ -1,0 +1,9 @@
+# Images
+
+## What it does
+
+Keeps root file systems for Jobs as images: one EROFS file each, made by `mkfs.erofs` from a directory or a tar file, stored in the service's state under `images/` and named by its fs-verity SHA-256 digest (`sha256:HEX`), with an optional name that points at a digest. The digest is computed in user space by the fs-verity rules (`verity.rs`: a Merkle tree of 4 KiB blocks and the 256-byte descriptor), so it is the same whether or not the file system offers fs-verity. With `--kernel-verity` the kernel is also asked to enable fs-verity on the file and its measurement must equal the computed digest; the kernel then checks every block it reads. `show` measures the file again and refuses an image whose contents changed. `run.rs` runs a Job inside an image for the user's own service: it unpacks the image once into `HEX.tree` inside a user namespace mapped onto the user's subordinate range, and each start mounts an overlay of that tree with the Job's own upper layer and moves into it with `pivot_root`. The system service keeps its own store; clients reach it through jobd, and its supervisor mounts an image with the kernel's EROFS instead of unpacking it.
+
+## How to test
+
+`cargo test -p job --bin job -- images` runs the digest rules against digests the kernel measured (an empty file, one block, two blocks, a three-level tree). The ignored test `the_kernel_measures_the_digest_computed_here` compares with the kernel itself on a file system with fs-verity named by `JOB_VERITY_DIR`. The contract test `image_import_list_show_and_remove` in `crates/job/tests/cli_contract.rs` imports a directory, detects a changed file and removes the image; it is skipped where `mkfs.erofs` is missing. `a_job_runs_inside_an_image_and_its_writes_stay_in_its_own_layer` builds an image from the host's bash and runs in it; it is skipped without erofs-utils, `newuidmap` or a subordinate range.

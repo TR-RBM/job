@@ -19,6 +19,8 @@ pub const HEARTBEAT: Duration = Duration::from_millis(5000);
 const BATCH: usize = 256;
 
 pub struct Subscription {
+    viewer: Option<u32>,
+    shared: Arc<Shared>,
     watch: Watch,
     written: u64,
     tick: u64,
@@ -67,7 +69,7 @@ impl Subscription {
             return Ok(());
         };
         self.tick = board.tick;
-        if board.totals != self.totals {
+        if self.viewer.is_none() && board.totals != self.totals {
             self.totals.clone_from(&board.totals);
             let line = format!(
                 "{{\"push\":\"totals\",\"sampled\":true,\"now_ms\":{},\"seq\":{},{}}}",
@@ -83,7 +85,7 @@ impl Subscription {
             .filter(|(id, mark, _)| self.uses.get(id) != Some(mark))
             .map(|(_, _, body)| body.as_str())
             .collect();
-        if !changed.is_empty() {
+        if self.viewer.is_none() && !changed.is_empty() {
             let line = format!(
                 "{{\"push\":\"use\",\"sampled\":true,\"at_ms\":{},\"objects\":[{}]}}",
                 board.at_ms,
@@ -136,8 +138,10 @@ impl Subscription {
                 }
                 Since::Lines(lines) if lines.is_empty() => break,
                 Since::Lines(lines) => {
-                    for (seq, line) in lines {
-                        self.pushed(out, &line)?;
+                    for (seq, line, owner) in lines {
+                        if theirs(self.viewer, owner) {
+                            self.pushed(out, &line)?;
+                        }
                         self.written = seq;
                     }
                 }
@@ -166,6 +170,7 @@ impl Subscription {
             }
             listed => ids(listed, "jobs")?,
         };
+        let wanted = own(&self.shared, self.viewer, wanted);
         let count = wanted.len();
         *self
             .watch
@@ -176,9 +181,23 @@ impl Subscription {
     }
 }
 
+fn theirs(viewer: Option<u32>, owner: changes::Owner) -> bool {
+    match (viewer, owner) {
+        (Some(viewer), Some(owner)) => owner == Some(viewer),
+        _ => true,
+    }
+}
+
+fn own(shared: &Shared, viewer: Option<u32>, ids: BTreeSet<u64>) -> BTreeSet<u64> {
+    ids.into_iter()
+        .filter(|id| !shared.foreign(*id, viewer))
+        .collect()
+}
+
 fn resumed(
     shared: &Arc<Shared>,
     uid: u32,
+    viewer: Option<u32>,
     after: &Value,
     interest: BTreeSet<u64>,
 ) -> Result<(String, Option<Subscription>), String> {
@@ -202,6 +221,8 @@ fn resumed(
             crate::shim::now_ms()
         ),
         Some(Subscription {
+            viewer,
+            shared: Arc::clone(shared),
             watch,
             written: seq,
             tick: sample::tick(),
@@ -216,6 +237,7 @@ fn resumed(
 pub fn subscribe(
     shared: &Arc<Shared>,
     uid: u32,
+    viewer: Option<u32>,
     args: &Args,
 ) -> Result<(String, Option<Subscription>), String> {
     let empty = Args::new();
@@ -228,10 +250,16 @@ pub fn subscribe(
             ));
         }
     };
-    let asked = jobs::asked(rows, "subscribe")?;
-    let interest = ids(args.get("interest"), "interest")?;
+    let mut asked = jobs::asked(rows, "subscribe")?;
+    asked.owned_by(viewer);
+    if asked.measure().is_some() {
+        return Err(message(
+            "the page of subscribe takes the orders activity, id, started and ended; ask for the orders memory and cpu with jobs",
+        ));
+    }
+    let interest = own(shared, viewer, ids(args.get("interest"), "interest")?);
     if let Some(after) = args.get("after") {
-        return resumed(shared, uid, after, interest);
+        return resumed(shared, uid, viewer, after, interest);
     }
     let count = interest.len();
     let watch = watched(shared, uid, interest)?;
@@ -239,8 +267,8 @@ pub fn subscribe(
     let gathered = jobs::gathered(shared, |seen, index| {
         changes::begin(seen.objects);
         (
-            tree::drawn(seen, now),
-            client_service::held(seen),
+            tree::drawn(seen, now, viewer),
+            client_service::held(seen, viewer),
             index.counts(),
         )
     });
@@ -248,8 +276,8 @@ pub fn subscribe(
     let seq = gathered.seq;
     let (mut nodes, held, ended) = gathered.more;
     drop(gathered.index);
-    tree::filled(&mut nodes);
-    let counted = totals::body(&held, ended);
+    tree::filled(&mut nodes, viewer);
+    let counted = totals::body(&held, ended, viewer);
     let health = totals::health(&held);
     changes::health(&health);
     let uses: HashMap<u64, String> = nodes
@@ -267,6 +295,8 @@ pub fn subscribe(
     Ok((
         answer,
         Some(Subscription {
+            viewer,
+            shared: Arc::clone(shared),
             watch,
             written: seq,
             tick: sample::tick(),
@@ -276,4 +306,18 @@ pub fn subscribe(
             quiet: Instant::now(),
         }),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_user_receives_the_changes_of_their_own_jobs_and_of_the_tree() {
+        assert!(theirs(Some(1000), Some(Some(1000))));
+        assert!(!theirs(Some(1000), Some(Some(1001))));
+        assert!(!theirs(Some(1000), Some(None)));
+        assert!(theirs(Some(1000), None));
+        assert!(theirs(None, Some(Some(1001))));
+    }
 }

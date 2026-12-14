@@ -2,7 +2,6 @@ use std::process::ExitCode;
 
 use super::{Arity, Command, Opt, Section, all, message, resolve, text};
 
-const WIDTH: usize = 78;
 const SECTIONS: [(Section, &str); 5] = [
     (Section::Execution, "Execution"),
     (Section::Interaction, "Interaction"),
@@ -11,89 +10,16 @@ const SECTIONS: [(Section, &str); 5] = [
     (Section::Administration, "Administration"),
 ];
 
-fn wrap(label: &str, indent: usize, words: &[String]) -> Vec<String> {
-    let mut lines = Vec::new();
-    let mut line = format!("{label:<indent$}");
-    let mut empty = true;
-    for word in words {
-        if !empty && line.chars().count() + 1 + word.chars().count() > WIDTH {
-            lines.push(line);
-            line = " ".repeat(indent);
-            empty = true;
-        }
-        if !empty {
-            line.push(' ');
-        }
-        line.push_str(word);
-        empty = false;
+fn named(command: &Command) -> String {
+    let name = command.path[command.path.len() - 1];
+    match command.short {
+        Some(short) => format!("{name} ({short})"),
+        None => name.to_owned(),
     }
-    lines.push(line);
-    lines
-}
-
-fn listed(section: Section) -> Vec<String> {
-    let names: Vec<&str> = all()
-        .filter(|command| {
-            command.section == section
-                && command.path.len() == 1
-                && command.available
-                && !command.hidden
-        })
-        .map(|command| command.path[0])
-        .collect();
-    let last = names.len().saturating_sub(1);
-    let mut words: Vec<String> = names
-        .iter()
-        .enumerate()
-        .map(|(index, name)| {
-            if index == last {
-                (*name).to_owned()
-            } else {
-                format!("{name},")
-            }
-        })
-        .collect();
-    if section == Section::Interaction {
-        words.extend(
-            message("(for Jobs started with --pty)")
-                .split(' ')
-                .map(str::to_owned),
-        );
-    }
-    words
 }
 
 pub fn short() -> String {
-    let labels: Vec<(Section, String)> = SECTIONS
-        .iter()
-        .map(|(section, name)| (*section, format!("{}:", message(name))))
-        .collect();
-    let indent = labels
-        .iter()
-        .map(|(_, label)| label.chars().count())
-        .max()
-        .unwrap_or(0)
-        + 1;
-    let mut lines = vec![
-        message("job - execute and schedule jobs"),
-        String::new(),
-        message("Usage: job [OPTIONS] COMMAND [ARGS...]"),
-        String::new(),
-    ];
-    for (section, label) in &labels {
-        let words = listed(*section);
-        if !words.is_empty() {
-            lines.extend(wrap(label, indent, &words));
-        }
-    }
-    lines.push(String::new());
-    lines.push(format!("{}:", message(super::table::GLOBAL.heading)));
-    for option in super::table::GLOBAL.options {
-        lines.push(format!("  {}  {}", option.long, message(option.help)));
-    }
-    lines.push(String::new());
-    lines.push(message("See 'job COMMAND --help' or 'man job'."));
-    lines.join("\n")
+    crate::grammar::help::overview()
 }
 
 fn label(option: &Opt) -> String {
@@ -135,7 +61,7 @@ pub fn synopsis(command: &Command) -> Vec<String> {
     lines
 }
 
-fn table(rows: &[(String, String)]) -> Vec<String> {
+pub fn table(rows: &[(String, String)]) -> Vec<String> {
     let width = rows
         .iter()
         .map(|(left, _)| left.chars().count())
@@ -160,12 +86,7 @@ fn children(command: &Command, legacy: bool) -> Vec<(String, String)> {
         .filter(|child| {
             (child.section == Section::Legacy) == legacy && child.available && !child.hidden
         })
-        .map(|child| {
-            (
-                child.path[child.path.len() - 1].to_owned(),
-                message(child.summary),
-            )
-        })
+        .map(|child| (named(child), message(child.summary)))
         .collect()
 }
 
@@ -181,6 +102,10 @@ pub fn usage(command: &Command) -> String {
             " ".repeat(message("Usage:").chars().count())
         };
         lines.push(format!("{lead} {line}"));
+    }
+    if let Some(short) = command.short_name() {
+        lines.push(String::new());
+        lines.push(format!("{} job {short}", message("Short form:")));
     }
     for (heading, legacy) in [("Commands:", false), ("Earlier spellings:", true)] {
         let rows = children(command, legacy);
@@ -298,6 +223,10 @@ pub fn syntax() -> String {
             lines.push(format!("### job {}", command.name()));
             lines.push(String::new());
             lines.push(format!("{}.", message(command.summary)));
+            if let Some(short) = command.short_name() {
+                lines.push(String::new());
+                lines.push(format!("{} `job {short}`", message("Short form:")));
+            }
             if !command.available {
                 lines.push(String::new());
                 lines.push(message(
@@ -369,6 +298,10 @@ pub fn command(args: &[String]) -> Result<Option<ExitCode>, String> {
         Some("--syntax") => println!("{}", syntax()),
         Some("--help" | "-h") => match own {
             Some(own) => println!("{}", usage(own)),
+            None => println!("{}", short()),
+        },
+        Some(_) if crate::grammar::new_form(args) => match crate::grammar::help::asked(args)? {
+            Some(text) => println!("{text}"),
             None => println!("{}", short()),
         },
         Some(word) => match resolve(args) {

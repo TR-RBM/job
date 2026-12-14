@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub mod kernel;
 mod messages;
-mod seccomp;
+pub mod seccomp;
 pub use messages::{help, message};
 pub use seccomp::NAMES as SYSCALLS;
 

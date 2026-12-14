@@ -23,6 +23,7 @@ def listen(port, path, quiet):
     total = 0
     with open(path, "w") as out:
         out.write("0")
+    print("listening", flush=True)
     try:
         while True:
             data, _ = s.recvfrom(65536)

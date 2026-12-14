@@ -1,4 +1,5 @@
 use std::ffi::CString;
+use std::fs;
 use std::io::Write;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
@@ -6,7 +7,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::cgroup::Tree;
-use crate::model::{ShimResult, Usage};
+use crate::model::{Env, Job, ShimResult, Usage};
 use crate::procs;
 use crate::store::Store;
 use crate::streams::Recorder;
@@ -25,6 +26,69 @@ fn children_usage() -> Usage {
         cpu_ms: ms(usage.ru_utime) + ms(usage.ru_stime),
         peak_memory: usage.ru_maxrss as u64 * 1024,
         ..Usage::default()
+    }
+}
+
+fn session_runtime(job: &crate::model::Job) -> Result<(), String> {
+    let Some(identity) = job.spec.declared.identity.as_deref() else {
+        return Ok(());
+    };
+    if !job.spec.declared.labels.contains_key("session") || unsafe { libc::geteuid() } != 0 {
+        return Ok(());
+    }
+    write_as_self();
+    let made = crate::users::make_runtime_dir(identity.uid, identity.gid).map(|_| ());
+    write_as_owner_again();
+    made
+}
+
+struct Console {
+    path: CString,
+    owner: libc::uid_t,
+    group: libc::gid_t,
+}
+
+impl Console {
+    fn new(path: &Path, identity: Option<&crate::services::Identity>) -> Result<Console, String> {
+        Ok(Console {
+            path: CString::new(path.as_os_str().as_encoded_bytes())
+                .map_err(|_| format!("{}: a NUL byte in the terminal path", path.display()))?,
+            owner: identity.map_or(0, |identity| identity.uid),
+            group: crate::users::group_id("tty").unwrap_or(0),
+        })
+    }
+
+    fn take(&self) -> std::io::Result<()> {
+        let fail = || Err(std::io::Error::last_os_error());
+        unsafe {
+            libc::signal(libc::SIGHUP, libc::SIG_IGN);
+            let first = libc::open(
+                self.path.as_ptr(),
+                libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+            );
+            if first < 0 || libc::ioctl(first, libc::TIOCSCTTY, 1) != 0 {
+                return fail();
+            }
+            libc::vhangup();
+            libc::close(first);
+            let fd = libc::open(self.path.as_ptr(), libc::O_RDWR | libc::O_NOCTTY);
+            if fd < 0 || libc::ioctl(fd, libc::TIOCSCTTY, 1) != 0 {
+                return fail();
+            }
+            if libc::fchown(fd, self.owner, self.group) != 0 || libc::fchmod(fd, 0o620) != 0 {
+                return fail();
+            }
+            for target in 0..3 {
+                if libc::dup2(fd, target) < 0 {
+                    return fail();
+                }
+            }
+            if fd > 2 {
+                libc::close(fd);
+            }
+            libc::signal(libc::SIGHUP, libc::SIG_DFL);
+        }
+        Ok(())
     }
 }
 
@@ -58,6 +122,90 @@ fn reap_children(kept: &[i32]) {
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn own_children() -> Vec<i32> {
+    let listed: Option<Vec<i32>> = fs::read_dir("/proc/self/task").ok().map(|tasks| {
+        tasks
+            .flatten()
+            .filter_map(|task| fs::read_to_string(task.path().join("children")).ok())
+            .flat_map(|text| {
+                text.split_whitespace()
+                    .filter_map(|pid| pid.parse().ok())
+                    .collect::<Vec<i32>>()
+            })
+            .collect()
+    });
+    listed.unwrap_or_else(|| {
+        let own = std::process::id() as i32;
+        procs::all()
+            .iter()
+            .filter(|stat| stat.parent == own)
+            .map(|stat| stat.pid)
+            .collect()
+    })
+}
+
+fn in_cgroup(pid: i32, cgroup: &Path) -> bool {
+    fs::read_to_string(format!("/proc/{pid}/cgroup"))
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .find_map(|line| line.strip_prefix("0::"))
+                .map(|own| Path::new("/sys/fs/cgroup").join(own.trim().trim_start_matches('/')))
+        })
+        .is_some_and(|own| own.starts_with(cgroup))
+}
+
+pub fn reap_orphans(cgroup: &Path, kept: &[i32]) -> usize {
+    let mut reaped = 0;
+    for pid in own_children() {
+        if kept.contains(&pid) || !in_cgroup(pid, cgroup) {
+            continue;
+        }
+        let mut status = 0;
+        if unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) } == pid {
+            reaped += 1;
+        }
+    }
+    reaped
+}
+
+pub const ORPHAN_PAUSE: Duration = Duration::from_secs(1);
+
+struct OrphanReaper {
+    stop: Option<std::sync::mpsc::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl OrphanReaper {
+    fn start(cgroup: Option<&Path>, kept: Vec<i32>) -> Self {
+        let Some(path) = cgroup.map(Path::to_path_buf) else {
+            return Self {
+                stop: None,
+                thread: None,
+            };
+        };
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                stopped.recv_timeout(ORPHAN_PAUSE)
+            {
+                reap_orphans(&path, &kept);
+            }
+        });
+        Self {
+            stop: Some(stop),
+            thread: Some(thread),
+        }
+    }
+
+    fn stop(mut self) {
+        drop(self.stop.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -400,20 +548,97 @@ fn place_windows(
     lines
 }
 
-pub fn run(store: &Store, id: u64, cgroup: Option<PathBuf>) -> i32 {
-    unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) };
-    let Some(job) = store.load_job(id) else {
-        return 2;
+static OWNER: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+
+pub fn write_as_owner(supervisor_uid: Option<u32>) {
+    unsafe { libc::umask(0o007) };
+    if std::env::var_os("JOB_BROKERED").is_none() {
+        return;
+    }
+    let Some(uid) = supervisor_uid.filter(|uid| *uid != 0) else {
+        eprintln!("job supervisor: started by the broker without a uid of its own");
+        std::process::exit(70);
     };
-    let env = store.load_env(id);
+    let _ = OWNER.set((uid, uid));
+    unsafe {
+        libc::setfsgid(uid);
+        libc::setfsuid(uid);
+    }
+}
+
+fn write_as_self() {
+    if OWNER.get().is_some() {
+        unsafe {
+            libc::setfsgid(libc::getegid());
+            libc::setfsuid(libc::geteuid());
+        }
+    }
+}
+
+fn write_as_owner_again() {
+    if let Some((uid, gid)) = OWNER.get() {
+        unsafe {
+            libc::setfsgid(*gid);
+            libc::setfsuid(*uid);
+        }
+    }
+}
+
+fn drop_privileges() {
+    let Some((uid, gid)) = OWNER.get().copied() else {
+        return;
+    };
+    let dropped = unsafe {
+        libc::setgroups(0, std::ptr::null()) == 0
+            && bounding_set_dropped()
+            && libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0
+            && libc::setresgid(gid, gid, gid) == 0
+            && libc::setresuid(uid, uid, uid) == 0
+    };
+    let status = std::fs::read_to_string("/proc/thread-self/status").unwrap_or_default();
+    if !dropped || unsafe { libc::geteuid() } == 0 || !unprivileged(&status) {
+        eprintln!(
+            "job supervisor: cannot leave root after starting the Job: {}",
+            std::io::Error::last_os_error()
+        );
+        std::process::exit(70);
+    }
+}
+
+fn bounding_set_dropped() -> bool {
+    (0..64).all(|capability| {
+        let result = unsafe { libc::prctl(libc::PR_CAPBSET_DROP, capability, 0, 0, 0) };
+        result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL)
+    })
+}
+
+fn unprivileged(status: &str) -> bool {
+    let field = |name: &str| {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix(name))
+            .map(str::trim)
+    };
+    let empty =
+        |mask: Option<&str>| mask.is_some_and(|mask| mask.bytes().all(|digit| digit == b'0'));
+    empty(field("CapBnd:")) && empty(field("CapEff:")) && field("NoNewPrivs:") == Some("1")
+}
+
+pub fn run(store: &Store, job: Job, env: Option<Env>, cgroup: Option<PathBuf>) -> i32 {
+    unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) };
+    let id = job.id;
     let recording = std::cell::RefCell::new(None::<Recorder>);
+    let watching = std::cell::RefCell::new(None::<crate::ondemand::restart::Watch>);
     let finish = |mut result: ShimResult| {
         if let Some(log) = recording.take() {
             let _ = log.finish();
         }
+        if let Some(watch) = watching.take() {
+            result.notes.extend(watch.end());
+        }
         result.attempt = Some(job.attempt);
         crate::durability::exit::save_result(store, id, &result);
-        let _ = crate::client::call(&store.socket(), &crate::model::Request::Done { id });
+        crate::ondemand::restart::done(store, id);
         if let Some(path) = &cgroup {
             let _ = Tree::remove(path);
         }
@@ -442,10 +667,13 @@ pub fn run(store: &Store, id: u64, cgroup: Option<PathBuf>) -> i32 {
     };
     let terminal = match job.spec.declared.terminal {
         Some(size) => {
-            match crate::terminal::Pty::open(
+            write_as_self();
+            let opened = crate::terminal::Pty::open(
                 &crate::operations::access::supervisor_terminal(store, id),
                 size,
-            ) {
+            );
+            write_as_owner_again();
+            match opened {
                 Ok(terminal) => Some(terminal),
                 Err(e) => {
                     finish(start_error(crate::terminal::message(
@@ -483,7 +711,7 @@ pub fn run(store: &Store, id: u64, cgroup: Option<PathBuf>) -> i32 {
         }
     };
     let input = if crate::cli2::stdin::wanted(&job) {
-        match crate::cli2::stdin::listen(&store.job_dir(id)) {
+        match crate::cli2::stdin::listen(&store.supervised(id)) {
             Ok(listener) => Some(listener),
             Err(e) => {
                 finish(start_error(
@@ -516,6 +744,9 @@ pub fn run(store: &Store, id: u64, cgroup: Option<PathBuf>) -> i32 {
             .env_clear()
             .envs(env.vars.iter().map(|(k, v)| (k, v)));
     }
+    command
+        .env("JOB_ID", id.to_string())
+        .env(crate::ondemand::inside::STORE, &store.root);
     if let Some(terminal) = &terminal
         && let Err(e) = terminal.configure(&mut command)
     {
@@ -567,7 +798,7 @@ pub fn run(store: &Store, id: u64, cgroup: Option<PathBuf>) -> i32 {
         places.extend(job.spec.declared.allow_write.iter().map(|p| cwd.join(p)));
         places.extend(crate::isolation::kernel::confined_places(
             &job.spec.declared.isolation,
-            &store.job_dir(id),
+            &store.supervised(id),
             job.attempt,
         ));
         match crate::confine::Ruleset::build(&places) {
@@ -598,7 +829,7 @@ pub fn run(store: &Store, id: u64, cgroup: Option<PathBuf>) -> i32 {
     };
     let linked = match &job.link {
         Some(link) => {
-            let resolver = store.job_dir(id).join("resolv.conf");
+            let resolver = store.supervised(id).join("resolv.conf");
             let declared = match network {
                 Some(network) => network.secret(&job.spec.declared),
                 None => job.spec.declared.clone(),
@@ -638,17 +869,139 @@ pub fn run(store: &Store, id: u64, cgroup: Option<PathBuf>) -> i32 {
         }
     };
     let applied_process = process_controls.applied.clone();
+    let mut state_bind = None;
+    if let Some(place) = job
+        .spec
+        .declared
+        .state_directory
+        .as_ref()
+        .filter(|_| unsafe { libc::geteuid() } == 0)
+    {
+        let (uid, gid) = job
+            .dynamic
+            .map(|dynamic| (dynamic.uid, dynamic.gid))
+            .or_else(|| {
+                job.spec
+                    .declared
+                    .identity
+                    .as_ref()
+                    .map(|identity| (identity.uid, identity.gid))
+            })
+            .unwrap_or((0, 0));
+        write_as_self();
+        let prepared = if job.dynamic.is_some() {
+            crate::services::state::prepare_private(place, uid, gid).and_then(|real| {
+                let found = std::fs::metadata(&real)
+                    .map_err(|error| format!("{}: {error}", real.display()))?;
+                state_bind = Some(crate::isolation::kernel::StateBind {
+                    source: real,
+                    target: place.clone(),
+                    identity: (
+                        std::os::unix::fs::MetadataExt::dev(&found),
+                        std::os::unix::fs::MetadataExt::ino(&found),
+                    ),
+                });
+                Ok(())
+            })
+        } else {
+            crate::services::state::prepare(place, uid, gid)
+        };
+        write_as_owner_again();
+        if let Err(error) = prepared {
+            finish(start_error(format!("state directory: {error}")));
+            return 1;
+        }
+        command.env("STATE_DIRECTORY", place);
+    }
+    if let Some(place) = job
+        .spec
+        .declared
+        .runtime_directory
+        .as_ref()
+        .filter(|_| unsafe { libc::geteuid() } == 0)
+    {
+        let (uid, gid) = job
+            .spec
+            .declared
+            .identity
+            .as_ref()
+            .map_or((0, 0), |identity| (identity.uid, identity.gid));
+        write_as_self();
+        let prepared = crate::services::state::runtime(place, uid, gid).and_then(|()| {
+            match job.spec.declared.ready.as_ref() {
+                Some(ready) => match std::fs::remove_file(ready) {
+                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                        Err(format!("{}: {error}", ready.display()))
+                    }
+                    _ => Ok(()),
+                },
+                None => Ok(()),
+            }
+        });
+        write_as_owner_again();
+        if let Err(error) = prepared {
+            finish(start_error(format!("runtime directory: {error}")));
+            return 1;
+        }
+        command.env("RUNTIME_DIRECTORY", place);
+    }
+    let listening = if job.spec.declared.listen.is_empty() || submitted.is_some() {
+        None
+    } else {
+        write_as_self();
+        let bound = crate::services::listen::bind(&job.spec.declared.listen);
+        write_as_owner_again();
+        match bound {
+            Ok(bound) => {
+                command.env("LISTEN_FDS", job.spec.declared.listen.len().to_string());
+                command.env(
+                    "LISTEN_FDNAMES",
+                    crate::services::listen::names(&job.spec.declared.listen),
+                );
+                Some(bound)
+            }
+            Err(error) => {
+                finish(start_error(error));
+                return 1;
+            }
+        }
+    };
+    let listen_sources = listening
+        .as_ref()
+        .map(crate::services::listen::Bound::raw)
+        .unwrap_or_default();
+    let contained = job.dynamic.is_some() && submitted.is_none();
+    let containment = contained.then(|| crate::isolation::kernel::Containment {
+        state: state_bind.take(),
+    });
+    let in_dynamic_namespace = contained && unsafe { libc::geteuid() } != 0;
     let security = if submitted.is_some() {
         crate::security::Controls::default()
     } else {
         job.spec.declared.security.clone()
     };
     let isolation = if submitted.is_some() {
-        crate::isolation::Controls::default()
+        Ok(crate::isolation::Controls::default())
+    } else if contained {
+        crate::isolation::subordinate::contained_isolation()
     } else {
-        job.spec.declared.isolation.clone()
+        Ok(job.spec.declared.isolation.clone())
     };
-    let in_user_namespace = no_network.is_some()
+    let security = if contained {
+        crate::isolation::subordinate::contained_security(security, in_dynamic_namespace)
+    } else {
+        Ok(security)
+    };
+    let (isolation, security) = match (isolation, security) {
+        (Ok(isolation), Ok(security)) => (isolation, security),
+        (Err(error), _) | (_, Err(error)) => {
+            finish(start_error(format!("--as dynamic: {error}")));
+            return 1;
+        }
+    };
+    let in_user_namespace = no_network
+        .as_ref()
+        .is_some_and(crate::isolate::NoNetwork::enters_user_namespace)
         || linked.is_some()
         || joined
             .as_ref()
@@ -657,9 +1010,10 @@ pub fn run(store: &Store, id: u64, cgroup: Option<PathBuf>) -> i32 {
         &isolation,
         &security,
         in_user_namespace,
-        &store.job_dir(id),
+        &store.supervised(id),
         job.attempt,
         &job.spec.cwd,
+        containment.as_ref(),
     ) {
         Ok(prepared) => prepared,
         Err(error) => {
@@ -671,7 +1025,7 @@ pub fn run(store: &Store, id: u64, cgroup: Option<PathBuf>) -> i32 {
     let own_init = isolation.has("pid");
     let security_controls = match crate::security::kernel::Prepared::new(
         &security,
-        in_user_namespace || isolation.enters_user_namespace(),
+        in_user_namespace || isolation.enters_user_namespace() || in_dynamic_namespace,
     ) {
         Ok(prepared) => prepared,
         Err(error) => {
@@ -680,27 +1034,128 @@ pub fn run(store: &Store, id: u64, cgroup: Option<PathBuf>) -> i32 {
         }
     };
     let applied_security = security_controls.applied.clone();
+    let dynamic_identity = job
+        .dynamic
+        .filter(|_| unsafe { libc::geteuid() } == 0)
+        .map(|dynamic| crate::services::Identity {
+            name: format!("dynamic-{}", dynamic.uid),
+            uid: dynamic.uid,
+            gid: dynamic.gid,
+            groups: Vec::new(),
+            home: PathBuf::from("/"),
+            capabilities: Vec::new(),
+        });
+    let identity = dynamic_identity
+        .as_ref()
+        .or(job.spec.declared.identity.as_deref())
+        .filter(|_| submitted.is_none())
+        .map(crate::services::identity::Prepared::new);
+    let holder = match job.dynamic.filter(|_| unsafe { libc::geteuid() } != 0) {
+        Some(dynamic) => match crate::isolation::subordinate::Holder::new(dynamic) {
+            Ok(holder) => Some(holder),
+            Err(error) => {
+                finish(start_error(format!("--as dynamic: {error}")));
+                return 1;
+            }
+        },
+        None => None,
+    };
+    let dynamic_namespace = holder.as_ref().map(|holder| holder.namespace());
+    let image = match job
+        .spec
+        .declared
+        .image
+        .as_deref()
+        .filter(|_| submitted.is_none())
+    {
+        Some(digest) => {
+            let inside = job
+                .spec
+                .declared
+                .dir
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("/"));
+            match crate::images::run::Prepared::new(
+                &store.root,
+                digest,
+                &store.supervised(id),
+                &inside,
+                &job.spec.declared.views,
+                job.dynamic
+                    .map(|dynamic| (dynamic.uid, dynamic.gid))
+                    .or_else(|| {
+                        job.spec
+                            .declared
+                            .identity
+                            .as_ref()
+                            .map(|identity| (identity.uid, identity.gid))
+                    })
+                    .unwrap_or((0, 0)),
+            ) {
+                Ok(prepared) => Some(prepared),
+                Err(error) => {
+                    finish(start_error(format!("--image: {error}")));
+                    return 1;
+                }
+            }
+        }
+        None => None,
+    };
+    let (image_holder, image_entry) = match image {
+        Some(prepared) => (prepared.holder, Some(prepared.entry)),
+        None => (None, None),
+    };
     let procs_file = cgroup
         .as_ref()
         .and_then(|p| CString::new(p.join("cgroup.procs").as_os_str().as_encoded_bytes()).ok());
     let has_terminal = terminal.is_some();
+    let console = match job
+        .spec
+        .declared
+        .console
+        .as_ref()
+        .filter(|_| submitted.is_none())
+    {
+        Some(path) => match session_runtime(&job)
+            .and_then(|()| Console::new(path, job.spec.declared.identity.as_deref()))
+        {
+            Ok(console) => Some(console),
+            Err(error) => {
+                finish(start_error(error));
+                return 1;
+            }
+        },
+        None => None,
+    };
     unsafe {
         let lead = move || {
             if has_terminal {
                 if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
+            } else if let Some(console) = &console {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                console.take()?;
             } else {
                 libc::setpgid(0, 0);
             }
             Ok(())
         };
         command.pre_exec(move || {
+            libc::umask(0o022);
             if !own_init {
                 lead()?;
             }
             if let Some(file) = &procs_file {
                 enter_cgroup(file)?;
+            }
+            if let Some(namespace) = dynamic_namespace {
+                crate::isolation::subordinate::enter(namespace)?;
+            }
+            if let Some(entry) = &image_entry {
+                entry.enter()?;
             }
             if let Some(isolation) = &no_network {
                 isolation.enter()?;
@@ -719,12 +1174,23 @@ pub fn run(store: &Store, id: u64, cgroup: Option<PathBuf>) -> i32 {
                 crate::confine::restrict_self(fd)?;
             }
             process_controls.apply()?;
+            if let Some(identity) = &identity {
+                identity.apply()?;
+            }
+            crate::services::listen::place(&listen_sources)?;
             security_controls.apply()?;
             Ok(())
         });
     }
+    write_as_self();
     let spawned = command.spawn();
+    write_as_owner_again();
+    drop(holder);
+    drop(image_holder);
     drop(command);
+    if let Some(bound) = listening {
+        bound.release();
+    }
     drop(ruleset);
     let mut child = match spawned {
         Ok(child) => child,
@@ -740,6 +1206,7 @@ pub fn run(store: &Store, id: u64, cgroup: Option<PathBuf>) -> i32 {
         }
     };
     isolation_handle.adopt(&child);
+    watching.replace(crate::ondemand::restart::watch(&store.root, id).ok());
     if remote.is_none() {
         crate::clientif::confirmed::record(
             store,
@@ -750,6 +1217,7 @@ pub fn run(store: &Store, id: u64, cgroup: Option<PathBuf>) -> i32 {
             applied_process.as_ref(),
         );
     }
+    drop_privileges();
 
     let placing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     let placer = monitor.clone().map(|(display, target)| {
@@ -772,7 +1240,7 @@ pub fn run(store: &Store, id: u64, cgroup: Option<PathBuf>) -> i32 {
     if let Some(listener) = input
         && let Some(stdin) = child.stdin.take()
     {
-        crate::cli2::stdin::feed(listener, &store.job_dir(id), stdin);
+        crate::cli2::stdin::feed(listener, &store.supervised(id), stdin);
     }
     if let (Some(submitted), Some(mut stdin)) = (&submitted, child.stdin.take()) {
         let _ = stdin.write_all(&crate::remote::request_line(
@@ -782,7 +1250,23 @@ pub fn run(store: &Store, id: u64, cgroup: Option<PathBuf>) -> i32 {
             },
         ));
     }
+    let orphans = OrphanReaper::start(
+        cgroup.as_deref(),
+        [Some(child.id() as i32), isolation_handle.init()]
+            .into_iter()
+            .flatten()
+            .collect(),
+    );
     let status = isolation_handle.wait(&mut child);
+    if job.spec.declared.lasting
+        && let Some(path) = &cgroup
+    {
+        while Tree::is_populated(path) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    orphans.stop();
+    let command_ended_ms = remote.is_none().then(now_ms);
     if remote.is_none() {
         crate::durability::exit::record(store, id, job.attempt, &status);
     }
@@ -802,18 +1286,9 @@ pub fn run(store: &Store, id: u64, cgroup: Option<PathBuf>) -> i32 {
         .map(|s| s.code().unwrap_or_else(|| 128 + s.signal().unwrap_or(0)))
         .unwrap_or(125);
     let _ = terminal_exit.send(terminal_code);
-    let deadline = Instant::now() + EMPTY_WAIT;
-    while !copier.is_finished() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let output_held_open = !copier.is_finished();
-    let output = if output_held_open {
-        crate::streams::Outcome::incomplete()
-    } else {
-        copier
-            .join()
-            .unwrap_or_else(|_| crate::streams::Outcome::incomplete())
-    };
+    let output = copier
+        .join()
+        .unwrap_or_else(|_| crate::streams::Outcome::incomplete());
 
     let mut result = ShimResult {
         notes: isolation_note.into_iter().collect(),
@@ -826,7 +1301,8 @@ pub fn run(store: &Store, id: u64, cgroup: Option<PathBuf>) -> i32 {
         leftover_processes: leftovers.killed.len() as u64,
         leftover_names: leftovers.killed,
         kept_helpers: leftovers.kept,
-        output_held_open,
+        output_held_open: output.held_open,
+        command_ended_ms,
         output_bytes: output.bytes,
         output_error: output.error,
         output_retention: output.retention,
@@ -867,4 +1343,30 @@ pub fn run(store: &Store, id: u64, cgroup: Option<PathBuf>) -> i32 {
     };
     finish(result);
     0
+}
+
+#[cfg(test)]
+mod privilege_tests {
+    use super::unprivileged;
+
+    #[test]
+    fn a_supervisor_with_a_bounding_set_left_is_not_unprivileged() {
+        assert!(!unprivileged(
+            "CapEff:\t0000000000000000\nCapBnd:\t000001ffffffffff\nNoNewPrivs:\t1\n"
+        ));
+    }
+
+    #[test]
+    fn a_supervisor_without_no_new_privs_is_not_unprivileged() {
+        assert!(!unprivileged(
+            "CapEff:\t0000000000000000\nCapBnd:\t0000000000000000\nNoNewPrivs:\t0\n"
+        ));
+    }
+
+    #[test]
+    fn a_supervisor_with_nothing_left_is_unprivileged() {
+        assert!(unprivileged(
+            "CapEff:\t0000000000000000\nCapBnd:\t0000000000000000\nNoNewPrivs:\t1\n"
+        ));
+    }
 }

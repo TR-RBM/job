@@ -1,0 +1,16 @@
+[Unit]
+Description=Job service for this user, started on demand by its socket and ended when idle
+Documentation=man:jobd(8) man:job.conf(5)
+Requires=jobd-on-demand.socket
+After=jobd-on-demand.socket
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+ExecStart=@bindir@/jobd --on-demand
+Environment=JOB_RUNTIME_DIR=%t/job
+Delegate=yes
+DelegateSubgroup=daemon
+KillMode=process
+TasksMax=infinity
+Restart=on-failure

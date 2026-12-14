@@ -61,6 +61,18 @@ pub fn parse(text: &str, path: &Path) -> Result<Policy, String> {
             ));
         }
     }
+    for (field, values) in [
+        ("system_dirs", &policy.system_dirs),
+        ("system_dirs_except", &policy.system_dirs_except),
+    ] {
+        if values.iter().any(|entry| !entry.is_absolute()) {
+            return Err(refuse(
+                path,
+                "every entry of {field} must be an absolute path",
+                &[("field", field.to_owned())],
+            ));
+        }
+    }
     if policy.rules.contains_key("other-worktree")
         && policy.work_root.is_none()
         && policy.repos_root.is_none()
@@ -73,6 +85,9 @@ pub fn parse(text: &str, path: &Path) -> Result<Policy, String> {
     }
     if policy.rules.contains_key("rm-protected") && policy.protected_paths.is_empty() {
         return Err(refuse(path, "rule rm-protected needs protected_paths", &[]));
+    }
+    if policy.rules.contains_key("rm-system") && policy.system_dirs.is_empty() {
+        return Err(refuse(path, "rule rm-system needs system_dirs", &[]));
     }
     Ok(policy)
 }

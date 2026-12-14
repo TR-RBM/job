@@ -1,0 +1,222 @@
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
+
+const PAM_SUCCESS: c_int = 0;
+const PAM_SESSION_ERR: c_int = 14;
+const PAM_USER: c_int = 2;
+const PAM_RHOST: c_int = 4;
+const HELPER: &CStr = c"/usr/bin/job";
+
+#[link(name = "pam")]
+unsafe extern "C" {
+    fn pam_get_item(pamh: *const c_void, item_type: c_int, item: *mut *const c_void) -> c_int;
+}
+
+fn user(pamh: *const c_void) -> Option<CString> {
+    let mut item: *const c_void = std::ptr::null();
+    if unsafe { pam_get_item(pamh, PAM_USER, &mut item) } != PAM_SUCCESS || item.is_null() {
+        return None;
+    }
+    let name = unsafe { CStr::from_ptr(item.cast::<c_char>()) };
+    plain_name(name.to_bytes()).then(|| name.to_owned())
+}
+
+fn peer(pamh: *const c_void) -> Option<CString> {
+    let mut item: *const c_void = std::ptr::null();
+    if unsafe { pam_get_item(pamh, PAM_RHOST, &mut item) } != PAM_SUCCESS || item.is_null() {
+        return None;
+    }
+    let address = unsafe { CStr::from_ptr(item.cast::<c_char>()) };
+    plain_address(address.to_bytes()).then(|| address.to_owned())
+}
+
+pub fn plain_address(address: &[u8]) -> bool {
+    !address.is_empty()
+        && address.len() <= 64
+        && address[0] != b'-'
+        && address
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b':' | b'%' | b'-'))
+}
+
+pub fn plain_name(name: &[u8]) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name[0] != b'-'
+        && name
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+}
+
+const FILTER_LIMIT: usize = 4096;
+
+pub fn filter(output: &[u8]) -> Option<Vec<libc::sock_filter>> {
+    let text = std::str::from_utf8(output).ok()?;
+    let hex = text
+        .lines()
+        .find_map(|line| line.strip_prefix("seccomp "))?;
+    if hex.is_empty() || hex.len() % 16 != 0 || hex.len() / 16 > FILTER_LIMIT {
+        return None;
+    }
+    let field = |at: usize, width: usize| u32::from_str_radix(hex.get(at..at + width)?, 16).ok();
+    (0..hex.len() / 16)
+        .map(|index| {
+            let at = index * 16;
+            Some(libc::sock_filter {
+                code: u16::try_from(field(at, 4)?).ok()?,
+                jt: u8::try_from(field(at + 4, 2)?).ok()?,
+                jf: u8::try_from(field(at + 6, 2)?).ok()?,
+                k: field(at + 8, 8)?,
+            })
+        })
+        .collect()
+}
+
+fn install(program: &[libc::sock_filter]) -> bool {
+    let Ok(len) = u16::try_from(program.len()) else {
+        return false;
+    };
+    let fprog = libc::sock_fprog {
+        len,
+        filter: program.as_ptr() as *mut libc::sock_filter,
+    };
+    unsafe {
+        libc::prctl(
+            libc::PR_SET_SECCOMP,
+            libc::SECCOMP_MODE_FILTER,
+            &fprog as *const _,
+        ) == 0
+    }
+}
+
+fn helper(user: &CStr, session: libc::pid_t, peer: Option<&CStr>) -> Option<Vec<u8>> {
+    let Ok(pid) = CString::new(session.to_string()) else {
+        return None;
+    };
+    let arguments = [
+        c"job".as_ptr(),
+        c"ssh-session".as_ptr(),
+        user.as_ptr(),
+        pid.as_ptr(),
+        peer.map_or(std::ptr::null(), CStr::as_ptr),
+        std::ptr::null(),
+    ];
+    let environment = [c"PATH=/usr/bin".as_ptr(), std::ptr::null()];
+    let mut pipe = [0 as libc::c_int; 2];
+    if unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return None;
+    }
+    let [reading, writing] = pipe;
+    let child = unsafe { libc::fork() };
+    if child < 0 {
+        unsafe {
+            libc::close(reading);
+            libc::close(writing);
+        }
+        return None;
+    }
+    if child == 0 {
+        unsafe {
+            libc::dup2(writing, 1);
+            libc::execve(HELPER.as_ptr(), arguments.as_ptr(), environment.as_ptr());
+            libc::_exit(127);
+        }
+    }
+    unsafe { libc::close(writing) };
+    let mut output = Vec::new();
+    let mut buffer = [0u8; 4096];
+    loop {
+        let got = unsafe { libc::read(reading, buffer.as_mut_ptr().cast(), buffer.len()) };
+        if got > 0 {
+            let got = usize::try_from(got).unwrap_or(0);
+            if output.len() + got > FILTER_LIMIT * 16 + 64 {
+                break;
+            }
+            output.extend_from_slice(buffer.get(..got).unwrap_or(&[]));
+        } else if got == 0
+            || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+        {
+            break;
+        }
+    }
+    unsafe { libc::close(reading) };
+    let mut status = 0;
+    loop {
+        if unsafe { libc::waitpid(child, &mut status, 0) } == child {
+            break;
+        }
+        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return None;
+        }
+    }
+    (libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0).then_some(output)
+}
+
+/// # Safety
+/// Called by libpam with its own handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pam_sm_open_session(
+    pamh: *mut c_void,
+    _flags: c_int,
+    _argc: c_int,
+    _argv: *const *const c_char,
+) -> c_int {
+    let Some(name) = user(pamh) else {
+        return PAM_SESSION_ERR;
+    };
+    if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
+        return PAM_SESSION_ERR;
+    }
+    let address = peer(pamh);
+    let Some(output) = helper(&name, unsafe { libc::getpid() }, address.as_deref()) else {
+        return PAM_SESSION_ERR;
+    };
+    match filter(&output) {
+        Some(program) if install(&program) => PAM_SUCCESS,
+        _ => PAM_SESSION_ERR,
+    }
+}
+
+/// # Safety
+/// Called by libpam with its own handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pam_sm_close_session(
+    _pamh: *mut c_void,
+    _flags: c_int,
+    _argc: c_int,
+    _argv: *const *const c_char,
+) -> c_int {
+    PAM_SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_helper_s_filter_line_reads_back_as_instructions() {
+        let read = filter(b"session Job 7\nseccomp 0020000000000004001500010000003e\n");
+        let Some(program) = read else {
+            unreachable!("the filter line did not read");
+        };
+        assert_eq!(program.len(), 2);
+        assert_eq!((program[0].code, program[0].k), (0x20, 4));
+        assert_eq!(
+            (program[1].code, program[1].jt, program[1].jf, program[1].k),
+            (0x15, 0, 1, 0x3e)
+        );
+        assert!(filter(b"seccomp 00200000").is_none());
+        assert!(filter(b"seccomp zz20000000000004").is_none());
+        assert!(filter(b"no filter here").is_none());
+    }
+
+    #[test]
+    fn only_a_plain_user_name_reaches_the_helper() {
+        assert!(plain_name(b"alice"));
+        assert!(plain_name(b"svc_build-2.x"));
+        assert!(!plain_name(b""));
+        assert!(!plain_name(b"-h"));
+        assert!(!plain_name(b"a b"));
+        assert!(!plain_name(b"../root"));
+        assert!(!plain_name(&[b'a'; 33]));
+    }
+}

@@ -96,18 +96,25 @@ const CATALOGUE: &[(&str, &str)] = &[
         "duplicate output quota",
         "doppelte Ausgabekontingent-Option",
     ),
+    (
+        "command ended (exit {code}), finishing its output recording",
+        "Befehl beendet (Rückgabewert {code}), seine Ausgabeaufzeichnung wird abgeschlossen",
+    ),
+    (
+        "command ended (signal {signal}), finishing its output recording",
+        "Befehl beendet (Signal {signal}), seine Ausgabeaufzeichnung wird abgeschlossen",
+    ),
+    (
+        "command ended, finishing its output recording",
+        "Befehl beendet, seine Ausgabeaufzeichnung wird abgeschlossen",
+    ),
 ];
 pub fn message(key: &str) -> String {
     text(key, &[])
 }
 
 pub fn text(key: &str, values: &[(&str, String)]) -> String {
-    let locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
-        .iter()
-        .filter_map(|name| std::env::var(name).ok())
-        .find(|v| !v.is_empty())
-        .unwrap_or_default();
-    let template = if locale.starts_with("de") {
+    let template = if crate::reader::german() {
         CATALOGUE
             .iter()
             .find(|(en, _)| *en == key)

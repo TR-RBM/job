@@ -95,6 +95,8 @@ The type of each family is given in its `# TYPE` line. "Since the service starte
 | --- | --- | --- | --- |
 | `job_up` | gauge | | 1 when the service answered; 0 only in the output of `job metrics` when it did not |
 | `job_service_info` | gauge | `version`, `protocol`, `state_schema`, `backend`, `enforcement` | always 1; `backend` is `cgroup` or `watch`, `enforcement` is `enforced` or `monitoring_only` |
+| `job_service_level_info` | gauge | `level` | always 1; `level` is `on-demand` (level 1), `user` (level 2), `system` (level 3) or `direct`, a service started without a level |
+| `job_service_idle_exit_seconds` | gauge | none | the idle period after which a service started on demand ends; 0 for one that does not end when idle |
 | `job_service_start_time_seconds` | gauge | | Unix time at which the service started |
 | `job_journal_writable` | gauge | `journal`: `audit`, `events` | 1 when the journal can be written, 0 when its last write failed |
 | `job_starter_failures_total` | counter | | passes of the starter that failed, since the service started |

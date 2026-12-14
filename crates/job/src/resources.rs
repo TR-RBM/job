@@ -130,6 +130,13 @@ impl Reservation {
     }
 }
 
+pub fn hold_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b':' | b'_' | b'-'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

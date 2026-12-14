@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::process::Command;
 use std::sync::Mutex;
@@ -9,11 +9,13 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::cgroup::Tree;
-use crate::model::{Job, ShimResult, State};
+use crate::model::{Env, Job, ShimResult, State};
 use crate::store::{Store, read_json};
 
 const GO: u8 = b'g';
 const ATTEMPTS: u32 = 3;
+const RECORD_LIMIT: i64 = 16 << 20;
+const RECORD_SEALS: libc::c_int = libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW;
 
 static FAILURES: Mutex<Option<HashMap<(u64, u64), u32>>> = Mutex::new(None);
 
@@ -23,7 +25,93 @@ struct Started {
     at_ms: u64,
 }
 
+#[derive(Serialize, Deserialize)]
+struct Handed {
+    job: Job,
+    env: Option<Env>,
+}
+
+fn memory_file() -> io::Result<fs::File> {
+    let fd = unsafe {
+        libc::memfd_create(
+            c"job-record".as_ptr(),
+            libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { fs::File::from_raw_fd(fd) })
+}
+
+pub fn sealed_record(job: &Job, env: Option<&Env>) -> io::Result<OwnedFd> {
+    let bytes = serde_json::to_vec(&Handed {
+        job: job.clone(),
+        env: env.cloned(),
+    })?;
+    let mut file = memory_file()?;
+    file.write_all(&bytes)?;
+    if unsafe {
+        libc::fcntl(
+            file.as_raw_fd(),
+            libc::F_ADD_SEALS,
+            RECORD_SEALS | libc::F_SEAL_SEAL,
+        )
+    } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(OwnedFd::from(file))
+}
+
+pub fn handed_record(fd: RawFd) -> io::Result<(Job, Option<Env>)> {
+    let seals = unsafe { libc::fcntl(fd, libc::F_GET_SEALS) };
+    if seals < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if seals & RECORD_SEALS != RECORD_SEALS {
+        return Err(io::Error::other(
+            "the record handed to the supervisor is not sealed",
+        ));
+    }
+    let mut status: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut status) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if status.st_size > RECORD_LIMIT {
+        return Err(io::Error::other(
+            "the record handed to the supervisor is larger than 16 MiB",
+        ));
+    }
+    let mut bytes = vec![0u8; status.st_size as usize];
+    let mut filled = 0;
+    while filled < bytes.len() {
+        let got = unsafe {
+            libc::pread(
+                fd,
+                bytes[filled..].as_mut_ptr().cast(),
+                bytes.len() - filled,
+                filled as libc::off_t,
+            )
+        };
+        if got < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if got == 0 {
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+        }
+        filled += got as usize;
+    }
+    let handed: Handed = serde_json::from_slice(&bytes)?;
+    Ok((handed.job, handed.env))
+}
+
 pub struct Gate(io::PipeWriter);
+
+pub fn gate_pipe() -> io::Result<(Gate, io::PipeReader)> {
+    let (reader, writer) = io::pipe()?;
+    Ok((Gate(writer), reader))
+}
 
 impl Gate {
     pub fn open(mut self) -> io::Result<()> {
@@ -47,10 +135,10 @@ pub fn gate(command: &mut Command) -> io::Result<(Gate, io::PipeReader)> {
 }
 
 fn marker(store: &Store, id: u64) -> std::path::PathBuf {
-    store.job_dir(id).join("started.json")
+    store.supervised(id).join("started.json")
 }
 
-pub fn admitted(store: &Store, id: u64, gate: Option<&str>) -> bool {
+pub fn released(gate: Option<&str>) -> bool {
     let Some(fd) = gate.and_then(|text| text.parse::<i32>().ok()) else {
         return true;
     };
@@ -61,11 +149,12 @@ pub fn admitted(store: &Store, id: u64, gate: Option<&str>) -> bool {
     }
     drop(pipe);
     super::failpoint::pause("launch-confirm-delay");
-    let Some(job) = store.load_job(id) else {
-        return false;
-    };
+    true
+}
+
+pub fn admitted(store: &Store, job: &Job) -> bool {
     match super::write_in_boot(
-        &marker(store, id),
+        &marker(store, job.id),
         &Started {
             attempt: job.attempt,
             at_ms: crate::shim::now_ms(),
@@ -73,10 +162,10 @@ pub fn admitted(store: &Store, id: u64, gate: Option<&str>) -> bool {
     ) {
         Ok(()) => true,
         Err(error) => {
-            eprintln!(
+            crate::service::log::warning(&format!(
                 "{}: {error}",
                 super::message("cannot record the confirmed launch; the command was not started")
-            );
+            ));
             false
         }
     }
@@ -167,4 +256,71 @@ pub fn failed(error: &str, now: u64) -> ShimResult {
 
 pub fn unconfirmed() -> String {
     super::message("its supervisor ended before it confirmed the launch")
+}
+
+pub fn unconfirmed_saying(store: &Store, id: u64) -> String {
+    let said = fs::read(store.job_dir(id).join("shim.err"))
+        .ok()
+        .and_then(|bytes| last_line(&bytes));
+    match said {
+        Some(line) => format!("{}; {}: {line}", unconfirmed(), super::message("it said")),
+        None => unconfirmed(),
+    }
+}
+
+fn last_line(bytes: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(bytes);
+    let line = text.lines().map(str::trim).rfind(|line| !line.is_empty())?;
+    Some(line.chars().take(400).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_last_line_the_supervisor_wrote_is_named_and_bounded() {
+        assert_eq!(last_line(b"first\nsecond\n\n"), Some("second".to_owned()));
+        assert_eq!(last_line(b"\n \n"), None);
+        assert_eq!(last_line(&[b'x'; 1000]).map(|line| line.len()), Some(400));
+    }
+
+    fn job(id: u64) -> Job {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "attempt": 3, "queue_id": crate::objects::DEFAULT_QUEUE, "policy": "ordinary",
+            "state": "Queued", "submitted_ms": id, "released_ms": id,
+            "spec": {"argv": ["true"], "cwd": "/", "session": "test", "declared": {"priority": null, "devices": []}},
+            "key": "test", "backend": "Watch", "log": "/unused", "usage": crate::model::Usage::default(),
+            "reservation": {"vector": {"cores_milli": 0, "memory": 0, "pids": 0}, "disk": 0, "devices": [],
+                "cores_source": "Declared", "memory_source": "Unset", "disk_source": "Unset"}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_sealed_record_reads_back_the_job_and_its_environment() {
+        let env = Env {
+            vars: vec![("HOME".to_owned(), "/root".to_owned())],
+        };
+        let record = sealed_record(&job(9), Some(&env)).unwrap();
+        let (found, kept) = handed_record(record.as_raw_fd()).unwrap();
+        assert_eq!((found.id, found.attempt, kept), (9, 3, Some(env)));
+    }
+
+    #[test]
+    fn a_record_without_seals_is_refused() {
+        let mut file = memory_file().unwrap();
+        file.write_all(b"{}").unwrap();
+        assert!(handed_record(file.as_raw_fd()).is_err());
+    }
+
+    #[test]
+    fn a_record_over_the_size_bound_is_refused() {
+        let file = memory_file().unwrap();
+        file.set_len(RECORD_LIMIT as u64 + 1).unwrap();
+        let sealed = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, RECORD_SEALS) };
+        assert_eq!(sealed, 0);
+        let refused = handed_record(file.as_raw_fd());
+        assert!(refused.is_err_and(|error| error.to_string().contains("16 MiB")));
+    }
 }

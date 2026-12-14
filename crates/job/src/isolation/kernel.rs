@@ -12,10 +12,12 @@ const MOUNT_ATTR_RDONLY: u64 = 1;
 const AT_RECURSIVE: libc::c_int = 0x8000;
 const MISMATCH: libc::c_int = libc::ENOTRECOVERABLE;
 const TMP_TARGETS: [&str; 2] = ["/tmp", "/var/tmp"];
+const CONTAINED_TMP: [&str; 3] = ["/tmp", "/var/tmp", "/dev/shm"];
+const TMPFS_MAGIC: u64 = 0x0102_1994;
 const DEEPEST: usize = 128;
 const SPARE_NAMES: u32 = 8;
 const LEFTOVERS: &str = "private-tmp-leftovers";
-const STEPS: [&str; 17] = [
+const STEPS: [&str; 21] = [
     "create the user namespace",
     "write the user namespace identity maps",
     "create the requested namespaces",
@@ -33,7 +35,21 @@ const STEPS: [&str; 17] = [
     "read back a writable path",
     "read back the private tmp",
     "start the command under the init",
+    "mount the private tmpfs",
+    "read back the private tmpfs",
+    "bind the state directory",
+    "read back the state directory",
 ];
+
+pub struct StateBind {
+    pub source: PathBuf,
+    pub target: PathBuf,
+    pub identity: (u64, u64),
+}
+
+pub struct Containment {
+    pub state: Option<StateBind>,
+}
 
 #[repr(C)]
 struct MountAttr {
@@ -290,6 +306,47 @@ fn lockable(
     Ok(())
 }
 
+fn tmpfs_targets() -> Vec<PathBuf> {
+    let mut targets: Vec<PathBuf> = Vec::new();
+    for target in CONTAINED_TMP {
+        if let Ok(resolved) = std::fs::canonicalize(target)
+            && resolved.is_dir()
+            && !targets.contains(&resolved)
+        {
+            targets.push(resolved);
+        }
+    }
+    targets
+}
+
+pub fn hidden_by_containment(cwd: &Path) -> bool {
+    let resolved = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    tmpfs_targets()
+        .iter()
+        .any(|target| resolved.starts_with(target))
+        || CONTAINED_TMP
+            .iter()
+            .any(|target| resolved.starts_with(target))
+}
+
+fn tmpfs(target: &CString) -> io::Result<()> {
+    check(unsafe {
+        libc::mount(
+            c"tmpfs".as_ptr(),
+            target.as_ptr(),
+            c"tmpfs".as_ptr(),
+            libc::MS_NOSUID | libc::MS_NODEV,
+            c"mode=1777".as_ptr().cast(),
+        )
+    } as libc::c_long)
+}
+
+fn is_tmpfs(path: &CString) -> io::Result<bool> {
+    let mut found: libc::statfs = unsafe { std::mem::zeroed() };
+    check(unsafe { libc::statfs(path.as_ptr(), &mut found) } as libc::c_long)?;
+    Ok(found.f_type as u64 == TMPFS_MAGIC)
+}
+
 fn placed(controls: &Controls, cwd: &Path) -> Result<(), String> {
     if controls.private() && under_tmp(cwd) {
         return Err(text(
@@ -526,6 +583,8 @@ pub struct Prepared {
     read_only: bool,
     writable: Vec<(CString, (u64, u64))>,
     tmp: Option<PrivateTmp>,
+    tmpfs: Vec<CString>,
+    binds: Vec<(CString, CString, (u64, u64))>,
     cwd: Option<CString>,
     step: Option<Step>,
     tmp_dir: Option<PathBuf>,
@@ -542,6 +601,7 @@ impl Prepared {
         job_dir: &Path,
         attempt: u64,
         cwd: &Path,
+        contained: Option<&Containment>,
     ) -> Result<Self, String> {
         let mut prepared = Self {
             maps: None,
@@ -552,6 +612,8 @@ impl Prepared {
             read_only: controls.read_only(),
             writable: Vec::new(),
             tmp: None,
+            tmpfs: Vec::new(),
+            binds: Vec::new(),
             cwd: None,
             step: None,
             tmp_dir: None,
@@ -563,9 +625,20 @@ impl Prepared {
         if !controls.active() {
             return Ok(prepared);
         }
-        available(controls)?;
-        placed(controls, cwd)?;
-        lockable(controls, security, unsafe { libc::geteuid() } == 0)?;
+        if contained.is_none() {
+            available(controls)?;
+            placed(controls, cwd)?;
+        }
+        if contained.is_some() {
+            if hidden_by_containment(cwd) {
+                return Err(text(
+                    "a dynamic Job has /tmp, /var/tmp and /dev/shm of its own, which hide the working directory {path}; choose one outside them",
+                    &[("path", cwd.display().to_string())],
+                ));
+            }
+        } else {
+            lockable(controls, security, unsafe { libc::geteuid() } == 0)?;
+        }
         let context = |e: io::Error| {
             format!(
                 "{}: {e}",
@@ -629,6 +702,26 @@ impl Prepared {
                 identity: (found.dev(), found.ino()),
             });
             prepared.tmp_dir = Some(source);
+        }
+        if let Some(containment) = contained
+            && let Some(state) = &containment.state
+        {
+            prepared.binds.push((
+                c_path(&state.source)?,
+                c_path(&state.target)?,
+                state.identity,
+            ));
+            writable.push(state.target.to_string_lossy().into_owned());
+        }
+        if contained.is_some() {
+            prepared.mounts = true;
+            for target in tmpfs_targets() {
+                private_tmp.push(target.to_string_lossy().into_owned());
+                prepared.tmpfs.push(c_path(&target)?);
+            }
+            if prepared.tmpfs.is_empty() {
+                return Err(message("this host has no /tmp to make private"));
+            }
         }
         if controls.has("pid") {
             let (wire, init) = pidns::Init::pair().map_err(context)?;
@@ -700,6 +793,14 @@ impl Prepared {
                     bind(&tmp.targets[0], target, 0)?;
                 }
             }
+            step.set(20);
+            for (source, target, _) in &self.binds {
+                bind(source, target, libc::MS_REC)?;
+            }
+            step.set(18);
+            for target in &self.tmpfs {
+                tmpfs(target)?;
+            }
             if self.read_only {
                 step.set(9);
                 set_attr(&self.root, AT_RECURSIVE, MOUNT_ATTR_RDONLY, 0)?;
@@ -707,7 +808,15 @@ impl Prepared {
                 for (path, _) in &self.writable {
                     set_attr(path, AT_RECURSIVE, 0, MOUNT_ATTR_RDONLY)?;
                 }
-                for target in self.tmp.iter().flat_map(|tmp| &tmp.targets) {
+                for (_, target, _) in &self.binds {
+                    set_attr(target, AT_RECURSIVE, 0, MOUNT_ATTR_RDONLY)?;
+                }
+                for target in self
+                    .tmp
+                    .iter()
+                    .flat_map(|tmp| &tmp.targets)
+                    .chain(&self.tmpfs)
+                {
                     set_attr(target, 0, 0, MOUNT_ATTR_RDONLY)?;
                 }
             }
@@ -746,6 +855,18 @@ impl Prepared {
                 if identity(target)? != tmp.identity || (self.read_only && read_only(target)?) {
                     return Err(mismatch());
                 }
+            }
+        }
+        step.set(19);
+        for target in &self.tmpfs {
+            if !is_tmpfs(target)? || read_only(target)? {
+                return Err(mismatch());
+            }
+        }
+        step.set(21);
+        for (_, target, expected) in &self.binds {
+            if identity(target)? != *expected || read_only(target)? {
+                return Err(mismatch());
             }
         }
         if let Some(wire) = self.wire {

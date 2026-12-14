@@ -1,0 +1,1597 @@
+pub mod domain;
+pub mod identity;
+pub mod listen;
+pub mod session;
+pub mod state;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+use crate::model::{Declared, Env, Job, Spec, State};
+
+pub use identity::Identity;
+
+pub const QUEUE: &str = "services";
+pub const DIRECTORY: &str = "/etc/job/services";
+pub const DIRECTORY_VARIABLE: &str = "JOB_SERVICES_DIR";
+
+pub fn message(text: &str) -> String {
+    text.to_owned()
+}
+pub const LABEL: &str = "service";
+
+const FIRST_DELAY_MS: u64 = 1000;
+const LAST_DELAY_MS: u64 = 60_000;
+const STEADY_MS: u64 = 10_000;
+const LIMIT_STARTS: usize = 5;
+const LIMIT_WINDOW_MS: u64 = 60_000;
+const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    #[default]
+    Longrun,
+    Oneshot,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Restart {
+    Always,
+    OnFailure,
+    Never,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct File {
+    pub run: Vec<String>,
+    #[serde(default)]
+    pub kind: Kind,
+    #[serde(default)]
+    pub user: Option<String>,
+    #[serde(default)]
+    pub capabilities: Option<Vec<String>>,
+    #[serde(default)]
+    pub requires: Vec<String>,
+    #[serde(default)]
+    pub after: Vec<String>,
+    #[serde(default)]
+    pub wait_for: Vec<PathBuf>,
+    #[serde(default)]
+    pub restart: Option<Restart>,
+    #[serde(default)]
+    pub memory: Option<String>,
+    #[serde(default)]
+    pub cores: Option<f64>,
+    #[serde(default)]
+    pub pids: Option<u64>,
+    #[serde(default)]
+    pub priority: Option<i32>,
+    #[serde(default)]
+    pub directory: Option<PathBuf>,
+    #[serde(default)]
+    pub environment: BTreeMap<String, String>,
+    #[serde(default)]
+    pub console: Option<PathBuf>,
+    #[serde(default)]
+    pub login: bool,
+    #[serde(default)]
+    pub state_directory: Option<String>,
+    #[serde(default)]
+    pub runtime_directory: Option<String>,
+    #[serde(default)]
+    pub listen: Vec<listen::Entry>,
+    #[serde(default)]
+    pub domain: Option<domain::Entry>,
+    #[serde(default)]
+    pub ready: Option<String>,
+    #[serde(default)]
+    pub verifies_passwords: bool,
+    #[serde(default)]
+    pub may_act: Vec<domain::Grant>,
+    #[serde(default)]
+    pub seccomp_deny: Vec<String>,
+    #[serde(default)]
+    pub seccomp_allow: Vec<String>,
+}
+
+pub const SECCOMP_BASELINE: &[&str] = &[
+    "ptrace",
+    "process_vm_readv",
+    "process_vm_writev",
+    "kcmp",
+    "bpf",
+    "userfaultfd",
+    "perf_event_open",
+    "keyctl",
+    "add_key",
+    "request_key",
+    "mount",
+    "umount2",
+    "pivot_root",
+    "chroot",
+    "reboot",
+    "kexec_load",
+    "io_uring_setup",
+    "io_uring_enter",
+    "io_uring_register",
+];
+
+pub fn guard(
+    unprivileged: bool,
+    deny: &[String],
+    allow: &[String],
+) -> Result<crate::security::Controls, String> {
+    for name in allow {
+        if !SECCOMP_BASELINE.contains(&name.as_str()) {
+            return Err(format!(
+                "seccomp_allow: {name} is not in the baseline a service's filter denies, so there is nothing to allow"
+            ));
+        }
+    }
+    if !unprivileged && !allow.is_empty() {
+        return Err(
+            "seccomp_allow: a service that runs as root has no baseline to allow from".to_owned(),
+        );
+    }
+    let mut names: Vec<String> = if unprivileged {
+        SECCOMP_BASELINE
+            .iter()
+            .filter(|name| !allow.iter().any(|allowed| allowed == *name))
+            .map(|name| (*name).to_owned())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    for name in deny {
+        if !names.contains(name) {
+            names.push(name.clone());
+        }
+    }
+    let seccomp_deny = if names.is_empty() {
+        None
+    } else {
+        Some(
+            crate::security::Deny::try_from(names.join(","))
+                .map_err(|message| format!("seccomp_deny: {message}"))?,
+        )
+    };
+    Ok(crate::security::Controls {
+        no_new_privs: unprivileged.then_some(true),
+        cap_drop: None,
+        seccomp_deny,
+    })
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Declaration {
+    pub file: File,
+    pub restart: Restart,
+    pub identity: Option<Identity>,
+    pub memory: Option<u64>,
+    pub dynamic: bool,
+    pub listen: Vec<listen::Socket>,
+    pub domain: Option<domain::Domain>,
+    pub ready: Option<PathBuf>,
+    pub may_act: Vec<domain::Grant>,
+    pub security: crate::security::Controls,
+}
+
+pub fn guard_of(status: &str, account: impl Fn(u32) -> String) -> Vec<String> {
+    let field = |name: &str| {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix(name))
+            .map(str::trim)
+    };
+    let mut lines = Vec::new();
+    if let Some(uid) = field("Uid:")
+        .and_then(|value| value.split_whitespace().nth(1))
+        .and_then(|value| value.parse::<u32>().ok())
+    {
+        lines.push(format!("  account {} (uid {uid})", account(uid)));
+    }
+    let mask = |name: &str| field(name).and_then(|value| u64::from_str_radix(value, 16).ok());
+    let names = |mask: u64| {
+        let names: Vec<String> = (0..64)
+            .filter(|bit| mask & (1u64 << bit) != 0)
+            .map(identity::capability_name)
+            .collect();
+        if names.is_empty() {
+            "none".to_owned()
+        } else {
+            names.join(", ")
+        }
+    };
+    let effective = mask("CapEff:");
+    if let Some(permitted) = mask("CapPrm:").or(effective) {
+        lines.push(format!("  capabilities {}", names(permitted)));
+        if let Some(effective) = effective.filter(|effective| *effective != permitted) {
+            lines.push(format!("  effective {}", names(effective)));
+        }
+    }
+    if let Some(ambient) = mask("CapAmb:").filter(|ambient| *ambient != 0) {
+        lines.push(format!("  ambient {}", names(ambient)));
+    }
+    if let Some(value) = field("NoNewPrivs:") {
+        lines.push(format!(
+            "  no_new_privs {}",
+            if value == "1" { "on" } else { "off" }
+        ));
+    }
+    if let Some(value) = field("Seccomp:") {
+        lines.push(format!(
+            "  seccomp {}",
+            match value {
+                "0" => "off",
+                "1" => "strict",
+                "2" => "filter",
+                other => other,
+            }
+        ));
+    }
+    lines
+}
+
+pub fn check_name(name: &str) -> Result<(), String> {
+    let fits = !name.is_empty()
+        && name.len() <= 48
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+        && name.chars().next().is_some_and(|c| c.is_ascii_lowercase());
+    if fits {
+        Ok(())
+    } else {
+        Err(format!(
+            "{name} is not a service name: lowercase letters, digits, - and _, starting with a letter"
+        ))
+    }
+}
+
+pub const DYNAMIC: &str = "dynamic";
+
+pub const STATE_ROOT: &str = "/var/lib";
+
+pub const RUNTIME_ROOT: &str = "/run";
+
+pub fn declare(text: &str, root: &Path) -> Result<Declaration, String> {
+    let file: File = toml::from_str(text).map_err(|error| error.message().to_owned())?;
+    let program = file
+        .run
+        .first()
+        .ok_or_else(|| "run names no program".to_owned())?;
+    if !program.starts_with('/') {
+        return Err(format!("run: {program} is not an absolute path"));
+    }
+    for path in &file.wait_for {
+        if !path.is_absolute() {
+            return Err(format!(
+                "wait_for: {} is not an absolute path",
+                path.display()
+            ));
+        }
+    }
+    if let Some(console) = &file.console
+        && !(console.starts_with("/dev/") && plain(console))
+    {
+        return Err(format!(
+            "console: {} is not a terminal device below /dev",
+            console.display()
+        ));
+    }
+    if file.login && file.console.is_none() {
+        return Err("login: a login service needs its console".to_owned());
+    }
+    let restart = file.restart.unwrap_or(match file.kind {
+        Kind::Longrun => Restart::Always,
+        Kind::Oneshot => Restart::Never,
+    });
+    if let Some(name) = &file.state_directory {
+        check_name(name).map_err(|message| format!("state_directory: {message}"))?;
+        if name == state::PRIVATE {
+            return Err(format!(
+                "state_directory: {name} is where the state directories of dynamic services are kept; choose another name"
+            ));
+        }
+    }
+    if let Some(name) = &file.runtime_directory {
+        check_name(name).map_err(|message| format!("runtime_directory: {message}"))?;
+    }
+    let dynamic = file.user.as_deref() == Some(DYNAMIC);
+    if dynamic && file.runtime_directory.is_some() {
+        return Err(format!(
+            "user = \"{DYNAMIC}\" is not offered yet together with a runtime_directory"
+        ));
+    }
+    if dynamic && (file.capabilities.is_some() || file.console.is_some()) {
+        return Err(format!(
+            "user = \"{DYNAMIC}\" is not offered yet together with capabilities or a console"
+        ));
+    }
+    let identity = match (&file.user, &file.capabilities) {
+        (None, None) => None,
+        _ if dynamic => None,
+        (Some(user), None) if user == "root" => None,
+        (user, capabilities) => Some(identity::resolve(
+            root,
+            user.as_deref().unwrap_or("root"),
+            capabilities.as_deref().unwrap_or(&[]),
+        )?),
+    };
+    let memory = match &file.memory {
+        Some(text) => Some(crate::units::parse_bytes(text).map_err(|e| format!("memory: {e}"))?),
+        None => None,
+    };
+    if file
+        .cores
+        .is_some_and(|cores| !(cores > 0.0 && cores <= 4096.0))
+    {
+        return Err("cores is a number of cores above 0, such as 0.5 or 2".to_owned());
+    }
+    let listen = listen::declare(&file.listen)?;
+    let domain = domain::declare(
+        file.domain.as_ref(),
+        file.runtime_directory.as_deref(),
+        &crate::grammar::area_names(),
+    )?;
+    let ready = domain::ready_file(file.ready.as_deref(), file.runtime_directory.as_deref())?;
+    let may_act = domain::granted(&file.may_act)?;
+    let unprivileged = dynamic || identity.as_ref().is_some_and(|identity| identity.uid != 0);
+    let security = guard(unprivileged, &file.seccomp_deny, &file.seccomp_allow)?;
+    Ok(Declaration {
+        file,
+        restart,
+        identity,
+        memory,
+        dynamic,
+        listen,
+        domain,
+        ready,
+        may_act,
+        security,
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Waiting(String),
+    Starting,
+    Running,
+    Done,
+    Stopped,
+    Failed(String),
+    Limited,
+    Disabled,
+    Invalid(String),
+}
+
+impl Phase {
+    pub fn word(&self) -> &'static str {
+        match self {
+            Phase::Waiting(_) => "waiting",
+            Phase::Starting => "starting",
+            Phase::Running => "running",
+            Phase::Done => "done",
+            Phase::Stopped => "stopped",
+            Phase::Failed(_) => "failed",
+            Phase::Limited => "start-limit",
+            Phase::Disabled => "disabled",
+            Phase::Invalid(_) => "invalid",
+        }
+    }
+
+    fn settled(&self) -> bool {
+        !matches!(self, Phase::Waiting(_) | Phase::Starting)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub declaration: Result<Declaration, String>,
+    pub enabled: bool,
+    pub wanted: bool,
+    pub phase: Phase,
+    pub job: Option<u64>,
+    pub since_ms: u64,
+    pub starts: Vec<u64>,
+    pub delay_ms: u64,
+    pub next_ms: u64,
+    pub last_end: Option<String>,
+    pub runs: u64,
+    pub again: bool,
+    pub upstream: Option<String>,
+    pub exempt: bool,
+}
+
+impl Entry {
+    fn new(declaration: Result<Declaration, String>, enabled: bool, now: u64) -> Entry {
+        let phase = match (&declaration, enabled) {
+            (Err(error), _) => Phase::Invalid(error.clone()),
+            (Ok(_), false) => Phase::Disabled,
+            (Ok(_), true) => Phase::Waiting("waiting for jobd".to_owned()),
+        };
+        Entry {
+            wanted: enabled && declaration.is_ok(),
+            declaration,
+            enabled,
+            phase,
+            job: None,
+            since_ms: now,
+            starts: Vec::new(),
+            delay_ms: FIRST_DELAY_MS,
+            next_ms: 0,
+            last_end: None,
+            runs: 0,
+            again: false,
+            upstream: None,
+            exempt: false,
+        }
+    }
+
+    fn ready(&self) -> bool {
+        match &self.declaration {
+            Ok(declaration) => match declaration.file.kind {
+                Kind::Longrun => self.phase == Phase::Running,
+                Kind::Oneshot => self.phase == Phase::Done,
+            },
+            Err(_) => false,
+        }
+    }
+}
+
+pub struct Start {
+    pub name: String,
+    pub spec: Spec,
+    pub env: Env,
+}
+
+#[derive(Default)]
+pub struct Manager {
+    pub entries: BTreeMap<String, Entry>,
+    directory: PathBuf,
+    status: Option<PathBuf>,
+    disabled_file: Option<PathBuf>,
+    active: bool,
+}
+
+fn read_disabled(path: &Path) -> BTreeSet<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+impl Manager {
+    pub fn load(directory: &Path, root: &Path, runtime: &Path, state: &Path, now: u64) -> Manager {
+        let disabled_file = state.join("services-disabled.json");
+        let disabled = read_disabled(&disabled_file);
+        let mut entries = BTreeMap::new();
+        let mut names: Vec<PathBuf> = std::fs::read_dir(directory)
+            .map(|read| {
+                read.filter_map(Result::ok)
+                    .map(|entry| entry.path())
+                    .filter(|path| path.extension().is_some_and(|ext| ext == "toml"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        let integrity = crate::manifest::integrity(root, Some(state));
+        if let crate::manifest::Integrity::Broken(reason) = &integrity {
+            crate::service::log::warning(&format!(
+                "no service starts: the signed configuration manifest is refused: {reason}"
+            ));
+        }
+        let inside = |path: &Path| {
+            path.strip_prefix(root).map_or_else(
+                |_| path.display().to_string(),
+                |relative| format!("/{}", relative.display()),
+            )
+        };
+        for missing in crate::manifest::missing(&integrity, root) {
+            let path = root.join(missing.trim_start_matches('/'));
+            if path.parent() == Some(directory)
+                && let Some(name) = path.file_stem().and_then(|stem| stem.to_str())
+            {
+                entries.insert(
+                    name.to_owned(),
+                    Entry::new(
+                        Err(format!(
+                            "{missing} is in the signed configuration manifest but missing"
+                        )),
+                        !disabled.contains(name),
+                        now,
+                    ),
+                );
+            }
+        }
+        for path in names {
+            let Some(name) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                continue;
+            };
+            let declaration = check_name(name)
+                .and_then(|()| crate::manifest::check(&integrity, root, &inside(&path)))
+                .and_then(|()| {
+                    std::fs::read_to_string(&path)
+                        .map_err(|error| format!("{}: {error}", path.display()))
+                        .and_then(|text| declare(&text, root))
+                });
+            let enabled = !disabled.contains(name);
+            entries.insert(name.to_owned(), Entry::new(declaration, enabled, now));
+        }
+        let status = runtime.join("services");
+        carry_over(
+            &mut entries,
+            &std::fs::read_to_string(&status).unwrap_or_default(),
+        );
+        let mut manager = Manager {
+            entries,
+            directory: directory.to_path_buf(),
+            status: Some(status),
+            disabled_file: Some(disabled_file),
+            active: true,
+        };
+        manager.check_requirements();
+        manager.check_listen_clashes();
+        manager
+    }
+
+    pub fn active(&self) -> bool {
+        self.active
+    }
+
+    fn check_listen_clashes(&mut self) {
+        let declared: Vec<(String, Vec<listen::Socket>)> = self
+            .entries
+            .iter()
+            .filter_map(|(name, entry)| {
+                let declaration = entry.declaration.as_ref().ok()?;
+                Some((name.clone(), declaration.listen.clone()))
+            })
+            .collect();
+        for (service, reason) in listen::clashes(&declared) {
+            if let Some(entry) = self.entries.get_mut(&service) {
+                entry.phase = Phase::Invalid(reason.clone());
+                entry.declaration = Err(reason);
+                entry.wanted = false;
+            }
+        }
+    }
+
+    fn check_requirements(&mut self) {
+        let names: BTreeSet<String> = self.entries.keys().cloned().collect();
+        for entry in self.entries.values_mut() {
+            let Ok(declaration) = &entry.declaration else {
+                continue;
+            };
+            if let Some(missing) = declaration
+                .file
+                .requires
+                .iter()
+                .chain(&declaration.file.after)
+                .find(|name| !names.contains(*name))
+            {
+                let reason = format!("it names the service {missing}, which is not declared");
+                entry.phase = Phase::Invalid(reason.clone());
+                entry.declaration = Err(reason);
+                entry.wanted = false;
+            }
+        }
+    }
+
+    pub fn adopt<'a>(&mut self, jobs: impl Iterator<Item = &'a Job>, now: u64) {
+        for job in jobs {
+            let Some(name) = job.spec.declared.labels.get(LABEL) else {
+                continue;
+            };
+            if !job.state.active() && job.state != State::Queued {
+                continue;
+            }
+            if let Some(entry) = self.entries.get_mut(name) {
+                entry.job = Some(job.id);
+                entry.wanted = true;
+                entry.phase = if job.state == State::Queued {
+                    Phase::Starting
+                } else {
+                    Phase::Running
+                };
+                entry.since_ms = job.started_ms.unwrap_or(now);
+            }
+        }
+    }
+
+    pub fn due(&mut self, now: u64) -> Vec<Start> {
+        if !self.active {
+            return Vec::new();
+        }
+        let ready: BTreeSet<String> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.ready())
+            .map(|(name, _)| name.clone())
+            .collect();
+        let pending: BTreeSet<String> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.wanted && !entry.phase.settled())
+            .map(|(name, _)| name.clone())
+            .collect();
+        let failed: BTreeMap<String, String> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| {
+                matches!(
+                    entry.phase,
+                    Phase::Failed(_) | Phase::Limited | Phase::Invalid(_) | Phase::Disabled
+                ) || (!entry.wanted && entry.job.is_none())
+            })
+            .map(|(name, entry)| (name.clone(), entry.phase.word().to_owned()))
+            .collect();
+        let mut starts = Vec::new();
+        for (name, entry) in &mut self.entries {
+            if !entry.wanted || entry.job.is_some() || entry.next_ms > now {
+                continue;
+            }
+            if !matches!(entry.phase, Phase::Waiting(_)) {
+                continue;
+            }
+            let Ok(declaration) = &entry.declaration else {
+                continue;
+            };
+            let file = &declaration.file;
+            if let Some((missing, word)) = file
+                .requires
+                .iter()
+                .find_map(|other| failed.get(other).map(|word| (other, word)))
+            {
+                entry.phase = Phase::Waiting(format!("requires {missing}, which is {word}"));
+                continue;
+            }
+            if let Some(other) = file.requires.iter().find(|other| !ready.contains(*other)) {
+                entry.phase = Phase::Waiting(format!("requires {other}, not ready yet"));
+                continue;
+            }
+            if let Some(other) = file.after.iter().find(|other| pending.contains(*other)) {
+                entry.phase = Phase::Waiting(format!("after {other}, still starting"));
+                continue;
+            }
+            if let Some((path, unseen)) =
+                file.wait_for
+                    .iter()
+                    .find_map(|path| match path.try_exists() {
+                        Ok(true) => None,
+                        Ok(false) => Some((path, None)),
+                        Err(error) => Some((path, Some(error))),
+                    })
+            {
+                entry.phase = Phase::Waiting(match unseen {
+                    None => format!("waits for {}", path.display()),
+                    Some(error) => format!(
+                        "waits for {}, which the service cannot see ({error}); a path to wait for must be visible to the user jobd runs as",
+                        path.display()
+                    ),
+                });
+                continue;
+            }
+            entry
+                .starts
+                .retain(|at| now.saturating_sub(*at) < LIMIT_WINDOW_MS);
+            if std::mem::take(&mut entry.exempt) {
+            } else if entry.starts.len() >= LIMIT_STARTS {
+                entry.phase = Phase::Limited;
+                entry.wanted = false;
+                continue;
+            } else {
+                entry.starts.push(now);
+            }
+            entry.phase = Phase::Starting;
+            entry.since_ms = now;
+            starts.push(Start {
+                name: name.clone(),
+                spec: spec_of(name, declaration),
+                env: env_of(declaration),
+            });
+        }
+        starts
+    }
+
+    pub fn submitted(&mut self, name: &str, result: Result<u64, String>, now: u64) {
+        let Some(entry) = self.entries.get_mut(name) else {
+            return;
+        };
+        match result {
+            Ok(id) => entry.job = Some(id),
+            Err(error) => {
+                entry.phase = Phase::Failed(format!("not submitted: {error}"));
+                entry.since_ms = now;
+                entry.next_ms = now.saturating_add(entry.delay_ms);
+                entry.delay_ms = entry.delay_ms.saturating_mul(2).min(LAST_DELAY_MS);
+            }
+        }
+    }
+
+    pub fn observe(&mut self, jobs: &BTreeMap<u64, Job>) {
+        for entry in self.entries.values_mut() {
+            let Some(job) = entry.job.and_then(|id| jobs.get(&id)) else {
+                continue;
+            };
+            let said_ready = entry
+                .declaration
+                .as_ref()
+                .ok()
+                .and_then(|declaration| declaration.ready.as_ref())
+                .is_none_or(|path| path.exists());
+            if entry.phase == Phase::Starting && job.state.active() && said_ready {
+                entry.phase = Phase::Running;
+                entry.since_ms = job.started_ms.unwrap_or(entry.since_ms);
+            }
+        }
+    }
+
+    pub fn ended(&mut self, job: &Job, now: u64) -> Option<String> {
+        let name = self
+            .entries
+            .iter()
+            .find(|(_, entry)| entry.job == Some(job.id))
+            .map(|(name, _)| name.clone())?;
+        let longrun = self
+            .entries
+            .get(&name)
+            .and_then(|entry| entry.declaration.as_ref().ok())
+            .is_some_and(|declaration| declaration.file.kind == Kind::Longrun);
+        self.ended_entry(&name, job, now);
+        longrun.then_some(name)
+    }
+
+    pub fn dependents_to_restart(&mut self, name: &str) -> Vec<u64> {
+        let mut jobs = Vec::new();
+        for entry in self.entries.values_mut() {
+            let requires = entry.declaration.as_ref().is_ok_and(|declaration| {
+                declaration.file.requires.iter().any(|other| other == name)
+            });
+            if let (true, Some(id)) = (requires, entry.job) {
+                entry.again = true;
+                entry.upstream = Some(name.to_owned());
+                jobs.push(id);
+            }
+        }
+        jobs
+    }
+
+    fn ended_entry(&mut self, name: &str, job: &Job, now: u64) {
+        let Some(entry) = self.entries.get_mut(name) else {
+            return;
+        };
+        entry.job = None;
+        entry.runs = entry.runs.saturating_add(1);
+        let succeeded = job.succeeded();
+        let words = ending_of(job);
+        entry.last_end = Some(format!("Job {}: {words}", job.id));
+        let ran_ms = now.saturating_sub(job.started_ms.unwrap_or(now));
+        if ran_ms >= STEADY_MS {
+            entry.delay_ms = FIRST_DELAY_MS;
+        }
+        entry.since_ms = now;
+        let Ok(declaration) = &entry.declaration else {
+            return;
+        };
+        if entry.again {
+            entry.again = false;
+            entry.wanted = true;
+            entry.next_ms = now;
+            entry.delay_ms = FIRST_DELAY_MS;
+            entry.phase = Phase::Waiting(match entry.upstream.take() {
+                Some(upstream) => {
+                    entry.exempt = true;
+                    format!("restarting because {upstream}, which it requires, ended")
+                }
+                None => "restarting on request".to_owned(),
+            });
+            return;
+        }
+        if !entry.wanted {
+            entry.phase = Phase::Stopped;
+            return;
+        }
+        let again = match declaration.restart {
+            Restart::Always => true,
+            Restart::OnFailure => !succeeded,
+            Restart::Never => false,
+        };
+        if again {
+            entry.phase = Phase::Waiting(format!(
+                "restarts in {} after {words}",
+                crate::units::format_duration_ms(entry.delay_ms)
+            ));
+            entry.next_ms = now.saturating_add(entry.delay_ms);
+            entry.delay_ms = entry.delay_ms.saturating_mul(2).min(LAST_DELAY_MS);
+        } else if succeeded && declaration.file.kind == Kind::Oneshot {
+            entry.phase = Phase::Done;
+        } else if succeeded {
+            entry.phase = Phase::Stopped;
+            entry.wanted = false;
+        } else {
+            entry.phase = Phase::Failed(words);
+            entry.wanted = false;
+        }
+    }
+
+    fn entry(&mut self, name: &str) -> Result<&mut Entry, String> {
+        self.entries.get_mut(name).ok_or_else(|| {
+            format!(
+                "no service {name} is declared in {}",
+                self.directory.display()
+            )
+        })
+    }
+
+    pub fn start(&mut self, name: &str, now: u64) -> Result<String, String> {
+        let entry = self.entry(name)?;
+        if let Err(error) = &entry.declaration {
+            return Err(format!("{name} cannot start: {error}"));
+        }
+        if entry.job.is_some() {
+            return Ok(format!("{name} is {} already", entry.phase.word()));
+        }
+        entry.wanted = true;
+        entry.next_ms = now;
+        entry.delay_ms = FIRST_DELAY_MS;
+        entry.phase = Phase::Waiting("asked to start".to_owned());
+        Ok(format!("{name} is started"))
+    }
+
+    pub fn stop(&mut self, name: &str, now: u64) -> Result<(String, Option<u64>), String> {
+        let entry = self.entry(name)?;
+        entry.wanted = false;
+        entry.since_ms = now;
+        match entry.job {
+            Some(id) => Ok((format!("{name} is stopped (Job {id})"), Some(id))),
+            None => {
+                if !matches!(entry.phase, Phase::Invalid(_) | Phase::Disabled) {
+                    entry.phase = Phase::Stopped;
+                }
+                Ok((format!("{name} was not running"), None))
+            }
+        }
+    }
+
+    pub fn restart(&mut self, name: &str, now: u64) -> Result<(String, Option<u64>), String> {
+        let entry = self.entry(name)?;
+        if let Err(error) = &entry.declaration {
+            return Err(format!("{name} cannot start: {error}"));
+        }
+        match entry.job {
+            Some(id) => {
+                entry.again = true;
+                Ok((
+                    format!("{name} is restarted: Job {id} stops, then a new Job starts"),
+                    Some(id),
+                ))
+            }
+            None => self.start(name, now).map(|line| (line, None)),
+        }
+    }
+
+    pub fn reset(&mut self, name: &str, now: u64) -> Result<String, String> {
+        let entry = self.entry(name)?;
+        entry.starts.clear();
+        entry.delay_ms = FIRST_DELAY_MS;
+        if matches!(entry.phase, Phase::Limited | Phase::Failed(_)) {
+            entry.phase = Phase::Stopped;
+            entry.since_ms = now;
+        }
+        Ok(format!(
+            "{name}: its start count and delay are reset; start it with job system start {name}"
+        ))
+    }
+
+    pub fn enable(&mut self, name: &str, enabled: bool, now: u64) -> Result<String, String> {
+        let entry = self.entry(name)?;
+        entry.enabled = enabled;
+        if !enabled && entry.job.is_none() && !matches!(entry.phase, Phase::Invalid(_)) {
+            entry.phase = Phase::Disabled;
+            entry.since_ms = now;
+        } else if enabled && entry.phase == Phase::Disabled {
+            entry.phase = Phase::Stopped;
+        }
+        let disabled: BTreeSet<&String> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| !entry.enabled)
+            .map(|(name, _)| name)
+            .collect();
+        if let Some(path) = &self.disabled_file {
+            let text = serde_json::to_string(&disabled).unwrap_or_default();
+            let temporary = path.with_extension("json.new");
+            std::fs::write(&temporary, text)
+                .and_then(|()| std::fs::rename(&temporary, path))
+                .map_err(|error| format!("{}: {error}", path.display()))?;
+        }
+        Ok(if enabled {
+            format!(
+                "{name} is enabled: it starts at the next boot; job system start {name} starts it now"
+            )
+        } else {
+            format!(
+                "{name} is disabled: it does not start at the next boot; a running {name} goes on until job system stop {name}"
+            )
+        })
+    }
+
+    pub fn job_of(&self, name: &str) -> Option<u64> {
+        self.entries.get(name).and_then(|entry| entry.job)
+    }
+
+    pub fn table(&self, now: u64, main_pid: impl Fn(u64) -> Option<i32>) -> String {
+        let mut lines = vec![format!(
+            "{:<16} {:<12} {:>6} {:>7} {:>9}  {}",
+            "SERVICE", "STATE", "JOB", "PID", "SINCE", "DETAIL"
+        )];
+        for (name, entry) in &self.entries {
+            let job = entry
+                .job
+                .map_or_else(|| "-".to_owned(), |id| id.to_string());
+            let pid = entry
+                .job
+                .and_then(&main_pid)
+                .map_or_else(|| "-".to_owned(), |pid| pid.to_string());
+            let since = crate::units::format_duration_ms(now.saturating_sub(entry.since_ms));
+            lines.push(format!(
+                "{name:<16} {:<12} {job:>6} {pid:>7} {since:>9}  {}",
+                entry.phase.word(),
+                detail(entry)
+            ));
+        }
+        lines.join("\n")
+    }
+
+    pub fn describe(&self, name: &str, now: u64, main_pid: Option<i32>) -> Result<String, String> {
+        let entry = self.entries.get(name).ok_or_else(|| {
+            format!(
+                "no service {name} is declared in {}",
+                self.directory.display()
+            )
+        })?;
+        let mut lines = vec![format!(
+            "{name}: {} for {}{}",
+            entry.phase.word(),
+            crate::units::format_duration_ms(now.saturating_sub(entry.since_ms)),
+            match detail(entry) {
+                text if text.is_empty() => String::new(),
+                text => format!(" ({text})"),
+            }
+        )];
+        lines.push(format!(
+            "  declared in {}",
+            self.directory.join(format!("{name}.toml")).display()
+        ));
+        lines.push(format!(
+            "  enabled at boot: {}",
+            if entry.enabled { "yes" } else { "no" }
+        ));
+        if let Ok(declaration) = &entry.declaration {
+            let file = &declaration.file;
+            lines.push(format!("  runs: {}", file.run.join(" ")));
+            lines.push(format!(
+                "  kind {}, restart {}",
+                match file.kind {
+                    Kind::Longrun => "longrun",
+                    Kind::Oneshot => "oneshot",
+                },
+                match declaration.restart {
+                    Restart::Always => "always",
+                    Restart::OnFailure => "on-failure",
+                    Restart::Never => "never",
+                }
+            ));
+            lines.push(match &declaration.identity {
+                Some(identity) => format!(
+                    "  as {} (uid {}, gid {}), capabilities {}",
+                    identity.name,
+                    identity.uid,
+                    identity.gid,
+                    if identity.capabilities.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        identity
+                            .capabilities
+                            .iter()
+                            .map(|number| identity::capability_name(*number))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    }
+                ),
+                None if declaration.dynamic => format!(
+                    "  as a dynamic uid from {} to {}, chosen at each start, no capabilities",
+                    crate::isolation::subordinate::SYSTEM_POOL.0,
+                    crate::isolation::subordinate::SYSTEM_POOL.1
+                ),
+                None => "  as root with every capability".to_owned(),
+            });
+            if !file.requires.is_empty() {
+                lines.push(format!("  requires {}", file.requires.join(", ")));
+            }
+            if !file.after.is_empty() {
+                lines.push(format!("  after {}", file.after.join(", ")));
+            }
+        }
+        if let Some(id) = entry.job {
+            lines.push(format!(
+                "  Job {id}{}; its output: job output {id}",
+                main_pid.map_or_else(String::new, |pid| format!(", main process {pid}"))
+            ));
+            if let Some(status) =
+                main_pid.and_then(|pid| std::fs::read_to_string(format!("/proc/{pid}/status")).ok())
+            {
+                lines.extend(guard_of(&status, crate::users::describe));
+            }
+        }
+        lines.push(format!(
+            "  started {} times, {} in the last minute",
+            entry.runs.saturating_add(u64::from(entry.job.is_some())),
+            entry
+                .starts
+                .iter()
+                .filter(|at| now.saturating_sub(**at) < LIMIT_WINDOW_MS)
+                .count()
+        ));
+        if let Some(last) = &entry.last_end {
+            lines.push(format!("  last end: {last}"));
+        }
+        Ok(lines.join("\n"))
+    }
+
+    pub fn write_status(&self, now: u64, main_pid: impl Fn(u64) -> Option<i32>) {
+        let Some(path) = &self.status else {
+            return;
+        };
+        let mut text = String::new();
+        for (name, entry) in &self.entries {
+            let pid = entry.job.and_then(&main_pid).unwrap_or(0);
+            let since = entry.since_ms.min(now);
+            let restart = match &entry.declaration {
+                Ok(declaration) => match declaration.restart {
+                    Restart::Always => "restart",
+                    Restart::OnFailure => "on-failure",
+                    Restart::Never => "none",
+                },
+                Err(_) => "",
+            };
+            text.push_str(&format!(
+                "{name}\t{}\t{pid}\t{since}\t{}\t{}\t{restart}\n",
+                entry.phase.word(),
+                entry.job.unwrap_or(0),
+                detail(entry).replace(['\t', '\n'], " ")
+            ));
+        }
+        let temporary = path.with_extension("new");
+        if std::fs::write(&temporary, text).is_ok() {
+            let _ = std::fs::rename(&temporary, path);
+        }
+    }
+}
+
+fn carry_over(entries: &mut BTreeMap<String, Entry>, earlier: &str) {
+    for line in earlier.lines() {
+        let fields: Vec<&str> = line.split('\t').collect();
+        let (Some(name), Some(phase)) = (fields.first(), fields.get(1)) else {
+            continue;
+        };
+        let Some(entry) = entries.get_mut(*name) else {
+            continue;
+        };
+        if entry.declaration.is_err() {
+            continue;
+        }
+        let since = fields
+            .get(3)
+            .and_then(|text| text.parse().ok())
+            .unwrap_or(entry.since_ms);
+        let detail = fields.get(5).copied().unwrap_or_default().to_owned();
+        let kept = match *phase {
+            "done" => Some((Phase::Done, true)),
+            "stopped" => Some((Phase::Stopped, false)),
+            "failed" => Some((Phase::Failed(detail.clone()), false)),
+            "start-limit" => Some((Phase::Limited, false)),
+            _ => None,
+        };
+        if let Some((phase, wanted)) = kept {
+            entry.phase = phase;
+            entry.wanted = wanted;
+            entry.since_ms = since;
+            if !detail.is_empty() {
+                entry.last_end = Some(detail);
+            }
+        }
+    }
+}
+
+fn detail(entry: &Entry) -> String {
+    match &entry.phase {
+        Phase::Waiting(reason) | Phase::Failed(reason) | Phase::Invalid(reason) => reason.clone(),
+        Phase::Limited => format!(
+            "start limit: {LIMIT_STARTS} starts in {}; job system reset NAME",
+            crate::units::format_duration_ms(LIMIT_WINDOW_MS)
+        ),
+        _ => entry.last_end.clone().unwrap_or_default(),
+    }
+}
+
+fn ending_of(job: &Job) -> String {
+    if let Some(stop) = &job.stop {
+        return stop.line.clone();
+    }
+    match &job.result {
+        Some(result) => {
+            if let Some(error) = &result.start_error {
+                format!("did not start: {error}")
+            } else if let Some(code) = result.exit_code {
+                format!("exit {code}")
+            } else if let Some(signal) = result.signal {
+                format!("signal {signal}")
+            } else {
+                format!("{:?}", job.state).to_lowercase()
+            }
+        }
+        None => format!("{:?}", job.state).to_lowercase(),
+    }
+}
+
+fn spec_of(name: &str, declaration: &Declaration) -> Spec {
+    let file = &declaration.file;
+    let mut labels = BTreeMap::new();
+    labels.insert(LABEL.to_owned(), name.to_owned());
+    Spec {
+        argv: file.run.clone(),
+        cwd: file
+            .directory
+            .clone()
+            .or_else(|| {
+                declaration
+                    .identity
+                    .as_ref()
+                    .map(|identity| identity.home.clone())
+            })
+            .filter(|path| path.is_dir())
+            .unwrap_or_else(|| PathBuf::from("/")),
+        session: format!("service:{name}"),
+        declared: Declared {
+            memory: declaration.memory,
+            cores_milli: file.cores.map(|cores| (cores * 1000.0).round() as u64),
+            pids: file.pids,
+            priority: file.priority,
+            labels,
+            identity: declaration.identity.clone().map(Box::new),
+            console: file.console.clone(),
+            run_as: declaration
+                .dynamic
+                .then_some(crate::isolation::subordinate::RunAs::Dynamic),
+            state_directory: file
+                .state_directory
+                .as_ref()
+                .map(|name| PathBuf::from(STATE_ROOT).join(name)),
+            runtime_directory: file
+                .runtime_directory
+                .as_ref()
+                .map(|name| PathBuf::from(RUNTIME_ROOT).join(name)),
+            listen: declaration.listen.clone(),
+            domain: declaration.domain.clone(),
+            ready: declaration.ready.clone(),
+            verifies_passwords: file.verifies_passwords,
+            may_act: declaration.may_act.clone(),
+            security: declaration.security.clone(),
+            ..Declared::default()
+        },
+        queue: Some(QUEUE.to_owned()),
+    }
+}
+
+fn env_of(declaration: &Declaration) -> Env {
+    let mut vars: BTreeMap<String, String> = BTreeMap::new();
+    vars.insert("PATH".to_owned(), PATH.to_owned());
+    vars.insert("TERM".to_owned(), "linux".to_owned());
+    match &declaration.identity {
+        None if declaration.dynamic => {
+            vars.insert("HOME".to_owned(), "/".to_owned());
+            vars.insert("USER".to_owned(), DYNAMIC.to_owned());
+            vars.insert("LOGNAME".to_owned(), DYNAMIC.to_owned());
+        }
+        Some(identity) => {
+            vars.insert("HOME".to_owned(), identity.home.display().to_string());
+            vars.insert("USER".to_owned(), identity.name.clone());
+            vars.insert("LOGNAME".to_owned(), identity.name.clone());
+        }
+        None => {
+            vars.insert("HOME".to_owned(), "/root".to_owned());
+            vars.insert("USER".to_owned(), "root".to_owned());
+            vars.insert("LOGNAME".to_owned(), "root".to_owned());
+        }
+    }
+    for (key, value) in &declaration.file.environment {
+        vars.insert(key.clone(), value.clone());
+    }
+    Env {
+        vars: vars.into_iter().collect(),
+    }
+}
+
+fn plain(path: &Path) -> bool {
+    path.components().all(|component| {
+        matches!(
+            component,
+            std::path::Component::RootDir | std::path::Component::Normal(_)
+        )
+    })
+}
+
+pub fn root_under_job_init() -> bool {
+    std::fs::read_to_string("/proc/1/comm").is_ok_and(|name| name.starts_with("job-init"))
+}
+
+pub fn main_pid(shim: Option<i32>) -> Option<i32> {
+    let shim = shim?;
+    let text = std::fs::read_to_string(format!("/proc/{shim}/task/{shim}/children")).ok()?;
+    text.split_whitespace().next()?.parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_dynamic_user_makes_a_job_under_a_dynamic_uid_without_capabilities() {
+        let declaration = declare(
+            "run = [\"/usr/bin/true\"]\nuser = \"dynamic\"\n",
+            Path::new("/"),
+        )
+        .unwrap();
+        assert!(declaration.dynamic && declaration.identity.is_none());
+        let spec = spec_of("worker", &declaration);
+        assert_eq!(
+            spec.declared.run_as,
+            Some(crate::isolation::subordinate::RunAs::Dynamic)
+        );
+        assert!(
+            declare(
+                "run = [\"/usr/bin/true\"]\nuser = \"dynamic\"\ncapabilities = [\"CAP_NET_ADMIN\"]\n",
+                Path::new("/")
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn a_runtime_directory_lies_under_run_and_is_not_offered_to_dynamic_services() {
+        let declaration = declare(
+            "run = [\"/usr/bin/true\"]\nruntime_directory = \"network\"\n",
+            Path::new("/"),
+        )
+        .unwrap();
+        assert_eq!(
+            spec_of("network", &declaration).declared.runtime_directory,
+            Some(PathBuf::from("/run/network"))
+        );
+        for refused in [
+            "run = [\"/usr/bin/true\"]\nruntime_directory = \"../etc\"\n",
+            "run = [\"/usr/bin/true\"]\nuser = \"dynamic\"\nruntime_directory = \"network\"\n",
+        ] {
+            assert!(declare(refused, Path::new("/")).is_err(), "{refused}");
+        }
+    }
+
+    #[test]
+    fn the_private_parent_is_not_a_state_directory() {
+        let refused = declare(
+            "run = [\"/usr/bin/true\"]\nuser = \"dynamic\"\nstate_directory = \"private\"\n",
+            Path::new("/"),
+        )
+        .err()
+        .unwrap_or_default();
+        assert!(refused.contains("private"), "{refused}");
+        assert!(
+            declare(
+                "run = [\"/usr/bin/true\"]\nuser = \"dynamic\"\nstate_directory = \"cache\"\n",
+                Path::new("/")
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn with_a_manifest_key_an_unsigned_declaration_is_not_used() {
+        let root = std::env::temp_dir().join(format!("job-services-signed-{}", std::process::id()));
+        let services = root.join("etc/job/services");
+        std::fs::create_dir_all(&services).unwrap();
+        std::fs::create_dir_all(root.join("usr/share/job")).unwrap();
+        std::fs::create_dir_all(root.join("state")).unwrap();
+        std::fs::write(services.join("added.toml"), "run = [\"/usr/bin/true\"]\n").unwrap();
+        std::fs::write(root.join(crate::manifest::PUBLIC_KEY), "not a key").unwrap();
+        let loaded = Manager::load(&services, &root, &root.join("run"), &root.join("state"), 0);
+        let declaration = &loaded.entries["added"].declaration;
+        assert!(
+            declaration
+                .as_ref()
+                .is_err_and(|message| message.contains("cannot be trusted")),
+            "{declaration:?}"
+        );
+    }
+
+    fn manager(files: &[(&str, &str)]) -> Manager {
+        let mut entries = BTreeMap::new();
+        for (name, text) in files {
+            entries.insert(
+                (*name).to_owned(),
+                Entry::new(declare(text, Path::new("/")), true, 0),
+            );
+        }
+        let mut manager = Manager {
+            entries,
+            directory: PathBuf::from("/etc/job/services"),
+            status: None,
+            disabled_file: None,
+            active: true,
+        };
+        manager.check_requirements();
+        manager.check_listen_clashes();
+        manager
+    }
+
+    fn names(starts: &[Start]) -> Vec<&str> {
+        starts.iter().map(|start| start.name.as_str()).collect()
+    }
+
+    #[test]
+    fn a_service_waits_for_what_it_requires_to_be_ready() {
+        let mut services = manager(&[
+            ("network", "run = [\"/bin/net\"]\nkind = \"oneshot\"\n"),
+            (
+                "ssh",
+                "run = [\"/usr/bin/sshd\", \"-D\"]\nrequires = [\"network\"]\n",
+            ),
+        ]);
+        assert_eq!(names(&services.due(0)), vec!["network"]);
+        assert!(matches!(
+            services.entries.get("ssh").map(|e| &e.phase),
+            Some(Phase::Waiting(reason)) if reason.contains("requires network")
+        ));
+        if let Some(entry) = services.entries.get_mut("network") {
+            entry.phase = Phase::Done;
+            entry.job = None;
+        }
+        assert_eq!(names(&services.due(1)), vec!["ssh"]);
+    }
+
+    #[test]
+    fn a_dependent_restarts_with_what_it_requires_outside_its_start_limit() {
+        let mut services = manager(&[
+            ("network", "run = [\"/usr/bin/network\"]\n"),
+            (
+                "network-dhcp",
+                "run = [\"/usr/bin/network-dhcp\"]\nrequires = [\"network\"]\n",
+            ),
+            ("other", "run = [\"/usr/bin/other\"]\n"),
+        ]);
+        if let Some(entry) = services.entries.get_mut("network-dhcp") {
+            entry.job = Some(41);
+            entry.phase = Phase::Running;
+        }
+        if let Some(entry) = services.entries.get_mut("other") {
+            entry.job = Some(42);
+            entry.phase = Phase::Running;
+        }
+        assert_eq!(services.dependents_to_restart("network"), vec![41]);
+        let Some(entry) = services.entries.get_mut("network-dhcp") else {
+            unreachable!("network-dhcp is declared");
+        };
+        assert!(entry.again);
+        assert_eq!(entry.upstream.as_deref(), Some("network"));
+        entry.job = None;
+        entry.again = false;
+        entry.upstream = None;
+        entry.exempt = true;
+        entry.wanted = true;
+        entry.next_ms = 0;
+        entry.phase = Phase::Waiting("restarting".to_owned());
+        entry.starts = vec![0; LIMIT_STARTS];
+        if let Some(network) = services.entries.get_mut("network") {
+            network.phase = Phase::Running;
+            network.job = Some(40);
+        }
+        assert_eq!(names(&services.due(1)), vec!["network-dhcp"]);
+    }
+
+    #[test]
+    fn a_service_with_a_ready_file_is_running_only_once_the_file_exists() {
+        let declared = declare(
+            "run = [\"/usr/bin/network\"]\nruntime_directory = \"network\"\nready = \"ready\"\n",
+            Path::new("/"),
+        );
+        assert_eq!(
+            declared.map(|declaration| declaration.ready),
+            Ok(Some(PathBuf::from("/run/network/ready")))
+        );
+        assert!(
+            declare(
+                "run = [\"/usr/bin/network\"]\nready = \"ready\"\n",
+                Path::new("/")
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn a_running_service_shows_its_account_capabilities_and_guard() {
+        let status = "Name:\tsleep\nUid:\t2001\t2001\t2001\t2001\nNoNewPrivs:\t1\nSeccomp:\t2\nCapEff:\t0000000000001000\n";
+        let lines = guard_of(status, |uid| format!("user{uid}"));
+        assert_eq!(
+            lines,
+            vec![
+                "  account user2001 (uid 2001)",
+                "  capabilities CAP_NET_ADMIN",
+                "  no_new_privs on",
+                "  seccomp filter",
+            ]
+        );
+        assert_eq!(
+            guard_of("CapEff:\t0000000000000000\nSeccomp:\t0\n", |_| String::new(
+            )),
+            vec!["  capabilities none", "  seccomp off"]
+        );
+    }
+
+    #[test]
+    fn capabilities_a_service_may_raise_again_are_shown() {
+        let status =
+            "CapPrm:\t0000000000001000\nCapEff:\t0000000000000000\nCapAmb:\t0000000000001000\n";
+        assert_eq!(
+            guard_of(status, |_| String::new()),
+            vec![
+                "  capabilities CAP_NET_ADMIN",
+                "  effective none",
+                "  ambient CAP_NET_ADMIN",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_service_that_is_not_root_runs_under_no_new_privs_and_the_baseline_filter() {
+        let guarded = guard(true, &["socket".to_owned()], &["bpf".to_owned()]).unwrap();
+        assert_eq!(guarded.no_new_privs, Some(true));
+        let names: Vec<String> = guarded
+            .seccomp_deny
+            .as_ref()
+            .unwrap()
+            .names()
+            .map(str::to_owned)
+            .collect();
+        assert!(names.contains(&"ptrace".to_owned()));
+        assert!(names.contains(&"socket".to_owned()));
+        assert!(!names.contains(&"bpf".to_owned()));
+        let root = guard(false, &[], &[]).unwrap();
+        assert_eq!(root.no_new_privs, None);
+        assert!(root.seccomp_deny.is_none());
+        assert!(guard(true, &[], &["socket".to_owned()]).is_err());
+        assert!(guard(false, &[], &["ptrace".to_owned()]).is_err());
+        assert!(guard(true, &["no_such_call".to_owned()], &[]).is_err());
+    }
+
+    #[test]
+    fn an_undeclared_requirement_makes_the_service_invalid() {
+        let services = manager(&[("ssh", "run = [\"/usr/bin/sshd\"]\nrequires = [\"net\"]\n")]);
+        assert!(matches!(
+            services.entries.get("ssh").map(|e| &e.phase),
+            Some(Phase::Invalid(reason)) if reason.contains("net")
+        ));
+    }
+
+    #[test]
+    fn unknown_keys_and_relative_programs_are_refused() {
+        assert!(declare("run = [\"/bin/a\"]\nrestrat = \"always\"\n", Path::new("/")).is_err());
+        assert!(declare("run = [\"sshd\"]\n", Path::new("/")).is_err());
+        assert!(declare("run = []\n", Path::new("/")).is_err());
+        assert!(check_name("Sshd").is_err());
+        assert!(check_name("getty-tty1").is_ok());
+    }
+
+    #[test]
+    fn a_login_service_names_a_terminal_below_dev() {
+        let root = Path::new("/");
+        let declared = declare(
+            "run = [\"/usr/bin/job\", \"login\"]\nconsole = \"/dev/tty1\"\nlogin = true\n",
+            root,
+        );
+        assert!(declared.is_ok_and(
+            |d| spec_of("login-tty1", &d).declared.console == Some(PathBuf::from("/dev/tty1"))
+        ));
+        assert!(
+            declare(
+                "run = [\"/bin/a\"]\nconsole = \"/dev/../etc/shadow\"\n",
+                root
+            )
+            .is_err()
+        );
+        assert!(declare("run = [\"/bin/a\"]\nconsole = \"/tmp/tty\"\n", root).is_err());
+        assert!(declare("run = [\"/bin/a\"]\nlogin = true\n", root).is_err());
+    }
+
+    #[test]
+    fn the_spec_carries_the_label_the_queue_and_the_limits() {
+        let declaration = declare(
+            "run = [\"/usr/bin/sshd\", \"-D\"]\nmemory = \"64M\"\ncores = 0.5\npids = 64\n",
+            Path::new("/"),
+        );
+        let spec = declaration.map(|d| spec_of("ssh", &d));
+        let spec = spec.ok();
+        assert_eq!(
+            spec.as_ref().and_then(|s| s.queue.clone()),
+            Some(QUEUE.to_owned())
+        );
+        assert_eq!(
+            spec.as_ref()
+                .and_then(|s| s.declared.labels.get(LABEL).cloned()),
+            Some("ssh".to_owned())
+        );
+        assert_eq!(
+            spec.as_ref().and_then(|s| s.declared.memory),
+            Some(64 << 20)
+        );
+        assert_eq!(
+            spec.as_ref().and_then(|s| s.declared.cores_milli),
+            Some(500)
+        );
+    }
+
+    #[test]
+    fn a_new_jobd_keeps_what_the_last_one_finished_or_stopped() {
+        let mut entries = BTreeMap::new();
+        for name in ["network", "sshd", "scan"] {
+            entries.insert(
+                name.to_owned(),
+                Entry::new(declare("run = [\"/bin/a\"]\n", Path::new("/")), true, 0),
+            );
+        }
+        carry_over(
+            &mut entries,
+            "network\tdone\t0\t5\t0\tJob 11: exit 0\tnone\nsshd\trunning\t202\t5\t12\t\trestart\nscan\tstopped\t0\t5\t0\t\trestart\n",
+        );
+        assert_eq!(
+            entries.get("network").map(|e| e.phase.clone()),
+            Some(Phase::Done)
+        );
+        assert!(
+            entries
+                .get("sshd")
+                .is_some_and(|e| e.wanted && matches!(e.phase, Phase::Waiting(_)))
+        );
+        assert!(
+            entries
+                .get("scan")
+                .is_some_and(|e| !e.wanted && e.phase == Phase::Stopped)
+        );
+    }
+
+    #[test]
+    fn a_crash_loop_ends_in_the_start_limit() {
+        let mut services = manager(&[("bad", "run = [\"/bin/false\"]\n")]);
+        let mut now = 0;
+        for round in 0..LIMIT_STARTS {
+            let starts = services.due(now);
+            assert_eq!(starts.len(), 1, "round {round}");
+            if let Some(entry) = services.entries.get_mut("bad") {
+                entry.job = None;
+                entry.phase = Phase::Waiting("restarts".to_owned());
+                entry.next_ms = 0;
+            }
+            now += 1000;
+        }
+        assert!(services.due(now).is_empty());
+        assert_eq!(
+            services.entries.get("bad").map(|e| e.phase.clone()),
+            Some(Phase::Limited)
+        );
+    }
+}

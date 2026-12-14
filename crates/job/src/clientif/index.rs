@@ -130,6 +130,21 @@ impl Index {
         self.counts
     }
 
+    pub fn counts_of(&self, viewer: Option<u32>) -> [u64; STATES.len()] {
+        if viewer.is_none() {
+            return self.counts;
+        }
+        let mut counts = [0; STATES.len()];
+        for row in self.ended.values() {
+            if !crate::users::foreign(row.owner_uid, viewer)
+                && let Some(count) = counts.get_mut(placed(row))
+            {
+                *count += 1;
+            }
+        }
+        counts
+    }
+
     fn enter(&mut self, row: Arc<Row>) {
         self.leave(row.id);
         self.live.remove(&row.id);
@@ -173,7 +188,7 @@ impl Index {
             return confirmed::absent(job);
         }
         live.checked = Some(Instant::now());
-        match confirmed::read(&store.job_dir(job.id), job) {
+        match confirmed::read(&store.supervised(job.id), job) {
             Some(read) => {
                 let short = confirmed::short(&read);
                 live.confirmed = Some(short.clone());
@@ -200,7 +215,7 @@ pub fn observe(store: &Store, job: &Job) {
     let mut index = locked();
     let revision = index.revision(job);
     if job.state.terminal() {
-        let read = confirmed::read(&store.job_dir(job.id), job);
+        let read = confirmed::read(&store.supervised(job.id), job);
         let short = read
             .as_ref()
             .map_or_else(|| confirmed::absent(job), confirmed::short);
@@ -233,6 +248,25 @@ pub fn observe(store: &Store, job: &Job) {
     }
 }
 
+pub fn learn(store: &Store, job: &Job) {
+    if !job.state.terminal() {
+        return;
+    }
+    let mut index = locked();
+    if index.live.contains_key(&job.id)
+        || index.ended.contains_key(&job.id)
+        || index.outside.contains_key(&job.id)
+    {
+        return;
+    }
+    let revision = index.revision(job);
+    let read = confirmed::read(&store.supervised(job.id), job);
+    let short = read
+        .as_ref()
+        .map_or_else(|| confirmed::absent(job), confirmed::short);
+    index.enter(Arc::new(Row::of(job, revision, None, short)));
+}
+
 pub fn learned(store: &Store, job: &Job) {
     let mut index = locked();
     let revision = index.revision(job) + 1;
@@ -257,6 +291,7 @@ pub fn learned(store: &Store, job: &Job) {
 }
 
 pub fn removed(id: u64) {
+    super::report::forget(id);
     let mut index = locked();
     index.live.remove(&id);
     index.leave(id);

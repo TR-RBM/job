@@ -144,8 +144,16 @@ struct Journal {
     gates: BTreeMap<u64, Gate>,
     holds: BTreeMap<String, (Phase, Option<u64>, String)>,
     starts: VecDeque<Start>,
+    replay: Option<Replay>,
     transitions: u64,
     unsynced: bool,
+}
+
+struct Replay {
+    opened_ms: u64,
+    opened: Vec<(u64, Start)>,
+    since: Vec<Start>,
+    counted: std::collections::BTreeSet<u64>,
 }
 
 static JOURNAL: Mutex<Option<Journal>> = Mutex::new(None);
@@ -310,6 +318,7 @@ impl Journal {
             gates: BTreeMap::new(),
             holds: BTreeMap::new(),
             starts: VecDeque::new(),
+            replay: None,
             transitions: 0,
             unsynced: false,
         })
@@ -375,7 +384,10 @@ impl Journal {
         })();
         WRITABLE.store(result.is_ok(), Ordering::Relaxed);
         if let Err(error) = result {
-            eprintln!("{}: {error}", message("cannot write the event record", &[]));
+            crate::service::log::warning(&format!(
+                "{}: {error}",
+                message("cannot write the event record", &[])
+            ));
         }
     }
 
@@ -428,11 +440,16 @@ impl Journal {
             let admitted = job.durability.admitted_ms.unwrap_or(record.at_ms);
             let wait = admitted.saturating_sub(job.waiting_since());
             record.wait_ms = Some(wait);
-            self.remember_start(Start {
+            let start = Start {
                 at_ms: admitted,
                 queue_id: job.queue_id,
                 wait_ms: wait,
-            });
+            };
+            if let Some(replay) = &mut self.replay {
+                replay.since.push(start);
+                replay.counted.insert(job.id);
+            }
+            self.remember_start(start);
         }
         crate::metrics::transition(job, &to, record.wait_ms);
         self.jobs.insert(job.id, (job.attempt, to));
@@ -543,26 +560,45 @@ fn locked() -> std::sync::MutexGuard<'static, Option<Journal>> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-pub fn open(store: &Store, settings: &Settings, graph: &Graph, ledger: &Ledger) -> io::Result<()> {
+fn recent_start(job: &Job, now: u64) -> Option<Start> {
+    job.durability
+        .admitted_ms
+        .or(job.started_ms)
+        .filter(|started| started.saturating_add(WAIT_WINDOW_MS) >= now)
+        .map(|started| Start {
+            at_ms: started,
+            queue_id: job.queue_id,
+            wait_ms: started.saturating_sub(job.waiting_since()),
+        })
+}
+
+pub fn open(
+    store: &Store,
+    settings: &Settings,
+    graph: &Graph,
+    ledger: &Ledger,
+    selection: &crate::service::unfinished::Selection,
+) -> io::Result<()> {
     let mut journal = Journal::open(store, settings.clone())?;
     let now = crate::shim::now_ms();
-    for id in store.job_ids() {
+    let mut opened = Vec::new();
+    for id in selection.ids(store) {
         let Some(job) = store.load_job(id) else {
             continue;
         };
-        if let Some(started) = job
-            .durability
-            .admitted_ms
-            .or(job.started_ms)
-            .filter(|started| started.saturating_add(WAIT_WINDOW_MS) >= now)
-        {
-            journal.remember_start(Start {
-                at_ms: started,
-                queue_id: job.queue_id,
-                wait_ms: started.saturating_sub(job.waiting_since()),
-            });
+        if let Some(start) = recent_start(&job, now) {
+            journal.remember_start(start);
+            opened.push((id, start));
         }
         journal.jobs.insert(id, (job.attempt, settled(&job)));
+    }
+    if !selection.whole() {
+        journal.replay = Some(Replay {
+            opened_ms: now,
+            counted: opened.iter().map(|(id, _)| *id).collect(),
+            opened,
+            since: Vec::new(),
+        });
     }
     journal
         .starts
@@ -659,7 +695,59 @@ pub fn flush() {
     let result = file.and_then(|file| crate::pacing::data(&file));
     if let Err(error) = result {
         WRITABLE.store(false, Ordering::Relaxed);
-        eprintln!("{}: {error}", message("cannot write the event record", &[]));
+        crate::service::log::warning(&format!(
+            "{}: {error}",
+            message("cannot write the event record", &[])
+        ));
+    }
+}
+
+pub fn prime(job: &Job) {
+    if !settled(job).terminal() {
+        return;
+    }
+    if let Some(journal) = locked().as_mut() {
+        journal
+            .jobs
+            .entry(job.id)
+            .or_insert_with(|| (job.attempt, settled(job)));
+    }
+}
+
+pub fn learn(job: &Job) -> Option<(u64, Start)> {
+    let mut journal = locked();
+    let journal = journal.as_mut()?;
+    journal
+        .jobs
+        .entry(job.id)
+        .or_insert_with(|| (job.attempt, settled(job)));
+    let replay = journal.replay.as_mut()?;
+    if !replay.counted.insert(job.id) {
+        return None;
+    }
+    recent_start(job, replay.opened_ms).map(|start| (job.id, start))
+}
+
+pub fn learned(mut ended: Vec<(u64, Start)>) {
+    let mut journal = locked();
+    let Some(journal) = journal.as_mut() else {
+        return;
+    };
+    let Some(replay) = journal.replay.take() else {
+        return;
+    };
+    ended.extend(replay.opened);
+    ended.sort_by_key(|(id, _)| *id);
+    journal.starts.clear();
+    for (_, start) in ended {
+        journal.remember_start(start);
+    }
+    journal
+        .starts
+        .make_contiguous()
+        .sort_by_key(|start| start.at_ms);
+    for start in replay.since {
+        journal.remember_start(start);
     }
 }
 
@@ -675,6 +763,22 @@ pub fn known_state(id: u64) -> Option<State> {
     locked()
         .as_ref()
         .and_then(|journal| journal.jobs.get(&id).map(|(_, state)| state.clone()))
+}
+
+pub fn each_known(mut visit: impl FnMut(u64, &State)) {
+    if let Some(journal) = locked().as_ref() {
+        for (id, (_, state)) in &journal.jobs {
+            visit(*id, state);
+        }
+    }
+}
+
+pub fn forget(ids: impl IntoIterator<Item = u64>) {
+    if let Some(journal) = locked().as_mut() {
+        for id in ids {
+            journal.jobs.remove(&id);
+        }
+    }
 }
 
 pub fn starts_since(since_ms: u64) -> Vec<Start> {

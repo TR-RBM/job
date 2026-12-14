@@ -6,26 +6,37 @@ This page says what job guarantees when the service, a supervisor or the client 
 
 A submission the service answered is on disk before the answer is sent. After a crash and restart the Job is there with its ID, its command and its environment, and runs if it had not run.
 
-Six sync calls stand between a submission and its answer, and each is needed:
+These sync calls stand between a submission and its answer, and each is needed:
 
 | Call | What it makes durable |
 |---|---|
 | `fdatasync` of `audit/current.jsonl` | the intent line, before anything changes |
-| `fsync` of `job.json`, `env.json`, `submitted-env.json` in the stage directory | the record, the environment that runs, the environment as submitted |
-| `fsync` of the stage directory | the three names |
-| `fsync` of `jobs/`, after the stage directory was renamed to `jobs/ID` | the Job itself; from here on it survives a crash |
+| `fsync` of a new environment in `blobs/` and of `blobs/` | the environment that runs and the environment as submitted; an environment already stored for the same owner is not written again |
+| `fsync` of the stage directory | the Job's directory for its output and its private files |
+| `fsync` of `jobs/`, after the stage directory was renamed to `jobs/ID` | the directory's name |
+| `fsync` of the state log's active segment | the Job's record; from here on it survives a crash |
 
-The four in the middle are issued at once. The ID counter `next-id` is not synced: after a loss of power the next ID is the largest of the counter, the highest Job directory and the highest removed ID, so no ID that was answered or recorded is used again. An ID that was reserved for a submission that was never recorded can be.
+The state log writes the records of every change that waits at the same moment as one group with one sync, so that last call is shared. The count of sync calls an action spent, in the audit journal, counts the calls of this service on files and directories, and the state log's group sync once when the action waited for it, whole, whatever else the group held; it leaves out the syncs of a new environment. A submission whose environment is already stored spends four. The service keeps the next ID in memory: it takes the largest of the counter kept in the state log, the highest Job directory and the highest removed ID once when it starts, and a submission takes the next one and appends the counter to the log without waiting for a sync, which the submission's own record then covers. So no ID that was answered or recorded is used again, also after a crash. An ID that was reserved for a submission that was never recorded can be. After a loss of power the counter can lie below a Job directory that was synced; the service then starts anyway, takes the next free ID above every Job and removed ID, and says so in its log. `job state validate` still reports such a counter, since an offline check repairs nothing.
 
 A submission whose answer never arrived may or may not be recorded. Repeat it with the same idempotency key (below) and you get the recorded Job or a new one, never two.
 
 Running Jobs keep running. Each has its own supervisor process, which the service finds again by pid, start time and boot identity.
+
+## A clean stop and the next start
+
+`SIGTERM` or `SIGINT` stops the service without ending any Job: it stops accepting, answers within 5 seconds every request it has read, flushes the audit and event journals, writes the index of unfinished Jobs into the snapshot of its state log (`log/snap-….json`), with the IDs of the Jobs that have not ended and of every Job whose record could not be saved during the run, and exits with 0. It takes the service's own lock for that last step, so no record changes after the list was taken. A request still unanswered after 5 seconds ends without an answer, as after a crash; a client that waits asks the next start again.
+
+The next start reads only the records that index names, answers, and then reads the records of ended Jobs in the background; a record among them that has not ended is adopted and, if it waits, started. Before it changes anything it writes an entry after the snapshot and syncs the log, so a crash after that point leaves an index that is no longer the last thing in the log, and the start after it reads every record. The index is trusted only when the audit and event journals and `next-id` are as the clean stop left them, which is what any other service writing to the state between the two starts changes; then every record is read. The start line says which way it went.
+
+A start that reads every record reads them one at a time and keeps only the Jobs that have not ended, so the memory it needs does not grow with the number of ended Jobs; `job state validate` reads them the same way. A record of an unfinished Job is always held whole in the state log, so only the archived record of an ended attempt can be unreadable. Such a record stops no start, after a crash either: the service names the Job in its log, leaves it out wherever it reads it, lists it under the unreadable records of `job host`, and never trims its output. `job state validate` reads every archived record and fails, naming the Jobs, when one cannot be read.
 
 ## No command runs unrecorded
 
 The service writes the Job record as `Starting`, starts a supervisor, writes the supervisor's identity into the Job record, and only then tells the supervisor to go. The `Starting` record is written with an `fsync` of the file; the identity record with an `fsync` of the file and one of the Job's directory, which covers both, before the supervisor is told to go. If the service dies before that, the supervisor exits without starting the command. After a restart such a Job is queued again, keeps its place and its waiting credit, and runs once.
 
 ## Start time
+
+Under the system service a supervisor runs as a uid of its own and writes its files (`started.json`, `confirmed.json`, `exit.json`, `result.json`, the output) into `jobs/ID/run/`, readable and writable by the group of the service's user and by no one else, beside the record that only the service can read; a supervisor started before that change wrote them into `jobs/ID/`, where the service still reads them.
 
 `admitted_ms` in the record is when the service admitted the Job. `started_ms` is when its command started: the time the supervisor wrote into `started.json` just before it ran the command. It has one value for the life of the record. The service reads it from that file, at the latest a quarter of a second after the start, and until then the field is absent; a Job whose command never started never has one. Run time, active time, suspended time and the limit of `--time` count from `started_ms`. The waiting time in the event journal and in `job queue show` ends at `admitted_ms`, and so does the time a Job is counted as occupying its reservation. In a burst of starts the two differ by the time the Job waited for its turn to be started; `job status` shows such a Job as queued, waiting for `its turn to start`.
 
@@ -35,9 +46,15 @@ The supervisor writes the exit status the moment the command ends, before it cle
 
 ## What lost means
 
-`lost` means one thing: the supervisor confirmed the launch, then ended, and neither a result nor an exit status was found. The command may have run partly or completely. A reboot of the host while a Job runs ends that way. job does not rerun lost work by itself; `job retry ID --allow-lost` is your decision.
+`lost` means one thing: the supervisor confirmed the launch, then ended, and neither a result nor an exit status was found. The command may have run partly or completely. A reboot of the host while a Job runs ends that way. job does not rerun lost work; `job retry ID --allow-lost` is your decision.
 
 A Job that never started is not lost. It is queued again, or ends with a start error that says it never started.
+
+## A service that ends while you ask
+
+A connection the service closes without an answer means it did not act on the request, except after a crash: the service answers every request it has read before it ends on purpose, and a service started on demand that ends when idle drains its backlog first, giving each connection 2 seconds to send its request. Only a crash between reading a request and answering it leaves the client unable to tell.
+
+So when the service starts on demand (level 1), the client gives every `submit`, `run` and `create` that names no key an automatic idempotency key, `auto:` and 32 hexadecimal digits, and repeats a request whose connection ended without an answer, at most five times, when the request only reads or carries a key. A repeated submission returns the Job the first one recorded, never a second. Any other request that changes something is not repeated: the client says that the service ended before it answered and that the request may have been carried out. An automatic key is shown in the record like any other and freed by `job remove`; the note that a key was already recorded is not printed for it.
 
 ## What job does not promise
 
@@ -53,7 +70,7 @@ The reason a Job waits (`waited_for`) is kept in memory and written with the rec
 
 ## Many Jobs at once
 
-Recursive cancellation of eight or more waiting Jobs writes every new record beside the old one as `job.cancelling`, syncs each of those files, renames each into place and syncs each Job directory, sixty-four at a time; nothing else on the file system is synced. The cancellation operation is recorded before and marked complete after, when every record and every `cancelled` event is on disk. A crash in between leaves each record whole, cancelled or not; when the service starts it removes leftover `job.cancelling` files, finishes the operation and writes the `cancelled` event of every member that has none. If a batch cannot be written the Jobs stay as they were, the operation's answer and `persistence_error` or its results say why, and the service tries again after 0.5 s, 1 s, 2 s and so on up to 30 s, or at once when the same cancellation is asked for again; `job host` counts such operations as `cancellations_failing`. Recursive removal syncs `jobs/` once after all selected Job directories were moved away, under its removal journal as before.
+Recursive cancellation of eight or more waiting Jobs writes every new record beside the old one as `job.cancelling`, syncs each of those files, renames each into place and syncs each Job directory, sixty-four at a time; nothing else on the file system is synced. The cancellation operation is recorded before and marked complete after, when every record and every `cancelled` event is on disk. A crash in between leaves each record whole, cancelled or not; when the service starts it removes leftover `job.cancelling` files, finishes the operation and writes the `cancelled` event of every member that has none. If a batch cannot be written the Jobs stay as they were, the operation's answer and `persistence_error` or its results say why, and the service tries again after 0.5 s, 1 s, 2 s and so on up to 30 s, or at once when the same cancellation is asked for again; `job host` counts such operations as `cancellations_failing`. Recursive removal syncs `jobs/` once after all selected Job directories were moved away, under its removal journal as before. Every removal, of one Job, of a set or of a Queue, then removes the output templates of the removed Jobs and syncs each template directory it removed a file from once, all of them at once; before, it synced a template directory once per removed attempt, so removing a thousand Jobs of one command made a thousand and thirteen sync calls. The journal is removed only after those syncs. A crash before that leaves the journal, and the next start finishes the removal from it and syncs every template directory the removal names, since it cannot tell which removals of files reached the disk.
 
 ## Idempotency keys
 
@@ -69,7 +86,7 @@ What is compared is a digest of what you asked for, version 2, stored in the rec
 - the working directory and the Queue;
 - whether the Job was asked for held (`create`) or to run (`submit`, `run`);
 - whether `--pty` was given, not the size of the terminal;
-- every option you gave, by its name in the record and its value. An option you did not give is left out, so a later version of job that knows more options computes the same digest for the same request.
+- every option you gave, by its name in the record and its value. An option you did not give is left out, so a later version of job that has more options computes the same digest for the same request.
 
 Not compared: the terminal size, the session label, the values of the environment, and the user and password inside a proxy address. The first submission's environment is the one that runs.
 
@@ -103,11 +120,14 @@ Actions: `submit`, `create`, `edit`, `release`, `retry`, `move`, `cancel`, `remo
 
 Four more actions record what did not change anything. `attach` says who asked to attach to which Job; what is typed in the terminal is not recorded, and neither is the connection to the terminal itself. `connection-refused` records a peer the service turned away, with its user ID, process ID and the reason. `unreadable-request` records a request that is not readable, with its length and its first 64 bytes in hexadecimal. `unknown-request` records a request by a name this service does not know. The last three together are limited to 30 records a minute; the first one over the limit writes `audit-suppressed` with `"state": "started"`, and the next record after the minute writes `audit-suppressed` with the number left out.
 
-The journal rotates at 8 MiB to `audit/<first seq>.jsonl` and keeps eight files, the current one included. The first record of a new file is `audit-rotation` and names the files and sequence numbers that were dropped. In the configuration file:
+The journal rotates at 8 MiB to `audit/<first seq>.jsonl` and keeps eight files, the current one included. `keep_files = 0` keeps every file, so rotation deletes nothing; the journal then grows by `rotate_bytes` per file without end, and making room is left to whoever reads it off the machine. The first record of a new file is `audit-rotation` and names the files and sequence numbers that were dropped. In the configuration file:
 
     [audit]
     keep_files = 8
     rotate_bytes = 8388608
+    heartbeat_s = 0
+
+`heartbeat_s` above 0 (at least 10) writes an `audit-heartbeat` record whenever nothing was written for that many seconds, so the newest record is never older than that while the service runs. An older newest record found by a witness means that the service stopped or that the end of the journal was cut away. Each heartbeat is a few hundred bytes: at 300 seconds an idle service writes about 288 a day. The default 0 writes none.
 
 A line cut short by a crash or by a failed write is skipped by the reader wherever it stands in a file, and the reader says how many lines it could not read. After a failed write the service ends the fragment with a newline before the next record, so the next record is whole. Cancellations, removals, resource updates and reprioritizations also carry the actor in their own records.
 
@@ -115,7 +135,7 @@ With a private socket every client runs as the service user, so `peer_uid` is th
 
 ## Protocol versions
 
-The client sends the range of request protocols it speaks with every request; the service answers a request outside its own range, or a changing request without a version, with the range and version it speaks. The client then prints both and exits 125. The service decides this from the envelope alone, before it reads the request inside, so a newer client whose request this service cannot read still gets the range. A request inside the range by a name the service does not know is answered with `this service does not know request NAME` and the range and version the service speaks. Restart the service from the release the client comes from. Supervisors of an older service may still report their end, and `Ping` and `Host` are answered without a version.
+The client sends the range of request protocols it speaks with every request; the service answers a request outside its own range, or a changing request without a version, with the range and version it speaks. The client then prints both and exits 125. The service reads this from the envelope alone, before it reads the request inside, so a newer client whose request this service cannot read still gets the range. A request inside the range by a name the service does not know is answered with `this service does not know request NAME` and the range and version the service speaks. A request the service can read but that carries a field it does not know, set to anything but an empty value, is refused with `this service does not know the field PATH of request NAME and would ignore it` and the same range and version, so that a restriction a newer client asks for is never dropped in silence; an unknown field left empty (null, false, 0, an empty text, list or table) is accepted, because ignoring it changes nothing. Restart the service from the release the client comes from. Supervisors of an older service may still report their end, and `Ping` and `Host` are answered without a version.
 
 ## Two services, one socket directory
 
@@ -130,3 +150,5 @@ If the service cannot tell whether a supervisor is alive, it leaves the Job as i
 ## Output budget
 
 The output budget only removes the output of Jobs whose record says they ended. A Job directory whose record cannot be read is counted in the total with everything recorded in it, is never trimmed, and is named once in the service's log and in `job host` (`unreadable_records` in `job host --json`).
+
+The service keeps the total in memory, per Job, and does not read the state directory to decide: it measures a Job's recordings when the Job ends, takes a removed Job off the sum, measures each Job again before it trims it, and measures the recordings of the running Jobs at most once a second. Every Job directory is measured once after each start, in the background after readiness; until that is done an end does not trim, and the trim follows when it is. Outside its lock the service also lists `jobs/` at the first end after a start and at an end ten seconds or more after the previous listing, and measures what it finds that it does not know, a directory put there by hand, a record that could not be read before or a directory that went away, and the Jobs that have not ended. A file changed by hand in the directory of a Job the service has recorded is counted as it was until that Job is measured again or the service starts again.
