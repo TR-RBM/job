@@ -13,7 +13,8 @@ flowchart LR
 
 ## Arrive
 
-- [README](../README.md): what job is, what it does, and how to install it.
+- [README](../README.md): what job is, the idea behind it, and where it is heading.
+- [What you can do](tasks.md): every task with an example and the page that describes it.
 - [Administration and installation](administration.md): the host, the service and its cgroup.
 
 ## Use
@@ -66,7 +67,7 @@ Each question has its answer in one place. A question without a place here is a 
 | Question | Answered in |
 |---|---|
 | What is job, and what does it not do? | [README](../README.md) |
-| How do I install it and start the service? | [README, installation](../README.md#installation), [administration](administration.md) |
+| How do I install it and start the service? | [administration and installation](administration.md) |
 | How do I run a command so that it goes on when I leave? | [user guide, run and submit](user-guide.md#run-and-submit) |
 | How do I wait for a Job from a script, and what does its exit status mean? | [commands, shells and waiting](cli-execution.md#wait-without-replaying-output), [exit statuses](cli-execution.md#exit-statuses) |
 | Where do I read what a Job printed? | [output recording](output-recording.md#execution-and-reading) |

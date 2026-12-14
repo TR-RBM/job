@@ -13,6 +13,19 @@ The service requires pidfd_open and pidfd_send_signal (Linux 5.3 or newer, with 
 - **If a controller is missing (root):** `echo "+cpu +io +memory +pids" > /sys/fs/cgroup/cgroup.subtree_control`. A host booted with the legacy or hybrid hierarchy needs `systemd.unified_cgroup_hierarchy=1` (systemd) or a cgroup2 mount at boot.
 - **Without it:** monitoring mode.
 
+### Install from a release
+
+Every [release](https://github.com/TR-RBM/job/releases/latest) carries these files for x86-64 and ARM64, and `SHA256SUMS` beside them:
+
+| System | File | Install |
+|---|---|---|
+| Debian, Ubuntu | `job_<version>-1_<arch>.deb` | `sudo apt install ./job_*.deb` |
+| Fedora, RHEL | `job-<version>-1.<arch>.rpm` | `sudo dnf install ./job-*.rpm` |
+| Arch Linux, Artix | `job-<version>-1-x86_64.pkg.tar.zst` | `sudo pacman -U job-*.pkg.tar.zst` |
+| Any Linux | `job-v<version>-<arch>-linux.tar.gz` | unpack, then `sudo make install` in the unpacked folder |
+
+The binaries are linked statically against musl and need no libraries of the distribution. The packages install under `/usr`, the archive under `/usr/local` or `PREFIX`, with the same files as an installation from source; `make uninstall` in the unpacked folder removes them.
+
 ### 2. Build and install (root for a system-wide prefix)
 
 Before replacing an installation of the earlier tool, read what is [open before release](plans/implementation-status.md#open-before-release) and follow the [migration guide](migration.md). State is never converted in place.
