@@ -72,7 +72,7 @@ jobs:
 
       # Linked statically against musl, so the same binary runs on every distribution.
       - name: Build
-        run: cargo build --release --locked --target "$TARGET"
+        run: cargo build --release --locked --target "$TARGET" -p job
 
       - name: Package
         run: |
