@@ -128,6 +128,7 @@ pub fn packages(work: &Path, packages: &[String], into: &Path) -> Result<(), Str
     ];
     arguments.extend(packages.iter().cloned());
     in_namespace(namespace, "pacman", &arguments)?;
+    super::mkfs_usable()?;
     in_namespace(
         namespace,
         "mkfs.erofs",

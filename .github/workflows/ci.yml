@@ -30,10 +30,20 @@ jobs:
       - name: Allow user namespaces
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
-      - name: Install the manual and completion checkers, the PAM headers and mkfs.erofs
+      - name: Install the manual and completion checkers, the PAM headers and what erofs-utils needs
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends groff mandoc fish libpam0g-dev erofs-utils
+          sudo apt-get install -y --no-install-recommends groff mandoc fish libpam0g-dev autoconf automake libtool pkg-config uuid-dev zlib1g-dev liblzma-dev liblz4-dev
+
+      - name: Build erofs-utils 1.9.4, since Ubuntu has 1.7 and job needs 1.8 or later
+        run: |
+          git clone --quiet --depth 1 --branch v1.9.4 https://git.kernel.org/pub/scm/linux/kernel/git/xiang/erofs-utils.git "$RUNNER_TEMP/erofs-utils"
+          cd "$RUNNER_TEMP/erofs-utils"
+          ./autogen.sh
+          ./configure --prefix=/usr/local --disable-fuse
+          make -j"$(nproc)"
+          sudo make install
+          mkfs.erofs --version
 
       - uses: Swatinem/rust-cache@v2
 

@@ -167,6 +167,7 @@ pub fn merged(lower: &Path, layer: &Path, into: &Path) -> Result<(), String> {
         Some(crate::isolation::subordinate::image_holder()?)
     };
     let namespace = holder.as_ref().map(Holder::namespace);
+    super::mkfs_usable()?;
     let mut command = std::process::Command::new("mkfs.erofs");
     command
         .args(["--quiet", "-T0", "--mkfs-time", "-Uclear"])

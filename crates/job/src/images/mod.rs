@@ -31,6 +31,25 @@ pub struct Images {
     pub(crate) root: PathBuf,
 }
 
+pub fn mkfs_usable() -> Result<(), String> {
+    let output = std::process::Command::new("mkfs.erofs")
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|error| format!("mkfs.erofs: {error}; erofs-utils must be installed"))?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let version = text.split_whitespace().last().unwrap_or_default();
+    let mut numbers = version
+        .split(|c: char| !c.is_ascii_digit())
+        .map(|part| part.parse::<u32>().ok());
+    match (numbers.next().flatten(), numbers.next().flatten()) {
+        (Some(major), Some(minor)) if (major, minor) < (1, 8) => Err(format!(
+            "mkfs.erofs {version} is too old; job needs erofs-utils 1.8 or later"
+        )),
+        _ => Ok(()),
+    }
+}
+
 pub fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
@@ -156,6 +175,7 @@ impl Images {
     }
 
     fn build(source: &Path, into: &Path) -> Result<(), String> {
+        mkfs_usable()?;
         let mut command = std::process::Command::new("mkfs.erofs");
         command.args(["--quiet", "-T0", "--mkfs-time", "-Uclear"]);
         let text = source.to_string_lossy();
