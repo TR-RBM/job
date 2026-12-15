@@ -331,13 +331,18 @@ fn pace_a_job_started_late_in_a_burst_reports_its_own_start_and_run_time() {
 }
 
 #[test]
-fn pace_a_submission_is_acknowledged_after_four_syncs_and_one_record_write() {
+fn pace_a_submission_is_acknowledged_after_at_most_four_syncs_and_one_record_write() {
     let daemon = Daemon::start("submit");
     daemon.ok(&["queue", "create", "parked"]);
     daemon.ok(&["queue", "pause", "parked"]);
     daemon.ok(&["submit", "-q", "parked", "--", "true"]);
     let id = daemon.ok(&["submit", "-q", "parked", "--", "true"]);
-    assert_eq!(daemon.last_change("submit"), (4, 1));
+    let (syncs, writes) = daemon.last_change("submit");
+    assert_eq!(writes, 1);
+    assert!(
+        (3..=4).contains(&syncs),
+        "a submission cost {syncs} sync calls; the last is skipped when the state log has already synced it"
+    );
     let status = daemon.status(&id);
     assert_eq!(status["state"], "Queued");
     assert_eq!(

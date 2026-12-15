@@ -138,6 +138,7 @@ impl Daemon {
             .args(args)
             .env("JOB_CLI_COMPAT", "legacy")
             .env("JOB_STATE_DIR", &self.state)
+            .env("JOB_CONFIG", self.base.join("config.toml"))
             .env("JOB_SESSION", "integration")
             .current_dir(&self.work);
         command
@@ -148,6 +149,7 @@ impl Daemon {
             .args(args)
             .env("JOB_CLI_COMPAT", "legacy")
             .env("JOB_STATE_DIR", &self.state)
+            .env("JOB_CONFIG", self.base.join("config.toml"))
             .env("JOB_SESSION", "integration")
             .current_dir(&self.work)
             .output()
