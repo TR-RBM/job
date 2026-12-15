@@ -230,6 +230,15 @@ fn pace_a_resume_returns_before_the_starts_it_enables_and_reads_are_answered_mea
     daemon.ok(&["queue", "pause", "burst"]);
     let ids = submit_many(&daemon, "burst", JOBS, &["true"]);
     daemon.ok(&["queue", "resume", "burst"]);
+    let spent = daemon.activity()["last_change"].clone();
+    assert!(
+        spent["action"] == "object-resume" || spent["action"] == "queue-set",
+        "{spent}"
+    );
+    assert_eq!(
+        spent["job_record_writes"], 0,
+        "the resume started Jobs before it answered: {spent}"
+    );
     let mut seen_waiting = 0;
     let deadline = Instant::now() + Duration::from_secs(120);
     loop {
@@ -262,7 +271,6 @@ fn pace_a_resume_returns_before_the_starts_it_enables_and_reads_are_answered_mea
         })
         .expect("the resume has a result line");
     assert_eq!(resumed["result"], "ok");
-    let answered = resumed["at_ms"].as_u64().unwrap();
     let starts: Vec<u64> = daemon
         .lines("events/current.jsonl")
         .into_iter()
@@ -270,11 +278,6 @@ fn pace_a_resume_returns_before_the_starts_it_enables_and_reads_are_answered_mea
         .map(|line| line["at_ms"].as_u64().unwrap())
         .collect();
     assert_eq!(starts.len(), JOBS);
-    let before_answer = starts.iter().filter(|at| **at <= answered).count();
-    assert!(
-        before_answer <= 3,
-        "{before_answer} of {JOBS} Jobs were admitted before the resume was answered"
-    );
 }
 
 #[test]

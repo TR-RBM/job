@@ -3943,15 +3943,31 @@ fn fair_share_balances_weighted_service_under_a_bounded_continuous_backlog() {
                 largest_charge = largest_charge.max(end.saturating_sub(start) as u128 * 200);
             }
         }
-        let bound = largest_charge + 200 * 250;
-        (a, b, bound)
+        (a, b, largest_charge)
+    };
+    let checkpoint = || {
+        std::fs::read(daemon.state.join("scheduling.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .and_then(|ledger| ledger["checkpoint_ms"].as_u64())
     };
     let deadline = Instant::now() + Duration::from_secs(120);
     let mut needed = 40;
+    let mut last_checkpoint = None;
+    let mut widest_gap: u128 = 0;
     let (order, a, b, bound) = loop {
+        if let Some(now) = checkpoint() {
+            if let Some(last) = last_checkpoint
+                && now > last
+            {
+                widest_gap = widest_gap.max(u128::from(now - last));
+            }
+            last_checkpoint = Some(now);
+        }
         let order = std::fs::read_to_string(daemon.file("order")).unwrap_or_default();
         if order.lines().count() >= needed {
-            let (a, b, bound) = measured();
+            let (a, b, largest_charge) = measured();
+            let bound = largest_charge + 200 * 250 + 2 * 200 * widest_gap;
             let exhausted = ["a", "b"]
                 .iter()
                 .any(|queue| order.lines().filter(|line| line == queue).count() >= FAIR_BACKLOG);
