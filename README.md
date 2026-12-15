@@ -64,7 +64,7 @@ flowchart LR
 
 ## How job differs
 
-systemd runs services and boots a machine. pueue keeps a queue of shell commands. tmux and screen keep a terminal alive. job does what each of them does for running work, and adds the order and the memory of the tree.
+systemd runs services and boots a machine. pueue keeps a queue of shell commands. tmux and screen keep a terminal alive. job covers most of what they do for running work and adds the order and the memory of the tree. The table shows where each one stands.
 
 | | job | systemd | pueue | tmux, screen |
 |---|---|---|---|---|

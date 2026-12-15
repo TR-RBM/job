@@ -44,7 +44,7 @@ impl Daemon {
             .env("JOB_STATE_DIR", &state)
             .env("JOB_FAILPOINT", "record-refused")
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(std::fs::File::create(base.join("daemon.err")).unwrap());
         if let Some(path) = path {
             command.env("PATH", path);
         }
@@ -73,7 +73,7 @@ impl Daemon {
             .env("JOB_STATE_DIR", &self.state)
             .env("JOB_FAILPOINT", "state-records,record-refused")
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(std::fs::File::create(self.base.join("daemon.err")).unwrap())
             .spawn()
             .unwrap();
         self.ready();
@@ -97,7 +97,7 @@ impl Daemon {
                 },
             )
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(std::fs::File::create(self.base.join("daemon.err")).unwrap())
             .spawn()
             .unwrap();
         self.ready();
@@ -108,7 +108,8 @@ impl Daemon {
         while Instant::now() < deadline {
             assert!(
                 self.child.try_wait().unwrap().is_none(),
-                "daemon exited during startup"
+                "daemon exited during startup: {}",
+                std::fs::read_to_string(self.base.join("daemon.err")).unwrap_or_default()
             );
             if let Ok(mut stream) = UnixStream::connect(self.state.join("daemon.sock")) {
                 stream
