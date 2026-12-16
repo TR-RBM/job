@@ -1331,6 +1331,26 @@ pub static COMMANDS: &[Command] = &[
         ..BASE
     },
     Command {
+        path: &["history"],
+        section: Section::Inspection,
+        summary: "show which process of a Job started which",
+        groups: &[group(
+            "Options",
+            &[
+                one(
+                    "--attempt",
+                    "N",
+                    Value::Attempt,
+                    "the attempt instead of the current one",
+                ),
+                JSON,
+            ],
+        )],
+        operands: &[ANY_ID],
+        kind: Some("history"),
+        ..BASE
+    },
+    Command {
         path: &["pressure"],
         section: Section::Inspection,
         summary: "show resource pressure of the host or of one Job",

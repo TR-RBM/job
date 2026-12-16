@@ -59,6 +59,7 @@ pub fn reads_only(request: &Request) -> bool {
         | Request::Queue
         | Request::Explain { .. }
         | Request::Attempts { .. }
+        | Request::History { .. }
         | Request::Pressure { .. }
         | Request::PressureControl
         | Request::Output { .. }

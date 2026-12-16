@@ -216,6 +216,12 @@ The format, the rules and the hook that applies them are described in [automatio
 - **Check:** `job-netcount show TREE` as the service's user lists every Job with what it received and sent.
 - **Without it:** `received` and `sent` in a Job's live figures are `not_measured`; everything else works.
 
+### Which process started which (optional)
+
+- **Change:** as root, once after the service's cgroup tree exists and again after every start of the machine: `job-proctrace attach TREE UID`, with `TREE` and `UID` as above. It attaches three reporting programs to the kernel's tracepoints for a new process, a change of program and an ended process, and ends; nothing privileged keeps running. It needs Linux 5.19 or later, cgroup v2, a kernel that publishes its type data in `/sys/kernel/btf/vmlinux`, and the BPF file system, which it mounts at `/sys/fs/bpf` if nothing has. `job-proctrace detach TREE` undoes it. The service finds the reports within five seconds and needs no restart.
+- **Check:** run a Job, then `job history ID` shows its processes as a tree; `job-proctrace show TREE` prints how many reports the kernel sent and how many it lost.
+- **Without it:** `job history` answers that the attempt has no record of its processes; everything else works.
+
 ### 8. Network namespaces and routing profiles (optional)
 
 Both are named in the service configuration and selected by clients with `--net ns:NAME` and `--net profile:NAME`. Every client admitted to the service can select every name, so name only what all of them may use. The keys are described in [networking](networking.md#an-existing-network-namespace).

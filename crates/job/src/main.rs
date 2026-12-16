@@ -68,6 +68,7 @@ mod presets;
 mod pressure;
 mod process;
 mod process_policy;
+mod process_record;
 mod procs;
 mod query;
 mod reader;
@@ -117,6 +118,7 @@ const USAGE: &str = "usage:
   job release ID                     release held work for scheduling
   job retry ID [--hold] [--current-env] [--queue PATH] [--allow-lost] [--json]
   job attempts ID [--json]            inspect all execution attempts
+  job history ID [--attempt N] [--json]  show which process started which
   job remove ID [--dry-run] [--allow-lost] [--json]  remove completed records
   job queue|group remove PATH [--recursive] [--dry-run] [--allow-lost] [--json]
   job queue|group cancel --recursive PATH [--dry-run] [--json]
@@ -1444,6 +1446,50 @@ fn carry_out(args: &[String]) -> Result<ExitCode, String> {
             })? {
                 Response::ResourceUpdate { operation } => {
                     show_resource_update(&operation, rest.iter().any(|s| s == "--json"))
+                }
+                Response::Error { message } => Err(message),
+                other => Err(format!("unexpected answer {other:?}")),
+            }
+        }
+        "history" => {
+            let usage = || lifecycle::message("usage: job history ID [--attempt N] [--json]");
+            let mut attempt = None;
+            let mut as_json = false;
+            let mut words = rest.iter().skip(1);
+            while let Some(word) = words.next() {
+                match word.as_str() {
+                    "--json" => as_json = true,
+                    "--attempt" => {
+                        attempt = Some(
+                            words
+                                .next()
+                                .and_then(|number| number.parse().ok())
+                                .ok_or_else(usage)?,
+                        );
+                    }
+                    _ => return Err(usage()),
+                }
+            }
+            if rest.is_empty() {
+                return Err(usage());
+            }
+            match call(Request::History {
+                id: parse_id(rest.first())?,
+                attempt,
+            })? {
+                Response::History {
+                    schema_version,
+                    entries,
+                } => {
+                    if as_json {
+                        println!(
+                            "{}",
+                            serde_json::json!({"schema_version": schema_version, "entries": entries})
+                        );
+                    } else {
+                        print!("{}", process_record::show::tree(&entries));
+                    }
+                    Ok(ExitCode::SUCCESS)
                 }
                 Response::Error { message } => Err(message),
                 other => Err(format!("unexpected answer {other:?}")),

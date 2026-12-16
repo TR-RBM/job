@@ -31,6 +31,10 @@ const CATALOGUE: &[(&str, &str)] = &[
         "der bisherige Supervisor läuft noch; es wurde keine Wiederholung erstellt",
     ),
     (
+        "usage: job history ID [--attempt N] [--json]",
+        "Aufruf: job history ID [--attempt N] [--json]",
+    ),
+    (
         "usage: job attempts ID [--json]",
         "Aufruf: job attempts ID [--json]",
     ),

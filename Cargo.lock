@@ -300,6 +300,7 @@ dependencies = [
  "job-client",
  "job-domain",
  "job-netcount",
+ "job-proctrace",
  "libc",
  "p256",
  "png",
@@ -314,6 +315,13 @@ dependencies = [
 
 [[package]]
 name = "job-auth"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "job-bpf"
 version = "0.1.0"
 dependencies = [
  "libc",
@@ -356,7 +364,14 @@ dependencies = [
 name = "job-netcount"
 version = "0.1.0"
 dependencies = [
- "libc",
+ "job-bpf",
+]
+
+[[package]]
+name = "job-proctrace"
+version = "0.1.0"
+dependencies = [
+ "job-bpf",
 ]
 
 [[package]]

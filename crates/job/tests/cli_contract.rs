@@ -395,7 +395,8 @@ fn contract_command_help_needs_no_service() {
 
 #[test]
 fn contract_unknown_options_have_one_message() {
-    let commands: [&[&str]; 31] = [
+    let commands: [&[&str]; 32] = [
+        &["history"],
         &["wait"],
         &["logs"],
         &["retry"],
@@ -915,6 +916,9 @@ fn contract_format_json_wraps_the_same_data() {
     );
     assert_eq!(out(&daemon.job(&["wait", "--format", "text", id])), "");
 
+    let history = daemon.job(&["history", id]);
+    assert_eq!(history.status.code(), Some(125));
+    assert!(err(&history).contains("has no record of its processes"));
     let attempts = out(&daemon.job(&["attempts", id, "--json"]));
     assert!(attempts.starts_with("{\"attempts\":[{"));
     assert!(attempts.ends_with("],\"schema_version\":1}\n"));

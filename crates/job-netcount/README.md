@@ -18,4 +18,4 @@ The library half of the crate is what the service uses: where the map lies, and 
 
 ## How to test
 
-`cargo test -p job-netcount` checks the programs as data: where each jump lands, which fields each direction adds to, and the name of the directory. Attaching needs root and changes the machine, so it is run only in a test virtual machine: `job-netcount attach` on a tree with two Jobs, traffic of a known size from one of them, and `job-netcount show` as the service's user.
+`cargo test -p job-netcount` checks the programs as data: where each jump lands and which fields each direction adds to. Attaching needs root and changes the machine, so it is run only in a test virtual machine: `job-netcount attach` on a tree with two Jobs, traffic of a known size from one of them, and `job-netcount show` as the service's user.

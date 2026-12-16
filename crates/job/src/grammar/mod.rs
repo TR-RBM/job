@@ -317,6 +317,7 @@ const ROUTES: &[Route] = &[
     route(JOB, Job, &[], &["show"]),
     route(JOB, Job, &["show"], &["show"]),
     route(JOB, Job, &["show", "attempts"], &["attempts"]),
+    route(JOB, Job, &["show", "history"], &["history"]),
     operands(at(
         route(JOB, Job, &["show", "update"], &["resource-update"]),
         At::Drop,

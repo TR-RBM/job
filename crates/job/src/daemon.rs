@@ -5747,6 +5747,7 @@ fn respond(shared: &Shared, request: Request) -> Response {
                 | Request::Freeze { .. }
                 | Request::Attach { .. }
                 | Request::Attempts { .. }
+                | Request::History { .. }
                 | Request::ResourceUpdate { .. }
                 | Request::ResourceUpdateStatus { .. }
                 | Request::Explain { .. }
@@ -6114,6 +6115,11 @@ fn respond(shared: &Shared, request: Request) -> Response {
             let response = daemon.retry(id, expected_attempt, held, env, queue, allow_lost);
             shared.changed.notify_all();
             response
+        }
+        Request::History { id, attempt } => {
+            let store = daemon.store.clone();
+            drop(daemon);
+            crate::process_record::answer(&store, id, attempt)
         }
         Request::Attempts { id } => match crate::attempts::list(&daemon.store, id) {
             Ok(attempts) => Response::Attempts {
@@ -6871,6 +6877,18 @@ pub fn serve(
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .load_services(&endpoint.runtime.directory);
+    let recorder = Arc::clone(&shared);
+    std::thread::Builder::new()
+        .name("processes".to_owned())
+        .spawn(move || {
+            crate::service::access::enter_service();
+            loop {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    crate::process_record::run(&recorder)
+                }));
+                std::thread::sleep(TICK);
+            }
+        })?;
     let reader = Arc::clone(&shared);
     std::thread::Builder::new()
         .name("ended".to_owned())

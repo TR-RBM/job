@@ -24,6 +24,7 @@ Each line names a task, shows how it looks, and links to the page that explains 
 |---|---|---|
 | List Jobs, including ended ones, by state or label | `job list --all --state failed`, `job list --label team=build` | [Commands, shells and waiting](cli-execution.md) |
 | See one Job with its attempts | `job show 42`, `job attempts 42` | [User guide](user-guide.md) |
+| See which process of a Job started which, also after the starter ended | `job history 42` | [User guide](user-guide.md#which-process-started-which) |
 | Ask why a Job waits, or where a setting comes from | `job explain 42`, `job explain development/builds` | [Admission ordering](scheduling.md) |
 | Follow state changes as they happen | `job events --follow` | [Operating the service](operations.md) |
 | See who changed what | `job audit` | [Reliability](reliability.md) |

@@ -673,6 +673,15 @@ permits inspection and editing before release.
 Retry enters admission at the
 back of the current arrival order; it does not inherit the old waiting age.
 .Pp
+.Cm history Ar id Op Fl -attempt Ar n Op Fl -json
+shows the processes of a Job as a tree, each below the process that started
+it, with the programs it ran, its start and its end.
+The service records them on a host where
+.Nm job-proctrace
+reports the processes of its cgroup tree; without that the attempt has no
+record.
+Structured output includes schema_version and an entries array.
+.Pp
 .Cm attempts Ar id Op Fl -json
 lists completed attempts and the current one.
 Structured output includes

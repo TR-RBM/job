@@ -935,6 +935,30 @@ list every execution attempt of a Job.
 
 With --format json the envelope kind is `attempts`.
 
+### job history
+
+show which process of a Job started which.
+
+    job history [OPTIONS] ID
+
+| Option | Meaning |
+|---|---|
+| `--attempt N` | the attempt instead of the current one |
+| `--json` | print the result as JSON |
+| `--format text\|json` | json prints one versioned envelope with schema_version, kind and data |
+| `-h, --help` | show this help |
+
+| Operand | Meaning |
+|---|---|
+| `ID` | the number of a Job |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | success |
+| 125 | usage error or service failure |
+
+With --format json the envelope kind is `history`.
+
 ### job pressure
 
 show resource pressure of the host or of one Job.

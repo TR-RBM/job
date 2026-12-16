@@ -714,6 +714,10 @@ pub enum Request {
     Attempts {
         id: u64,
     },
+    History {
+        id: u64,
+        attempt: Option<u64>,
+    },
     Create {
         spec: Box<Spec>,
         env: Env,
@@ -943,6 +947,10 @@ pub enum Response {
     Attempts {
         schema_version: u32,
         attempts: Vec<Job>,
+    },
+    History {
+        schema_version: u32,
+        entries: Vec<serde_json::Value>,
     },
     Signalled {
         delivered: usize,

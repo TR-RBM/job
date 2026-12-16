@@ -56,7 +56,9 @@ fn instead(words: &[String]) -> Option<&'static str> {
         ("host", _) => Some("totals"),
         ("logs", _) => Some("output"),
         ("help" | "completion", _) => Some("commands"),
-        ("attach" | "explain" | "attempts" | "pressure" | "config", _) => Some("native"),
+        ("attach" | "explain" | "attempts" | "history" | "pressure" | "config", _) => {
+            Some("native")
+        }
         ("net", Some("list" | "show")) => Some("native"),
         _ => None,
     }

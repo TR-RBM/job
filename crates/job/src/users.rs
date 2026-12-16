@@ -276,6 +276,7 @@ pub fn allowed(request: &Request) -> Allowed {
         } => Allowed::Always,
         Request::Explain { id, .. }
         | Request::Attempts { id, .. }
+        | Request::History { id, .. }
         | Request::Signal { id, .. }
         | Request::Attach { id, .. }
         | Request::Wait { id, .. }

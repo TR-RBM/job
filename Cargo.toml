@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/job", "crates/job-init", "crates/job-broker", "crates/job-netcount", "crates/job-auth", "crates/pam-job", "crates/job-client", "crates/job-domain"]
+members = ["crates/job", "crates/job-init", "crates/job-broker", "crates/job-bpf", "crates/job-netcount", "crates/job-proctrace", "crates/job-auth", "crates/pam-job", "crates/job-client", "crates/job-domain"]
 resolver = "3"
 
 [workspace.package]

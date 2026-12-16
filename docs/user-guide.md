@@ -149,6 +149,28 @@ job logs 42 --attempt 1
 
 `retry` runs a completed Job again under the same ID. Each retry is a new attempt with its own number, admission time, output and outcome, and earlier attempts stay readable. A retry uses the saved environment and resolves its settings against the current defaults of its Queue, so an inherited setting may differ from the earlier attempt. `--current-env` takes the environment of your shell instead, `--queue PATH` chooses another Queue, and `--hold` creates the attempt held so that you can edit it first.
 
+## Which process started which
+
+```sh
+job history 42
+job history 42 --attempt 1
+job history 42 --json
+```
+
+`history` shows the processes of a Job as a tree: each process below the one that started it, also when that one has ended since. On a host where the administrator ran `job-proctrace` for the service, the service records every new process, every change of program and every end while the Job runs; see [administration](administration.md#which-process-started-which-optional).
+
+```
+1 sh, then sleep   pid 4127872   +0.000 s   ran 3.010 s, exit status 0   started by the supervisor
+  2 sh   pid 4127876   +0.008 s   ran 0.001 s, exit status 0
+    3 sleep   pid 4127877   +0.010 s   ran 2.000 s, exit status 0
+```
+
+A line has the number of the process in this record, the programs it ran in order, its process ID, when it started after the first process, how long it ran and how it ended: `exit status N` or `signal N`. `no end recorded` stands for a process that still runs or whose end was not reported. The kernel reuses process IDs; the number in the record belongs to one process only. The name of a program is what the kernel keeps for a task, at most 15 bytes. Arguments are not recorded.
+
+What the record does not know it says. `start not recorded` marks a process that already ran when recording began or whose start was lost, and a last line counts the reports the kernel could not deliver. Threads are not processes and do not appear.
+
+`--json` prints the entries as recorded: the first names the Job, the attempt and the start of the machine, and each further one is a step, `started`, `seen`, `runs`, `ended` or `gap`, with its sequence number `seq` and the time `at_ns` in nanoseconds since the start of the machine. The record of an attempt is kept with the Job and removed with it. It stops at 64 MiB, about 230 000 processes; its last entry is then `full`, and the tree ends with a line that says so.
+
 A Job whose execution state is unknown is `lost`. job never reruns lost work, because the command may have run partly or completely. `job retry 42 --allow-lost` is your decision. What `lost` means, and what survives a crash of the service, is in [reliability](reliability.md).
 
 `--bound-to ID` cancels the Job when Job ID ends. Inside a login session `$JOB_ID` is the session's number, so `job --system submit --bound-to "$JOB_ID" -- pipewire` starts a user service that ends with the session.

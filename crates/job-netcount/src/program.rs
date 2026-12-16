@@ -1,11 +1,10 @@
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Insn {
-    pub code: u8,
-    pub regs: u8,
-    pub off: i16,
-    pub imm: i32,
-}
+use job_bpf::code::{
+    ADD_ATOMIC_DOUBLE, ADD_VALUE, CALL, EXIT, FRAME, JUMP, JUMP_IF_EQUAL, LOAD_WORD, LOOKUP_ELEM,
+    MOVE_REGISTER, MOVE_VALUE, SKB_ANCESTOR_CGROUP_ID, STORE_DOUBLE, UPDATE_ELEM, insn,
+    map_address,
+};
+
+pub use job_bpf::code::Insn;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Direction {
@@ -39,22 +38,6 @@ impl Direction {
 pub const KEY_SIZE: u32 = 8;
 pub const VALUE_SIZE: u32 = 32;
 
-const MOVE_REGISTER: u8 = 0xbf;
-const MOVE_VALUE: u8 = 0xb7;
-const ADD_VALUE: u8 = 0x07;
-const LOAD_WORD: u8 = 0x61;
-const STORE_DOUBLE: u8 = 0x7b;
-const ADD_ATOMIC_DOUBLE: u8 = 0xdb;
-const LOAD_WIDE: u8 = 0x18;
-const JUMP: u8 = 0x05;
-const JUMP_IF_EQUAL: u8 = 0x15;
-const CALL: u8 = 0x85;
-const EXIT: u8 = 0x95;
-
-const PSEUDO_MAP_FD: u8 = 1;
-const LOOKUP_ELEM: i32 = 1;
-const UPDATE_ELEM: i32 = 2;
-const SKB_ANCESTOR_CGROUP_ID: i32 = 83;
 const SKB_LEN: i16 = 0;
 const SKB_IFINDEX: i16 = 40;
 const LOOPBACK_IFINDEX: i32 = 1;
@@ -64,23 +47,6 @@ const KEY: i16 = -8;
 const VALUE: i16 = -40;
 
 const PACKET: u8 = 6;
-const FRAME: u8 = 10;
-
-fn insn(code: u8, dst: u8, src: u8, off: i16, imm: i32) -> Insn {
-    Insn {
-        code,
-        regs: dst | (src << 4),
-        off,
-        imm,
-    }
-}
-
-fn map_address(dst: u8, map: i32) -> [Insn; 2] {
-    [
-        insn(LOAD_WIDE, dst, PSEUDO_MAP_FD, 0, map),
-        insn(0, 0, 0, 0, 0),
-    ]
-}
 
 fn key_address(dst: u8) -> [Insn; 2] {
     [
@@ -170,6 +136,7 @@ pub fn build(map: i32, level: u32, direction: Direction) -> (Vec<Insn>, Layout) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use job_bpf::code::LOAD_WIDE;
 
     fn lands(program: &[Insn], at: usize) -> usize {
         (at as i64 + 1 + i64::from(program[at].off)) as usize

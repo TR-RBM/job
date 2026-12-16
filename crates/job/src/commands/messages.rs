@@ -607,6 +607,10 @@ const CATALOGUE: &[(&str, &str)] = &[
         "die wartenden Jobs einer Queue wieder starten lassen",
     ),
     (
+        "show which process of a Job started which",
+        "zeigen, welcher Prozess eines Jobs welchen gestartet hat",
+    ),
+    (
         "list every execution attempt of a Job",
         "jeden Ausführungsversuch eines Jobs auflisten",
     ),
