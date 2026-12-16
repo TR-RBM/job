@@ -1,5 +1,7 @@
 # job
 
+![The logo of job: a tree that grows upwards from one root, with running and ended Jobs on its branches](docs/logo.png)
+
 [![CI](https://github.com/TR-RBM/job/actions/workflows/ci.yml/badge.svg)](https://github.com/TR-RBM/job/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/TR-RBM/job)](https://github.com/TR-RBM/job/releases/latest)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
