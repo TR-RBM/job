@@ -1,15 +1,13 @@
-# job
-
-![The logo of job: a tree that grows upwards from one root, with running and ended Jobs on its branches](docs/logo.png)
+# <img src="docs/logo.png" alt="The logo of job: a tree that grows upwards from one root, with running and ended Jobs on its branches" width="40" height="40" align="top"> job
 
 [![CI](https://github.com/TR-RBM/job/actions/workflows/ci.yml/badge.svg)](https://github.com/TR-RBM/job/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/TR-RBM/job)](https://github.com/TR-RBM/job/releases/latest)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 [![Platform: Linux](https://img.shields.io/badge/platform-Linux%20x86--64%20%7C%20ARM64-lightgrey)](docs/administration.md)
 
-**job runs every program you start as a Job, keeps a record of it, and keeps it in one tree.**
+**job is a process and workload manager for Linux that keeps every process it starts in one tree.**
 
-A Job is a command with every process it starts. A service holds the Job, so the Job runs on when you close the terminal and when the service restarts. The record says what the Job printed, how it ended and who changed it. You find every Job again, whether you started it a minute or a month ago.
+A Job is a command with every process it starts. Each Job has a starter, the limits you set and, once it has ended, an exit status. A service holds the Job, so the Job runs on when you close the terminal and when the service restarts. job shows what a Job printed, how it ended and who changed it, whether you started it a minute or a month ago.
 
 ## The idea
 
@@ -35,31 +33,33 @@ The tree grows upwards. Groups and Queues are the branches you name. Jobs grow o
 Four rules follow from this:
 
 - **Every process belongs to a Job.** A process that a Job starts is part of that Job, and a signal, a limit or a cancellation reaches all of them.
-- **Nothing gets lost.** What a Job printed, how it ended, every new attempt and every change stay in the record, also after a crash of the service.
+- **A Job keeps its history.** What a Job printed, how it ended, every new attempt and every change stay with the Job until you remove it, also after a crash of the service.
 - **You decide, job adds nothing unasked.** `job run -- make` runs `make` with no limit, no sandbox and no reservation. Each control is an option on the Job or a setting on its Queue or Group.
 - **One service for people and for programs.** A person at the terminal, a script, a desktop program and a language model use the same commands and get the same answers.
 
 ## The life of a Job
 
 ```mermaid
-flowchart LR
-    given["given<br/>job run, job submit"] --> waits["waits<br/>until its Queue admits it"]
-    waits --> runs["runs<br/>can be suspended, limited, cancelled"]
-    runs --> ended["ended<br/>outcome and output kept"]
-    ended -->|job retry| waits
+stateDiagram-v2
+    direction LR
+    [*] --> waiting: job run, job submit
+    waiting --> running: admitted by its Queue
+    running --> ended: exit, a limit, job cancel
+    ended --> waiting: job retry
+    ended --> [*]: job remove
 ```
 
-A Job waits until its Queue admits it: in order, by priority, by a fair share, or when a disk it needs is free. `job explain 42` says why Job 42 waits. [Concepts](docs/concepts.md#states) describes the ten states and what moves a Job between them.
+A Job waits until its Queue admits it: in order, by priority, by a fair share, or when a disk it needs is free. `job explain 42` says why Job 42 waits. A running Job can be suspended and limited, and `job cancel` ends a waiting Job as well. An ended Job keeps its outcome and its output, and `job retry` starts a new attempt under the same Job. [Concepts](docs/concepts.md#states) describes the ten states behind these three and what moves a Job between them.
 
 ## Who talks to job
 
 ```mermaid
 flowchart LR
-    person["a person<br/>job run, job list"] --> jobd
-    script["a script<br/>job wait, --format json"] --> jobd
-    program["a program<br/>client interface"] --> jobd
-    model["a language model<br/>job mcp"] --> jobd
-    jobd["jobd, the service"] --> jobs["Jobs and their records"]
+    person["a person"] -->|"job run, job list"| jobd
+    script["a script"] -->|"job wait, --format json"| jobd
+    program["a program"] -->|"client interface"| jobd
+    model["a language model"] -->|"job mcp"| jobd
+    jobd["jobd, the service"] -->|"starts and keeps"| jobs["Jobs and their histories"]
 ```
 
 `job` is the command, `jobd` the service. A desktop program follows every change through the [client interface](docs/client-interface.md). A program inside a Job reports how far it has come and asks a question with `job report`, and every client shows it.
@@ -116,16 +116,32 @@ job doctor
 
 ## Where job is heading
 
-Today job runs and keeps the work of one user, or of a Unix group, on one host and on hosts reached over SSH. The aim is a whole machine whose every process grows on one tree.
+Today job runs and keeps the work of one user, or of a Unix group, on one host and on hosts reached over SSH. job is built to become the system manager of a Linux machine: the same tree then holds its services and its logins, and job starts and stops the machine. The service runs at one of four levels, and each level keeps what the level before it does.
+
+| Level | Who starts the service | What the level adds |
+|---|---|---|
+| 1, on demand | the first `job` command | nothing to set up; the service ends when it is idle |
+| 2, user service | a service manager, for one user | a service that stays between Jobs |
+| 3, system service | the system's service manager | one service that the members of a Unix group share |
+| 4, machine (experimental) | the kernel, as process 1 | the boot, services and logins as Jobs, an ordered shutdown |
+
+At level 4 `job-init` is process 1. It mounts the file systems, runs the boot steps you declare, and starts the rest:
 
 ```mermaid
-flowchart LR
-    now["today<br/>a service for your work"] --> next["next<br/>services and logins as Jobs"]
-    next --> aim["aim<br/>job as process 1:<br/>the whole machine is one tree"]
-    aim -.- models["language models act<br/>within a mandate a person grants"]
+flowchart TB
+    kernel["Linux kernel"] -->|"starts as process 1"| init["job-init"]
+    init -->|"starts and restarts"| broker["job-broker<br/>the one privileged helper"]
+    init -->|"starts and restarts"| console["console login"]
+    broker -->|"starts without privileges"| jobd["jobd, the service"]
+    broker -->|"starts for each password check"| auth["job-auth"]
+    jobd -->|"starts as Jobs"| services(["services<br/>with restart and dependencies"])
+    jobd -->|"starts as a Job"| sessions(["each SSH login session"])
+    jobd -->|"starts as Jobs"| yours(["your Jobs"])
 ```
 
-`main` holds the development state between releases and may contain errors; the last release is [v0.1.0](https://github.com/TR-RBM/job/releases/latest). Running and keeping work as a service is the tested core and works without the parts below. These parts are experimental, largely untested and off until configured: `job mcp` and mandates for language models, the management channel with its portal and domains, root file system images, A/B system images, and a machine that runs job as process 1 (`job-init`, `job-broker`, `job-auth`, `pam-job`). `make install` and the packages install none of the machine programs.
+A box is a program, a rounded box a group of Jobs. A service of the machine and a login are Jobs like any other: they have a history, limits and a place in the tree. Level 4 has run in test virtual machines only, not on hardware.
+
+`main` holds the development state between releases and may contain errors; the last release is [v0.1.0](https://github.com/TR-RBM/job/releases/latest). Running and keeping work as a service is the tested core and works without the parts below. These parts are experimental, largely untested and off until configured: level 4 with its programs `job-init`, `job-broker`, `job-auth` and `pam-job`, `job mcp` with the mandates a person grants a language model, the management channel with its portal and domains, root file system images and A/B system images. `make install` and the packages install none of the machine programs.
 
 ## Documentation
 

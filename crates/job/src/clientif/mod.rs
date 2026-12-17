@@ -19,6 +19,7 @@ pub mod confirmed;
 pub mod figures;
 mod grammar;
 mod grant;
+mod history;
 pub mod index;
 pub mod invocation;
 mod jobs;
@@ -79,6 +80,7 @@ const REQUESTS: &[&str] = &[
     "verify",
     "act",
     "report",
+    "history",
 ];
 
 static OPEN: Mutex<BTreeMap<u32, usize>> = Mutex::new(BTreeMap::new());
@@ -484,7 +486,7 @@ fn answered_in_language(
     let viewer = crate::users::restricted(talk.uid);
     let named = args.get("id").and_then(Value::as_u64);
     if let Some(id) = named
-        && matches!(op, "output" | "job" | "processes")
+        && matches!(op, "output" | "job" | "processes" | "history")
         && shared.foreign(id, viewer)
     {
         return Ok(refused(crate::users::foreign_job(id)));
@@ -557,6 +559,7 @@ fn answered_in_language(
         "report" => report::answer(shared, args),
         "tree" => tree::answer(shared, viewer),
         "processes" => processes::answer(shared, args),
+        "history" => history::answer(shared, args),
         "totals" => Ok(totals::answer(shared, viewer)),
         "commands" => table::answer(args).map(|answer| answer.to_string()),
         "command" => command::answer(shared, args),

@@ -12,8 +12,8 @@ const CATALOGUE: &[(&str, &str)] = &[
         "die Ausgabe lässt sich nicht schreiben",
     ),
     (
-        "job - execute and schedule jobs",
-        "job - Jobs ausführen und einplanen",
+        "job - a process and workload manager for Linux",
+        "job - ein Prozess- und Workload-Manager für Linux",
     ),
     (
         "Usage: job [OPTIONS] COMMAND [ARGS...]",

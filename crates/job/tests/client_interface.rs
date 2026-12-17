@@ -249,6 +249,7 @@ fn client_interface_greeting_names_version_capabilities_peer_and_limits() {
             "verify",
             "act",
             "report",
+            "history",
             "jobs_use_orders"
         ])
     );

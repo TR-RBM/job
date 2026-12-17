@@ -112,7 +112,7 @@ fn summary(route: &Route) -> String {
 pub fn overview() -> String {
     let names: Vec<String> = areas().into_iter().map(|area| area.join(" ")).collect();
     let mut lines = vec![
-        message("job - execute and schedule jobs"),
+        message("job - a process and workload manager for Linux"),
         String::new(),
         format!(
             "{} {program} AREA {{NAME}} ACTION {{KEYWORD VALUE ...}} {{-- PROGRAM ...}}",

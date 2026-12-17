@@ -139,6 +139,18 @@ const CATALOGUE: &[(&str, &str)] = &[
         "`{member}` in den Argumenten von {op} muss eines von {words} sein",
     ),
     (
+        "`position` in the arguments of history is not where an entry of this attempt begins",
+        "`position` in den Argumenten von history ist nicht der Anfang eines Eintrags dieses Versuchs",
+    ),
+    (
+        "history takes `position` only together with `attempt`, the attempt of the answer that gave it",
+        "history nimmt `position` nur zusammen mit `attempt`, dem Versuch der Antwort, die sie genannt hat",
+    ),
+    (
+        "the record of the processes holds an entry longer than one answer carries and cannot be read past it",
+        "die Aufzeichnung der Prozesse enthält einen Eintrag, der länger ist, als eine Antwort trägt, und lässt sich dahinter nicht lesen",
+    ),
+    (
         "{op} takes `{first}` or `{second}`, not both",
         "{op} nimmt `{first}` oder `{second}`, nicht beides",
     ),

@@ -22,6 +22,8 @@ This page lists what job can do, how to ask for it, what it needs from the host,
 | Run and wait, submit | `job run`, `job submit`, `job wait` | Linux 5.3 for process handles (`pidfd_open`, `pidfd_send_signal`) | the service does not accept work | `watch_backend.rs`: `a_finished_job_answers_with_its_exit_status_and_its_output`, `unix_cli_executes_literal_argv_and_selects_shells_explicitly`, `unix_wait_is_quiet_and_distinguishes_outcomes_from_command_exit_codes` |
 | Held work, edit, release | `job create`, `job edit`, `job release` | nothing further | not applicable | `watch_backend.rs`: `a_held_job_can_be_edited_recovered_and_released_without_losing_its_submission` |
 | Retry and attempts | `job retry`, `job attempts`, `job logs --attempt N` | nothing further | not applicable | `watch_backend.rs`: `retries_keep_identity_original_submission_and_prior_logs_through_restart_and_edit`, `lost_attempts_require_explicit_acknowledgement_before_retry` |
+| Automatic retries | `--retries N` | nothing further | not applicable | `cli_contract.rs`: `a_failed_attempt_is_retried_up_to_the_bound_and_a_cancelled_one_is_not` |
+| Start after other Jobs | `--after ID[,ID...]`, `--after-any ID[,ID...]` | nothing further | not applicable | `cli_contract.rs`: `a_job_after_another_waits_for_it_and_fails_when_it_failed` |
 | Cancel one Job or a subtree | `job cancel`, `job queue cancel`, `job group cancel --recursive` | nothing further; with a delegated cgroup every process of the Job is reached | in monitoring mode processes that left the Job's process tree are not reached | `watch_backend.rs`: `recursive_cancellation_captures_mixed_work_without_starting_selected_waiters`; `freezer.rs`: `recursive_cancellation_thaws_frozen_work_and_preserves_admission_holds` |
 | Signal | `job signal -s SIGNAL ID` | process handles | as for run | `watch_backend.rs`: `an_explicit_signal_reaches_the_workload_after_daemon_recovery` |
 | Suspend and continue | `job suspend`, `job continue`, and the Queue and Group forms with `--recursive` | delegated cgroup with the freezer (`cgroup.freeze`) | refused; the Job keeps running | `freezer.rs`: `confirmed_suspension_survives_restart_keeps_admission_and_allows_graceful_cancel`; `watch_backend.rs`: `watch_backend_refuses_suspension_without_changing_the_running_job` |
@@ -43,6 +45,7 @@ All of this is decided by the service and needs nothing from the kernel. None of
 | Concurrency ceiling | `--max-running N` on a Queue or Group | nothing | not applicable | `watch_backend.rs`: `ancestor_concurrency_applies_across_sibling_queues` |
 | Pause and close | `pause`, `resume`, `close`, `open` | nothing | not applicable | `watch_backend.rs`: `group_pause_and_close_preserve_independent_queue_state` |
 | Admission priority | `--priority N`, `--priority-min`, `--priority-max`, `job reprioritize` | nothing | not applicable | `watch_backend.rs`: `admission_priority_selects_waiting_jobs_without_changing_kernel_weights` |
+| Preemption | `--preemptible` on the Job that may be stopped | nothing | not applicable | `cli_contract.rs`: `a_preemptible_job_makes_room_for_a_higher_priority_and_is_retried` |
 | Aging | `--aging DURATION` | nothing | not applicable | `watch_backend.rs`: `admission_aging_survives_restart_and_excludes_paused_time` |
 | Strict order | `--strict-fifo true` | nothing | not applicable | `watch_backend.rs`: `admission_strict_fifo_overrides_urgency_through_a_group` |
 | Backfill | `--backfill conservative` | a time limit or estimate for the Jobs involved | a Job of unknown duration can prevent backfill | unit tests of `admission`: `a_short_backfill_preserves_the_older_large_jobs_start`, `backfill_respects_a_shared_ancestor_budget` |
@@ -116,6 +119,7 @@ The thresholds of pressure rules were chosen for tests. No value on this page or
 | PID namespace with an init and a fresh `/proc` | `--namespaces user,mount,pid` | the kernel has PID namespaces and lets the launch mount a fresh `/proc`; `mount` in the list; unprivileged user namespaces and `user` in the list for a service that runs without privilege | refused at submission, saying what to add or the kernel's error | `watch_backend.rs`: `pidns_command_runs_under_an_init_in_its_own_namespace_with_a_fresh_proc`, `pidns_refuses_requests_without_mount_or_user_and_says_what_to_add`; `freezer.rs`: `pidns_leftovers_exit_status_and_cancel_are_recorded_from_the_cgroup` |
 | Read-only root with writable paths | `--root read-only`, `--writable PATH,...` | `user` and `mount` namespaces; `mount_setattr` (Linux 5.12) | refused at submission | `watch_backend.rs`: `isolation_policy_mount_policies_limit_writes_to_named_paths_and_private_tmp` |
 | Private temporary directory | `--private-tmp yes` | `user` and `mount` namespaces | refused at submission | the same test |
+| A uid of its own | `--as dynamic` | for your own service a subordinate range in `/etc/subuid` and `/etc/subgid`, and `newuidmap` and `newgidmap` | not determined | `cli_contract.rs`: `a_dynamic_job_runs_under_a_subordinate_uid_that_cannot_read_the_users_files` |
 
 `job host --json` reports `namespace_kinds`, `requestable_namespaces`, `pid_namespace_requestable`, `pid_namespace_error`, `unprivileged_user_namespaces`, `mount_setattr` and `landlock_abi` under `isolation_controls`. A refusal by the kernel inside the launch, which would be a start error naming the step, was never provoked in a test.
 
@@ -217,12 +221,9 @@ These are not in this release. Requests for them are refused or have no option a
 - OpenVPN. `--net openvpn:FILE` is refused.
 - IPv6 behind a proxy, a tunnel or a bandwidth ceiling.
 - Filesystem quotas. `--write-budget` counts bytes written and is not a quota on occupied space.
-- Preemption. A running Job is never stopped to make room for another.
-- Dependencies between Jobs.
 - Delayed, recurring or calendar-based submission.
-- Automatic retries.
 - Roles and per-object permissions. Every admitted client has the same control.
-- Execution as different Unix users. All work runs as the user of the service.
+- Running a Job as the user who submitted it at a shared socket. A Job runs as the user of the service, under a uid of its own with `--as dynamic`, or, at the system service, as an account that a rule in `/etc/job/rules.toml` names.
 - `job audit` and `job events` for a socket group member who is not the service user.
 - A configurable choice of which Job is stopped under shortage. Only the `legacy` profile stops Jobs, by its fixed rule.
 - Terminals for Jobs on other hosts.

@@ -14,6 +14,7 @@ In this set:
 - totals of the host: counts per state, reserved against the pool, recorded output against its budget;
 - one Job in full, with what the kernel confirmed when its command started;
 - the processes of a running Job, read on demand;
+- the record of which process of a Job started which, from a position, also after the processes ended;
 - recorded output from a position, forwards or backwards, with stream selection and totals;
 - job's command table as data;
 - the command grammar as data: every route of `AREA NAME ACTION KEYWORD VALUE`, with what each route does, so a client can offer, complete and check a command before it is sent;
@@ -125,7 +126,7 @@ So a client must:
 - ignore a pushed line whose `push` it does not know, after reading two of its members. A line that has `seq` and no `sampled` is a sequenced change with a number of its own, one above the sequenced line before it, and the client counts it as it counts the kinds this document names, so that the line after it is not taken for a hole. A line with `sampled` true is not counted: its `seq`, where it has one, is the last number assigned and belongs to no line. See Sequenced changes and Sampled lines. A service built before `sampled` existed puts it on no line; the only sampled lines of such a service are the four kinds named in this document, which a client tells apart by their kind;
 - learn whether a request exists from the list of capabilities, never from the version of job.
 
-A capability is a short name. The capabilities of this set are the names of its described requests, `subscribe`, `interest`, `jobs`, `job`, `tree`, `totals`, `processes`, `output`, `commands`, `command`, `grammar`, `names`, `claim`, `route`, `job_of`, `peer`, `verify` and `act`, and four more:
+A capability is a short name. The capabilities of this set are the names of its described requests, `subscribe`, `interest`, `jobs`, `job`, `tree`, `totals`, `processes`, `output`, `commands`, `command`, `grammar`, `names`, `claim`, `route`, `job_of`, `peer`, `verify`, `act` and `history`, and four more:
 
 | Capability | Present when |
 |---|---|
@@ -597,6 +598,46 @@ The processes of one Job, read when asked.
 | `processes[].start_ticks` | number | start time in clock ticks since boot, which tells two processes with one ID apart |
 
 The list is sorted by `pid`. It is never part of a subscription.
+
+### history
+
+The record of which process of a Job started which, for one attempt, from a position. The entries are those the service appends as the kernel reports each step; `job history ID` shows the same record as a tree.
+
+| Argument | Type | Meaning |
+|---|---|---|
+| `id` | number | the Job |
+| `attempt` | number, optional | the attempt; the current one when left out |
+| `position` | number, optional | where to go on: the `position` of an earlier answer, together with the `attempt` of that answer. From the first entry when left out. Without `attempt` it is refused, since a retry would apply it to another record. |
+
+```json
+{"id":9,"op":"history","args":{"id":812}}
+{"re":9,"ok":{"attempt":1,"active":true,"position":412,"more":false,"entries":[{"kind":"record","version":1,"job":812,"attempt":1,"boot":"0b2c","unix_ms_at_boot":1789990000000,"source":"kernel"},{"kind":"started","seq":1,"at_ns":88123411000,"process":1,"pid":30133,"start_ns":88123411000,"by":null,"by_pid":30131,"by_supervisor":true},{"kind":"runs","seq":2,"at_ns":88123502000,"process":1,"name":"cargo"},{"kind":"ended","seq":3,"at_ns":90123502000,"process":1,"exit":0}]}}
+```
+
+| Field | Type | Meaning |
+|---|---|---|
+| `missing` | string | only when there is nothing to give: `job` when there is no such Job; `record` when a directory of that ID exists and its record cannot be read; `history` when the attempt has no record of its processes, which is the case for every attempt on a host where `job-proctrace` does not report |
+| `attempt` | number | the attempt the entries belong to |
+| `active` | boolean | true while this is the current attempt of a Job that is starting, running, suspended or stopping |
+| `position` | number | where the next request goes on. A client passes it back unchanged and computes nothing from it. |
+| `more` | boolean | true when the record held more than this answer; the client asks again at once with `position`. It is also true when all that is left is an entry the service is still writing; the next answer is then empty. |
+| `entries` | array of objects | the entries in the order they were written |
+
+An answer holds at most `limits.output_piece_bytes` of the record and only whole entries. A client that follows a running Job asks again with the last `position` while `active` is true, no more often than once in `limits.live_interval_ms`; an answer without new entries has an empty `entries` and the same `position`. The service writes the entries of the last processes shortly after the Job has ended, so after the first answer with `active` false a client asks once more, one such interval later, and then stops. A `position` that is not where an entry begins is refused as an error, and so is a record with an entry longer than one answer carries. A retry starts a new record: the earlier attempt keeps its own, and its positions belong to it alone.
+
+Every entry has `kind`. Every entry but the first has `at_ns`, the kernel's time since the start of the machine in nanoseconds, and every entry but the first and `full` has `seq`, its number in the record from 1. A client ignores a `kind` and a member it does not know.
+
+| `kind` | Members | Meaning |
+|---|---|---|
+| `record` | `version`, `job`, `attempt`, `boot`, `unix_ms_at_boot`, `source` | the first entry. `boot` names the start of the machine the times count from, `source` where the entries come from, `kernel`. `unix_ms_at_boot` is the wall clock at the start of the machine in milliseconds; added to `at_ns` it gives the time of an entry. |
+| `started` | `process`, `pid`, `start_ns`, `by`, and `by_pid`, `by_supervisor` | a process started. `process` is its number in this record, 1 for the first seen. `by` is the number of the process that started it, or null when that process is not in the record; `by_pid` then names its process ID, and `by_supervisor` is true when it is the supervisor of the attempt. |
+| `seen` | `process`, `pid`, `start_ns` | a process whose start was not reported; nothing is known about who started it |
+| `runs` | `process`, `name` | the process executes a program; `name` is the command name the kernel keeps, at most 15 bytes |
+| `ended` | `process`, and `exit` or `signal`, `core` | the process ended with that exit status or by that signal; `core` is true when it left a core dump |
+| `gap` | `lost` | the kernel could not send that many reports; processes and ends can be missing around this entry |
+| `full` | | the record reached its size limit; later processes are not recorded |
+
+It is never part of a subscription.
 
 ### output
 

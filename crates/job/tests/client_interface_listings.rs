@@ -1257,6 +1257,98 @@ fn listings_processes_of_a_job_with_children_and_of_one_that_ended() {
     client.refused("processes", json!({}));
 }
 
+#[test]
+fn listings_history_gives_the_process_record_in_pieces_from_a_position() {
+    let daemon = Daemon::start("history");
+    let (mut client, greeting) = Client::greet(&daemon);
+    assert!(
+        greeting["hello"]["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("history"))
+    );
+    let id = client.submit(&daemon, &[], &["true"]);
+    client.until(id, &ENDED);
+    assert_eq!(
+        client.ok("history", json!({"id": id})),
+        json!({"missing": "history"})
+    );
+    let file = daemon
+        .state
+        .join("jobs")
+        .join(id.to_string())
+        .join("processes.jsonl");
+    let whole = "{\"kind\":\"record\",\"seq\":0}\n{\"kind\":\"started\",\"process\":1,\"seq\":1}\n";
+    std::fs::write(&file, format!("{whole}{{\"kind\":\"en")).unwrap();
+    let first = client.ok("history", json!({"id": id}));
+    assert_eq!(first["attempt"], 1);
+    assert_eq!(first["active"], false);
+    assert_eq!(first["position"], whole.len());
+    assert_eq!(first["more"], true);
+    assert_eq!(
+        first["entries"],
+        json!([{"kind": "record", "seq": 0}, {"kind": "started", "process": 1, "seq": 1}])
+    );
+    let waiting = client.ok(
+        "history",
+        json!({"id": id, "attempt": 1, "position": whole.len()}),
+    );
+    assert_eq!(waiting["entries"], json!([]));
+    assert_eq!(waiting["position"], whole.len());
+    assert_eq!(waiting["more"], false);
+    let rest = "{\"kind\":\"ended\",\"process\":1,\"seq\":2}\n";
+    std::fs::write(&file, format!("{whole}{rest}")).unwrap();
+    let last = client.ok(
+        "history",
+        json!({"id": id, "attempt": 1, "position": whole.len()}),
+    );
+    assert_eq!(
+        last["entries"],
+        json!([{"kind": "ended", "process": 1, "seq": 2}])
+    );
+    assert_eq!(last["position"], whole.len() + rest.len());
+    assert_eq!(last["more"], false);
+    client.refused("history", json!({"id": id, "attempt": 1, "position": 3}));
+    client.refused(
+        "history",
+        json!({"id": id, "attempt": 1, "position": 100_000}),
+    );
+    client.refused("history", json!({"id": id, "position": whole.len()}));
+    client.refused("history", json!({}));
+    assert_eq!(
+        client.ok("history", json!({"id": id, "attempt": 2})),
+        json!({"missing": "history"})
+    );
+    assert_eq!(
+        client.ok("history", json!({"id": 4242})),
+        json!({"missing": "job"})
+    );
+
+    let line = format!("{{\"kind\":\"runs\",\"name\":\"{}\"}}\n", "x".repeat(100));
+    let lines = 5 * 1_048_576 / line.len();
+    std::fs::write(&file, line.repeat(lines)).unwrap();
+    let mut position = 0;
+    let mut read = 0;
+    let mut answers = 0;
+    loop {
+        let answer = client.ok(
+            "history",
+            json!({"id": id, "attempt": 1, "position": position}),
+        );
+        read += answer["entries"].as_array().unwrap().len();
+        position = answer["position"].as_u64().unwrap();
+        answers += 1;
+        if answer["more"] == false {
+            break;
+        }
+    }
+    assert_eq!(read, lines);
+    assert_eq!(answers, 2);
+
+    std::fs::write(&file, format!("{}\n{line}", "x".repeat(4_194_304))).unwrap();
+    client.refused("history", json!({"id": id}));
+}
+
 fn ending(lines: &[Value]) -> &Value {
     &lines.last().unwrap()["end"]
 }

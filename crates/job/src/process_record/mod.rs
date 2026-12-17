@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -119,6 +119,70 @@ pub fn answer(store: &Store, id: u64, attempt: Option<u64>) -> crate::model::Res
             .filter_map(|line| serde_json::from_str(line).ok())
             .collect(),
     }
+}
+
+pub struct Piece {
+    pub attempt: u64,
+    pub entries: Vec<Value>,
+    pub position: u64,
+    pub more: bool,
+}
+
+pub enum Absent {
+    Job,
+    Record,
+    Position,
+    Damaged,
+}
+
+pub fn piece(
+    store: &Store,
+    id: u64,
+    attempt: Option<u64>,
+    position: u64,
+    most: u64,
+) -> Result<Piece, Absent> {
+    let current = current(store, id).ok_or(Absent::Job)?;
+    let attempt = attempt.unwrap_or(current);
+    let path = place(store, id, attempt, Some(current))
+        .ok_or(Absent::Record)?
+        .join(entries::FILE);
+    let mut file = regular(&path, false).map_err(|_| Absent::Record)?;
+    let length = file.metadata().map_err(|_| Absent::Record)?.len();
+    if position > length {
+        return Err(Absent::Position);
+    }
+    if position > 0 {
+        let mut before = [0u8; 1];
+        file.seek(SeekFrom::Start(position - 1))
+            .and_then(|_| file.read_exact(&mut before))
+            .map_err(|_| Absent::Record)?;
+        if before[0] != b'\n' {
+            return Err(Absent::Position);
+        }
+    }
+    let mut bytes = Vec::new();
+    file.take(most)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Absent::Record)?;
+    let whole = bytes
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map_or(0, |last| last + 1);
+    if whole == 0 && bytes.len() as u64 == most {
+        return Err(Absent::Damaged);
+    }
+    let entries = bytes[..whole]
+        .split(|byte| *byte == b'\n')
+        .filter_map(|line| serde_json::from_slice(line).ok())
+        .collect();
+    let position = position + whole as u64;
+    Ok(Piece {
+        attempt,
+        entries,
+        position,
+        more: whole > 0 && position < length,
+    })
 }
 
 impl Recorder {

@@ -293,7 +293,7 @@ fn contract_top_level_help_fits_one_screen() {
         let lines: Vec<&str> = text.lines().collect();
         assert!(lines.len() <= 24, "{} lines", lines.len());
         assert!(lines.iter().all(|line| line.chars().count() <= 80));
-        assert_eq!(lines[0], "job - execute and schedule jobs");
+        assert_eq!(lines[0], "job - a process and workload manager for Linux");
         assert_eq!(
             lines[2],
             "Usage: job AREA {NAME} ACTION {KEYWORD VALUE ...} {-- PROGRAM ...}"
@@ -318,7 +318,7 @@ fn contract_help_is_translated_and_complete() {
         .output()
         .unwrap();
     let text = out(&german);
-    assert!(text.starts_with("job - Jobs ausführen und einplanen\n"));
+    assert!(text.starts_with("job - ein Prozess- und Workload-Manager für Linux\n"));
     assert!(text.contains("Aufruf: job AREA"));
     let run = plain(&["run", "--help"])
         .env("LC_ALL", "de_DE.UTF-8")

@@ -10,6 +10,8 @@ A process is identified by its PID together with its kernel start time, so a PID
 
 On a host where `job-proctrace` was not run for the service's tree nothing is recorded. The service looks for the reports again every five seconds, also after `job-proctrace` was detached and attached again. Every five seconds it also forgets the processes of an attempt that no longer runs and sent no report since; such a process stays without an end in the record.
 
+`piece` gives the entries of an attempt from a byte position, at most a given number of bytes and only whole lines, with the position to go on from; it accepts a position only where a line begins. The client interface's `history` answers with it.
+
 ## How to test
 
 Run tools/check through job. The unit tests of `entries` cover the entries a sequence of reports gives: a starter that ended before its child, a process whose start was not reported, a PID used again, a record read again after a restart, lines that could not be written, and a full record. Reading the kernel's reports needs `job-proctrace attach` as root and is run in a test virtual machine.
