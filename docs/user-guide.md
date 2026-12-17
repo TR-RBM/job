@@ -41,6 +41,8 @@ job submit --after-any "$built" -- ./notify
 
 `--after ID` starts a Job only once the named Jobs succeeded; if one ends otherwise, or its record is removed first, the waiting Job ends as `failed` without starting and says why. `--after-any ID` waits for the named Jobs to end, however they ended. Both take several numbers separated by commas and may be repeated; `job explain` shows `waiting for Job N to end` meanwhile.
 
+`--after-started ID` starts a Job only once the named Jobs run, for a program that needs another one beside it. It goes on waiting while one of them waits to be started again, and ends as `failed` without starting when one of them has ended for good. Once it runs, it is independent of them.
+
 ### One Job at a time on a disk
 
 ```sh
@@ -175,7 +177,7 @@ A Job whose execution state is unknown is `lost`. job never reruns lost work, be
 
 `--bound-to ID` cancels the Job when Job ID ends. Inside a login session `$JOB_ID` is the session's number, so `job --system submit --bound-to "$JOB_ID" -- pipewire` starts a user service that ends with the session.
 
-`job session start` submits every service declared in `~/.config/job/session/*.toml` (`run = ["/usr/bin/pipewire"]`, optionally `memory`, `cores` and `restart = "always"` or `"on-failure"`) bound to the login session in `$JOB_ID`, so they end at logout.
+`job session start` submits every service declared in `~/.config/job/session/*.toml` (`run = ["/usr/bin/pipewire"]`, optionally `memory`, `cores`, `restart = "always"` or `"on-failure"`, and `requires = ["NAME"]` to start it only once another of these services runs) bound to the login session in `$JOB_ID`, so they end at logout.
 
 `--deadline +2h` or `--deadline 2026-10-14T06:00:00Z` (UTC) stops a Job at that time however long it waited, and a Job still waiting then ends without starting; `--time` instead limits how long it runs once started. Where Jobs are ranked by priority, a deadline also orders Jobs of the same rank: the earlier one starts first.
 

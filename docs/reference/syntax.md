@@ -55,6 +55,7 @@ execute a command and wait for it.
 | `--restart always\|on-failure` | start it again whenever it ends, or whenever it fails, after a growing delay; not when it is cancelled |
 | `--after ID[,ID...]` | start only after these Jobs succeeded; if one fails, this one fails without starting |
 | `--after-any ID[,ID...]` | start only after these Jobs ended, however they ended |
+| `--after-started ID[,ID...]` | start only once these Jobs run; if one has ended for good, this one fails without starting |
 | `--as dynamic\|NAME` | run under a uid of its own that owns none of your files, or as the account NAME (root and wheel, system service) |
 | `--image IMAGE` | run inside an image's root file system; what it changes is kept apart |
 | `--fs HOST:INSIDE[:ro\|rw]` | with --image: show a host path at INSIDE, read-only unless :rw |
@@ -142,6 +143,7 @@ submit a command and print the Job ID.
 | `--restart always\|on-failure` | start it again whenever it ends, or whenever it fails, after a growing delay; not when it is cancelled |
 | `--after ID[,ID...]` | start only after these Jobs succeeded; if one fails, this one fails without starting |
 | `--after-any ID[,ID...]` | start only after these Jobs ended, however they ended |
+| `--after-started ID[,ID...]` | start only once these Jobs run; if one has ended for good, this one fails without starting |
 | `--as dynamic\|NAME` | run under a uid of its own that owns none of your files, or as the account NAME (root and wheel, system service) |
 | `--image IMAGE` | run inside an image's root file system; what it changes is kept apart |
 | `--fs HOST:INSIDE[:ro\|rw]` | with --image: show a host path at INSIDE, read-only unless :rw |
@@ -226,6 +228,7 @@ create held work without starting it.
 | `--restart always\|on-failure` | start it again whenever it ends, or whenever it fails, after a growing delay; not when it is cancelled |
 | `--after ID[,ID...]` | start only after these Jobs succeeded; if one fails, this one fails without starting |
 | `--after-any ID[,ID...]` | start only after these Jobs ended, however they ended |
+| `--after-started ID[,ID...]` | start only once these Jobs run; if one has ended for good, this one fails without starting |
 | `--as dynamic\|NAME` | run under a uid of its own that owns none of your files, or as the account NAME (root and wheel, system service) |
 | `--image IMAGE` | run inside an image's root file system; what it changes is kept apart |
 | `--fs HOST:INSIDE[:ro\|rw]` | with --image: show a host path at INSIDE, read-only unless :rw |
@@ -310,6 +313,7 @@ replace the command and environment of held or queued work.
 | `--restart always\|on-failure` | start it again whenever it ends, or whenever it fails, after a growing delay; not when it is cancelled |
 | `--after ID[,ID...]` | start only after these Jobs succeeded; if one fails, this one fails without starting |
 | `--after-any ID[,ID...]` | start only after these Jobs ended, however they ended |
+| `--after-started ID[,ID...]` | start only once these Jobs run; if one has ended for good, this one fails without starting |
 | `--as dynamic\|NAME` | run under a uid of its own that owns none of your files, or as the account NAME (root and wheel, system service) |
 | `--image IMAGE` | run inside an image's root file system; what it changes is kept apart |
 | `--fs HOST:INSIDE[:ro\|rw]` | with --image: show a host path at INSIDE, read-only unless :rw |

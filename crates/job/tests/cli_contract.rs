@@ -4477,3 +4477,36 @@ fn a_job_that_restarts_is_started_again_after_it_ended_until_it_ends_too_often()
     std::thread::sleep(Duration::from_secs(3));
     assert_eq!(attempts(&stopped), 1);
 }
+
+#[test]
+fn a_job_after_started_waits_until_the_other_runs_and_fails_when_that_one_has_ended() {
+    let daemon = Daemon::start("after-started");
+    let first = daemon.ok(&["create", "--", "sleep", "60"]);
+    let first = first.trim().to_owned();
+    let second = daemon.ok(&["submit", "--after-started", &first, "--", "true"]);
+    let second = second.trim().to_owned();
+    std::thread::sleep(Duration::from_secs(2));
+    let waiting = daemon.job(&["status", &second]);
+    let text = format!("{}{}", out(&waiting), err(&waiting));
+    assert!(
+        text.contains(&format!("waiting for Job {first} to run")),
+        "{text}"
+    );
+    daemon.ok(&["release", &first]);
+    let waited = daemon.job(&["wait", &second, "--timeout", "60s"]);
+    assert_eq!(waited.status.code(), Some(0), "{}", err(&waited));
+    daemon.ok(&["cancel", &first]);
+    let third = daemon.ok(&["submit", "--after-started", &first, "--", "true"]);
+    let third = third.trim().to_owned();
+    let waited = daemon.job(&["wait", &third, "--timeout", "60s"]);
+    assert_ne!(waited.status.code(), Some(0));
+    let status = daemon.job(&["status", &third]);
+    let text = format!("{}{}", out(&status), err(&status));
+    assert!(text.contains("--after-started"), "{text}");
+    let refused = daemon.job(&["submit", "--after-started", "x", "--", "true"]);
+    assert!(
+        err(&refused).contains("--after-started takes"),
+        "{}",
+        err(&refused)
+    );
+}

@@ -415,6 +415,10 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
                 .declared
                 .after
                 .extend(model::dependencies(value, true)?),
+            "--after-started" => options
+                .declared
+                .after
+                .extend(model::started_dependencies(value)?),
             "--as" if value == "dynamic" => {
                 options.declared.run_as = Some(isolation::subordinate::parse(value)?);
             }

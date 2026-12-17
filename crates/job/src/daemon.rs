@@ -1964,7 +1964,12 @@ impl Daemon {
 
     fn dependency_wait(&self, job: &Job) -> Option<String> {
         job.spec.declared.after.iter().find_map(|dependency| {
-            let other = self.jobs.get(&dependency.id)?;
+            let other = self.jobs.get(&dependency.id).cloned();
+            let other = other.or_else(|| self.load(dependency.id))?;
+            if dependency.started {
+                return (!matches!(other.state, State::Running | State::Suspended))
+                    .then(|| format!("waiting for Job {} to run", dependency.id));
+            }
             (!other.state.terminal()).then(|| format!("waiting for Job {} to end", dependency.id))
         })
     }
@@ -1989,6 +1994,15 @@ impl Daemon {
                     "Job {} it waits for was removed before this one started",
                     dependency.id
                 )),
+                Some(other) if dependency.started => (other.state.terminal()
+                    && self.restarts.waits(other.id).is_none())
+                .then(|| {
+                    format!(
+                        "Job {} it waits for ended {}; --after-started starts it only while that one runs",
+                        dependency.id,
+                        crate::clientif::spell::state(&other)
+                    )
+                }),
                 Some(other) if !dependency.any && other.state.terminal() && !other.succeeded() => {
                     Some(format!(
                         "Job {} it waits for ended {}; --after starts it only after a success",

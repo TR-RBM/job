@@ -137,6 +137,8 @@ impl Again {
 pub struct Dependency {
     pub id: u64,
     pub any: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub started: bool,
 }
 
 pub fn dependencies(text: &str, any: bool) -> Result<Vec<Dependency>, String> {
@@ -146,10 +148,25 @@ pub fn dependencies(text: &str, any: bool) -> Result<Vec<Dependency>, String> {
                 .parse::<u64>()
                 .ok()
                 .filter(|id| *id > 0)
-                .map(|id| Dependency { id, any })
+                .map(|id| Dependency {
+                    id,
+                    any,
+                    started: false,
+                })
                 .ok_or_else(|| format!("--after takes Job numbers separated by commas, not {text}"))
         })
         .collect()
+}
+
+pub fn started_dependencies(text: &str) -> Result<Vec<Dependency>, String> {
+    Ok(dependencies(text, false)
+        .map_err(|_| format!("--after-started takes Job numbers separated by commas, not {text}"))?
+        .into_iter()
+        .map(|dependency| Dependency {
+            started: true,
+            ..dependency
+        })
+        .collect())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

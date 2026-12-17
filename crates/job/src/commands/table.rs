@@ -427,6 +427,12 @@ const PLACE: Group = group(
             Value::Free,
             "start only after these Jobs ended, however they ended",
         ),
+        many(
+            "--after-started",
+            "ID[,ID...]",
+            Value::Free,
+            "start only once these Jobs run; if one has ended for good, this one fails without starting",
+        ),
         one(
             "--as",
             "dynamic|NAME",
