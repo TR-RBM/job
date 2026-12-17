@@ -3934,8 +3934,12 @@ fn fair_share_balances_weighted_service_under_a_bounded_continuous_backlog() {
             .parse::<u128>()
             .unwrap();
         let mut largest_charge = 0;
+        let dump = records::dumped(&daemon.state);
         for id in &ids {
-            let record: serde_json::Value = records::record(&daemon.state, id);
+            let record: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(dump.join("jobs").join(id).join("job.json")).unwrap(),
+            )
+            .unwrap();
             if let (Some(start), Some(end)) = (
                 record["started_ms"].as_u64(),
                 record["finished_ms"].as_u64(),
@@ -3943,6 +3947,7 @@ fn fair_share_balances_weighted_service_under_a_bounded_continuous_backlog() {
                 largest_charge = largest_charge.max(end.saturating_sub(start) as u128 * 200);
             }
         }
+        let _ = std::fs::remove_dir_all(&dump);
         (a, b, largest_charge)
     };
     let checkpoint = || {
