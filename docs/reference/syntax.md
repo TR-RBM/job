@@ -52,6 +52,7 @@ execute a command and wait for it.
 | `--deadline +DURATION\|TIME` | stop it at this time, such as +2h or 2026-10-14T03:00:00Z, and do not start it after |
 | `--bound-to ID` | cancel it when that Job ends, such as the login session in $JOB_ID |
 | `--retries N` | start it again, up to N more times, when an attempt fails; not when it is cancelled |
+| `--restart always\|on-failure` | start it again whenever it ends, or whenever it fails, after a growing delay; not when it is cancelled |
 | `--after ID[,ID...]` | start only after these Jobs succeeded; if one fails, this one fails without starting |
 | `--after-any ID[,ID...]` | start only after these Jobs ended, however they ended |
 | `--as dynamic\|NAME` | run under a uid of its own that owns none of your files, or as the account NAME (root and wheel, system service) |
@@ -138,6 +139,7 @@ submit a command and print the Job ID.
 | `--deadline +DURATION\|TIME` | stop it at this time, such as +2h or 2026-10-14T03:00:00Z, and do not start it after |
 | `--bound-to ID` | cancel it when that Job ends, such as the login session in $JOB_ID |
 | `--retries N` | start it again, up to N more times, when an attempt fails; not when it is cancelled |
+| `--restart always\|on-failure` | start it again whenever it ends, or whenever it fails, after a growing delay; not when it is cancelled |
 | `--after ID[,ID...]` | start only after these Jobs succeeded; if one fails, this one fails without starting |
 | `--after-any ID[,ID...]` | start only after these Jobs ended, however they ended |
 | `--as dynamic\|NAME` | run under a uid of its own that owns none of your files, or as the account NAME (root and wheel, system service) |
@@ -221,6 +223,7 @@ create held work without starting it.
 | `--deadline +DURATION\|TIME` | stop it at this time, such as +2h or 2026-10-14T03:00:00Z, and do not start it after |
 | `--bound-to ID` | cancel it when that Job ends, such as the login session in $JOB_ID |
 | `--retries N` | start it again, up to N more times, when an attempt fails; not when it is cancelled |
+| `--restart always\|on-failure` | start it again whenever it ends, or whenever it fails, after a growing delay; not when it is cancelled |
 | `--after ID[,ID...]` | start only after these Jobs succeeded; if one fails, this one fails without starting |
 | `--after-any ID[,ID...]` | start only after these Jobs ended, however they ended |
 | `--as dynamic\|NAME` | run under a uid of its own that owns none of your files, or as the account NAME (root and wheel, system service) |
@@ -304,6 +307,7 @@ replace the command and environment of held or queued work.
 | `--deadline +DURATION\|TIME` | stop it at this time, such as +2h or 2026-10-14T03:00:00Z, and do not start it after |
 | `--bound-to ID` | cancel it when that Job ends, such as the login session in $JOB_ID |
 | `--retries N` | start it again, up to N more times, when an attempt fails; not when it is cancelled |
+| `--restart always\|on-failure` | start it again whenever it ends, or whenever it fails, after a growing delay; not when it is cancelled |
 | `--after ID[,ID...]` | start only after these Jobs succeeded; if one fails, this one fails without starting |
 | `--after-any ID[,ID...]` | start only after these Jobs ended, however they ended |
 | `--as dynamic\|NAME` | run under a uid of its own that owns none of your files, or as the account NAME (root and wheel, system service) |

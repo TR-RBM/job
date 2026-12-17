@@ -4413,3 +4413,67 @@ fn contract_an_asking_route_needs_force_without_a_terminal() {
     daemon.ok(&["queue", "spare", "delete", "force"]);
     assert!(!daemon.ok(&["queue"]).contains("spare"));
 }
+
+#[test]
+fn a_job_that_restarts_is_started_again_after_it_ended_until_it_ends_too_often() {
+    let daemon = Daemon::start("restart");
+    let attempts = |id: &str| -> usize {
+        json(&daemon.ok(&["attempts", id, "--json"]))["attempts"]
+            .as_array()
+            .map(Vec::len)
+            .unwrap_or_default()
+    };
+    let ended = |id: &str| {
+        let text = out(&daemon.job(&["status", id, "--json"]));
+        text.contains("\"Succeeded\"") || text.contains("\"Failed\"")
+    };
+    let always = daemon.ok(&["submit", "--restart", "always", "--", "true"]);
+    let always = always.trim().to_owned();
+    let failing = daemon.ok(&["submit", "--restart", "on-failure", "--", "true"]);
+    let failing = failing.trim().to_owned();
+    let session = daemon.ok(&["submit", "--", "sleep", "2"]);
+    let session = session.trim().to_owned();
+    let bound = daemon.ok(&[
+        "submit",
+        "--bound-to",
+        &session,
+        "--restart",
+        "always",
+        "--",
+        "sleep",
+        "60",
+    ]);
+    let bound = bound.trim().to_owned();
+    let refused = daemon.job(&["submit", "--restart", "sometimes", "--", "true"]);
+    assert_ne!(refused.status.code(), Some(0));
+    assert!(
+        err(&refused).contains("always or on-failure"),
+        "{}",
+        err(&refused)
+    );
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(90);
+    while !(attempts(&always) == 5 && ended(&always)) {
+        assert!(Instant::now() < deadline, "{} attempts", attempts(&always));
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        started.elapsed() >= Duration::from_secs(14),
+        "five attempts after {:?}: the delays are 1, 2, 4 and 8 s",
+        started.elapsed()
+    );
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(attempts(&always), 5);
+    assert_eq!(attempts(&failing), 1);
+    assert_eq!(attempts(&bound), 1);
+    let stopped = daemon.ok(&["submit", "--restart", "always", "--", "true"]);
+    let stopped = stopped.trim().to_owned();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !ended(&stopped) {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    daemon.ok(&["cancel", &stopped]);
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(attempts(&stopped), 1);
+}

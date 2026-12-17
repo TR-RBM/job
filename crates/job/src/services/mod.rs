@@ -21,12 +21,13 @@ pub fn message(text: &str) -> String {
     text.to_owned()
 }
 pub const LABEL: &str = "service";
+pub const CLEANUP_LABEL: &str = "service-cleanup";
 
-const FIRST_DELAY_MS: u64 = 1000;
-const LAST_DELAY_MS: u64 = 60_000;
-const STEADY_MS: u64 = 10_000;
-const LIMIT_STARTS: usize = 5;
-const LIMIT_WINDOW_MS: u64 = 60_000;
+pub(crate) const FIRST_DELAY_MS: u64 = 1000;
+pub(crate) const LAST_DELAY_MS: u64 = 60_000;
+pub(crate) const STEADY_MS: u64 = 10_000;
+pub(crate) const LIMIT_STARTS: usize = 5;
+pub(crate) const LIMIT_WINDOW_MS: u64 = 60_000;
 const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -51,6 +52,8 @@ pub struct File {
     pub run: Vec<String>,
     #[serde(default)]
     pub kind: Kind,
+    #[serde(default)]
+    pub cleanup: Vec<String>,
     #[serde(default)]
     pub user: Option<String>,
     #[serde(default)]
@@ -97,6 +100,27 @@ pub struct File {
     pub seccomp_deny: Vec<String>,
     #[serde(default)]
     pub seccomp_allow: Vec<String>,
+    #[serde(default)]
+    pub rlimit: Vec<String>,
+}
+
+fn rlimits(lines: &[String]) -> Result<crate::process_policy::Controls, String> {
+    let mut fields = serde_json::Map::new();
+    for line in lines {
+        let (key, value) = crate::process_policy::parse_option("rlimit", line)
+            .unwrap_or_else(|| Err("not a resource limit".to_owned()))
+            .map_err(|message| format!("rlimit: {line}: {message}"))?;
+        if fields.insert(key, value).is_some() {
+            return Err(format!("rlimit: {line}: the resource is named twice"));
+        }
+    }
+    let controls: crate::process_policy::Controls =
+        serde_json::from_value(serde_json::Value::Object(fields))
+            .map_err(|error| format!("rlimit: {error}"))?;
+    controls
+        .validate()
+        .map_err(|message| format!("rlimit: {message}"))?;
+    Ok(controls)
 }
 
 pub const SECCOMP_BASELINE: &[&str] = &[
@@ -179,6 +203,7 @@ pub struct Declaration {
     pub ready: Option<PathBuf>,
     pub may_act: Vec<domain::Grant>,
     pub security: crate::security::Controls,
+    pub process: crate::process_policy::Controls,
 }
 
 pub fn guard_of(status: &str, account: impl Fn(u32) -> String) -> Vec<String> {
@@ -268,6 +293,11 @@ pub fn declare(text: &str, root: &Path) -> Result<Declaration, String> {
     if !program.starts_with('/') {
         return Err(format!("run: {program} is not an absolute path"));
     }
+    if let Some(program) = file.cleanup.first()
+        && !program.starts_with('/')
+    {
+        return Err(format!("cleanup: {program} is not an absolute path"));
+    }
     for path in &file.wait_for {
         if !path.is_absolute() {
             return Err(format!(
@@ -343,7 +373,9 @@ pub fn declare(text: &str, root: &Path) -> Result<Declaration, String> {
     let may_act = domain::granted(&file.may_act)?;
     let unprivileged = dynamic || identity.as_ref().is_some_and(|identity| identity.uid != 0);
     let security = guard(unprivileged, &file.seccomp_deny, &file.seccomp_allow)?;
+    let process = rlimits(&file.rlimit)?;
     Ok(Declaration {
+        process,
         file,
         restart,
         identity,
@@ -363,6 +395,7 @@ pub enum Phase {
     Starting,
     Running,
     Done,
+    Stopping,
     Stopped,
     Failed(String),
     Limited,
@@ -377,6 +410,7 @@ impl Phase {
             Phase::Starting => "starting",
             Phase::Running => "running",
             Phase::Done => "done",
+            Phase::Stopping => "stopping",
             Phase::Stopped => "stopped",
             Phase::Failed(_) => "failed",
             Phase::Limited => "start-limit",
@@ -406,6 +440,9 @@ pub struct Entry {
     pub again: bool,
     pub upstream: Option<String>,
     pub exempt: bool,
+    pub started: bool,
+    pub cleanup_due: bool,
+    pub cleanup_job: Option<u64>,
 }
 
 impl Entry {
@@ -430,7 +467,16 @@ impl Entry {
             again: false,
             upstream: None,
             exempt: false,
+            started: false,
+            cleanup_due: false,
+            cleanup_job: None,
         }
+    }
+
+    fn cleans_up(&self) -> bool {
+        self.declaration
+            .as_ref()
+            .is_ok_and(|declaration| !declaration.file.cleanup.is_empty())
     }
 
     fn ready(&self) -> bool {
@@ -597,6 +643,7 @@ impl Manager {
                 entry.phase = if job.state == State::Queued {
                     Phase::Starting
                 } else {
+                    entry.started = true;
                     Phase::Running
                 };
                 entry.since_ms = job.started_ms.unwrap_or(now);
@@ -634,6 +681,9 @@ impl Manager {
         let mut starts = Vec::new();
         for (name, entry) in &mut self.entries {
             if !entry.wanted || entry.job.is_some() || entry.next_ms > now {
+                continue;
+            }
+            if entry.cleanup_due || entry.cleanup_job.is_some() {
                 continue;
             }
             if !matches!(entry.phase, Phase::Waiting(_)) {
@@ -726,6 +776,7 @@ impl Manager {
                 .and_then(|declaration| declaration.ready.as_ref())
                 .is_none_or(|path| path.exists());
             if entry.phase == Phase::Starting && job.state.active() && said_ready {
+                entry.started = true;
                 entry.phase = Phase::Running;
                 entry.since_ms = job.started_ms.unwrap_or(entry.since_ms);
             }
@@ -733,6 +784,9 @@ impl Manager {
     }
 
     pub fn ended(&mut self, job: &Job, now: u64) -> Option<String> {
+        if self.cleanup_ended(job.id, job.succeeded(), &ending_of(job), now) {
+            return None;
+        }
         let name = self
             .entries
             .iter()
@@ -745,6 +799,68 @@ impl Manager {
             .is_some_and(|declaration| declaration.file.kind == Kind::Longrun);
         self.ended_entry(&name, job, now);
         longrun.then_some(name)
+    }
+
+    pub fn cleanups(&mut self) -> Vec<Start> {
+        let mut found = Vec::new();
+        for (name, entry) in &mut self.entries {
+            if !entry.cleanup_due || entry.job.is_some() || entry.cleanup_job.is_some() {
+                continue;
+            }
+            entry.cleanup_due = false;
+            if let Ok(declaration) = &entry.declaration {
+                found.push(Start {
+                    name: name.clone(),
+                    spec: cleanup_spec_of(name, declaration),
+                    env: env_of(declaration),
+                });
+            }
+        }
+        found
+    }
+
+    pub fn cleanup_submitted(&mut self, name: &str, result: Result<u64, String>, now: u64) {
+        let Some(entry) = self.entries.get_mut(name) else {
+            return;
+        };
+        match result {
+            Ok(id) => entry.cleanup_job = Some(id),
+            Err(error) => {
+                entry.last_end = Some(format!("cleanup not submitted: {error}"));
+                entry.since_ms = now;
+                if entry.phase == Phase::Stopping {
+                    entry.phase = Phase::Stopped;
+                }
+            }
+        }
+    }
+
+    pub fn cleanup_ended(&mut self, id: u64, succeeded: bool, words: &str, now: u64) -> bool {
+        let Some(entry) = self
+            .entries
+            .values_mut()
+            .find(|entry| entry.cleanup_job == Some(id))
+        else {
+            return false;
+        };
+        entry.cleanup_job = None;
+        if !succeeded {
+            entry.last_end = Some(format!("cleanup Job {id}: {words}"));
+        }
+        if entry.phase == Phase::Stopping {
+            entry.phase = Phase::Stopped;
+            entry.since_ms = now;
+        }
+        true
+    }
+
+    pub fn end_all(&mut self) {
+        for entry in self.entries.values_mut() {
+            entry.wanted = false;
+            if entry.phase == Phase::Done && entry.cleans_up() {
+                entry.cleanup_due = true;
+            }
+        }
     }
 
     pub fn dependents_to_restart(&mut self, name: &str) -> Vec<u64> {
@@ -779,6 +895,11 @@ impl Manager {
         let Ok(declaration) = &entry.declaration else {
             return;
         };
+        let started = std::mem::take(&mut entry.started);
+        let undone = declaration.file.kind == Kind::Oneshot && succeeded;
+        if started && !undone && !declaration.file.cleanup.is_empty() {
+            entry.cleanup_due = true;
+        }
         if entry.again {
             entry.again = false;
             entry.wanted = true;
@@ -794,7 +915,11 @@ impl Manager {
             return;
         }
         if !entry.wanted {
-            entry.phase = Phase::Stopped;
+            entry.phase = if entry.cleanup_due {
+                Phase::Stopping
+            } else {
+                Phase::Stopped
+            };
             return;
         }
         let again = match declaration.restart {
@@ -850,6 +975,11 @@ impl Manager {
         entry.since_ms = now;
         match entry.job {
             Some(id) => Ok((format!("{name} is stopped (Job {id})"), Some(id))),
+            None if entry.phase == Phase::Done && entry.cleans_up() => {
+                entry.cleanup_due = true;
+                entry.phase = Phase::Stopping;
+                Ok((format!("{name} is stopping: its cleanup runs"), None))
+            }
             None => {
                 if !matches!(entry.phase, Phase::Invalid(_) | Phase::Disabled) {
                     entry.phase = Phase::Stopped;
@@ -1094,7 +1224,7 @@ fn carry_over(entries: &mut BTreeMap<String, Entry>, earlier: &str) {
         let detail = fields.get(5).copied().unwrap_or_default().to_owned();
         let kept = match *phase {
             "done" => Some((Phase::Done, true)),
-            "stopped" => Some((Phase::Stopped, false)),
+            "stopped" | "stopping" => Some((Phase::Stopped, false)),
             "failed" => Some((Phase::Failed(detail.clone()), false)),
             "start-limit" => Some((Phase::Limited, false)),
             _ => None,
@@ -1184,10 +1314,30 @@ fn spec_of(name: &str, declaration: &Declaration) -> Spec {
             verifies_passwords: file.verifies_passwords,
             may_act: declaration.may_act.clone(),
             security: declaration.security.clone(),
+            process: declaration.process.clone(),
             ..Declared::default()
         },
         queue: Some(QUEUE.to_owned()),
     }
+}
+
+fn cleanup_spec_of(name: &str, declaration: &Declaration) -> Spec {
+    let mut spec = spec_of(name, declaration);
+    spec.argv = declaration.file.cleanup.clone();
+    spec.session = format!("service:{name}:cleanup");
+    spec.declared.labels.remove(LABEL);
+    spec.declared
+        .labels
+        .insert(CLEANUP_LABEL.to_owned(), name.to_owned());
+    spec.declared.console = None;
+    spec.declared.state_directory = None;
+    spec.declared.runtime_directory = None;
+    spec.declared.listen = Vec::new();
+    spec.declared.domain = None;
+    spec.declared.ready = None;
+    spec.declared.verifies_passwords = false;
+    spec.declared.may_act = Vec::new();
+    spec
 }
 
 fn env_of(declaration: &Declaration) -> Env {
@@ -1546,6 +1696,49 @@ mod tests {
     }
 
     #[test]
+    fn the_spec_carries_the_resource_limits_of_the_processes() {
+        let declaration = declare(
+            "run = [\"/usr/bin/dockerd\"]\nrlimit = [\"nofile=1048576\", \"nproc=4096:unlimited\"]\n",
+            Path::new("/"),
+        );
+        let process = declaration
+            .map(|d| spec_of("docker", &d).declared.process)
+            .map(|process| serde_json::to_value(process).unwrap_or_default());
+        assert_eq!(
+            process.as_ref().map(|p| p["rlimit_nofile"].clone()),
+            Ok(serde_json::json!({"soft": 1_048_576, "hard": 1_048_576}))
+        );
+        assert_eq!(
+            process.as_ref().map(|p| p["rlimit_nproc"].clone()),
+            Ok(serde_json::json!({"soft": 4096, "hard": "unlimited"}))
+        );
+        assert_eq!(
+            process.as_ref().map(|p| p["rlimit_core"].clone()),
+            Ok(serde_json::Value::Null)
+        );
+    }
+
+    #[test]
+    fn a_resource_limit_that_cannot_be_read_makes_the_declaration_invalid() {
+        for (lines, word) in [
+            ("[\"files=10\"]", "files=10"),
+            ("[\"nofile\"]", "nofile"),
+            ("[\"nofile=many\"]", "nofile=many"),
+            ("[\"nofile=20:10\"]", "rlimit"),
+            ("[\"nofile=10\", \"nofile=20\"]", "twice"),
+        ] {
+            let declared = declare(
+                &format!("run = [\"/bin/a\"]\nrlimit = {lines}\n"),
+                Path::new("/"),
+            );
+            assert!(
+                declared.is_err_and(|error| error.starts_with("rlimit: ") && error.contains(word)),
+                "{lines}"
+            );
+        }
+    }
+
+    #[test]
     fn a_new_jobd_keeps_what_the_last_one_finished_or_stopped() {
         let mut entries = BTreeMap::new();
         for name in ["network", "sshd", "scan"] {
@@ -1571,6 +1764,101 @@ mod tests {
             entries
                 .get("scan")
                 .is_some_and(|e| !e.wanted && e.phase == Phase::Stopped)
+        );
+    }
+
+    #[test]
+    fn a_stopped_oneshot_runs_its_cleanup_and_is_stopped_when_that_ended() {
+        let mut services = manager(&[(
+            "tunnel",
+            "run = [\"/usr/bin/wg-quick\", \"up\", \"wg0\"]\nkind = \"oneshot\"\ncleanup = [\"/usr/bin/wg-quick\", \"down\", \"wg0\"]\n",
+        )]);
+        assert_eq!(names(&services.due(0)), vec!["tunnel"]);
+        if let Some(entry) = services.entries.get_mut("tunnel") {
+            entry.phase = Phase::Done;
+            entry.job = None;
+        }
+        assert!(services.cleanups().is_empty());
+        let stopped = services.stop("tunnel", 1);
+        assert!(matches!(&stopped, Ok((line, None)) if line.contains("cleanup")));
+        assert_eq!(
+            services.entries.get("tunnel").map(|e| e.phase.clone()),
+            Some(Phase::Stopping)
+        );
+        let cleanups = services.cleanups();
+        assert_eq!(names(&cleanups), vec!["tunnel"]);
+        assert_eq!(
+            cleanups.first().map(|start| start.spec.argv.clone()),
+            Some(vec![
+                "/usr/bin/wg-quick".to_owned(),
+                "down".to_owned(),
+                "wg0".to_owned()
+            ])
+        );
+        assert!(
+            cleanups
+                .first()
+                .is_some_and(|start| !start.spec.declared.labels.contains_key(LABEL))
+        );
+        assert!(services.cleanups().is_empty());
+        services.cleanup_submitted("tunnel", Ok(7), 2);
+        assert!(!services.cleanup_ended(8, true, "exit 0", 3));
+        assert!(services.cleanup_ended(7, true, "exit 0", 3));
+        assert_eq!(
+            services.entries.get("tunnel").map(|e| e.phase.clone()),
+            Some(Phase::Stopped)
+        );
+    }
+
+    #[test]
+    fn a_service_is_not_started_again_before_its_cleanup_ended() {
+        let mut services = manager(&[(
+            "daemon",
+            "run = [\"/usr/bin/daemon\"]\nrestart = \"always\"\ncleanup = [\"/usr/bin/rm\", \"-f\", \"/run/daemon.sock\"]\n",
+        )]);
+        assert_eq!(names(&services.due(0)), vec!["daemon"]);
+        if let Some(entry) = services.entries.get_mut("daemon") {
+            entry.job = None;
+            entry.cleanup_due = true;
+            entry.next_ms = 0;
+            entry.phase = Phase::Waiting("restarts".to_owned());
+        }
+        assert!(services.due(1).is_empty());
+        assert_eq!(names(&services.cleanups()), vec!["daemon"]);
+        services.cleanup_submitted("daemon", Ok(9), 1);
+        assert!(services.due(2).is_empty());
+        assert!(services.cleanup_ended(9, false, "exit 1", 3));
+        assert_eq!(names(&services.due(4)), vec!["daemon"]);
+        assert_eq!(
+            services
+                .entries
+                .get("daemon")
+                .and_then(|e| e.last_end.clone()),
+            Some("cleanup Job 9: exit 1".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_shutdown_asks_for_the_cleanup_of_every_oneshot_that_is_done() {
+        let mut services = manager(&[
+            (
+                "array",
+                "run = [\"/usr/bin/open\"]\nkind = \"oneshot\"\ncleanup = [\"/usr/bin/close\"]\n",
+            ),
+            ("plain", "run = [\"/usr/bin/once\"]\nkind = \"oneshot\"\n"),
+        ]);
+        for entry in services.entries.values_mut() {
+            entry.phase = Phase::Done;
+        }
+        services.end_all();
+        assert_eq!(names(&services.cleanups()), vec!["array"]);
+    }
+
+    #[test]
+    fn a_cleanup_names_an_absolute_program() {
+        assert!(
+            declare("run = [\"/bin/a\"]\ncleanup = [\"b\"]\n", Path::new("/"))
+                .is_err_and(|error| error.contains("cleanup"))
         );
     }
 

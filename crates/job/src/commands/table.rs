@@ -409,6 +409,12 @@ const PLACE: Group = group(
             Value::Free,
             "start it again, up to N more times, when an attempt fails; not when it is cancelled",
         ),
+        one(
+            "--restart",
+            "always|on-failure",
+            Value::Words(&[&["always", "on-failure"]]),
+            "start it again whenever it ends, or whenever it fails, after a growing delay; not when it is cancelled",
+        ),
         many(
             "--after",
             "ID[,ID...]",

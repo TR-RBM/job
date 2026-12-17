@@ -12,6 +12,8 @@ pub struct Declared {
     pub memory: Option<String>,
     #[serde(default)]
     pub cores: Option<String>,
+    #[serde(default)]
+    pub restart: Option<String>,
 }
 
 pub fn directory() -> Result<PathBuf, String> {
@@ -49,6 +51,14 @@ pub fn declared(place: &Path) -> Result<BTreeMap<String, Declared>, String> {
         if declared.run.is_empty() {
             return Err(format!("{}: run names no program", path.display()));
         }
+        if let Some(restart) = &declared.restart
+            && crate::model::Again::named(restart).is_err()
+        {
+            return Err(format!(
+                "{}: restart is always or on-failure, not {restart}",
+                path.display()
+            ));
+        }
         found.insert(name.to_owned(), declared);
     }
     Ok(found)
@@ -67,6 +77,9 @@ pub fn arguments(name: &str, declared: &Declared, session: &str) -> Vec<String> 
     }
     if let Some(cores) = &declared.cores {
         words.extend(["--cores".to_owned(), cores.clone()]);
+    }
+    if let Some(restart) = &declared.restart {
+        words.extend(["--restart".to_owned(), restart.clone()]);
     }
     words.push("--".to_owned());
     words.extend(declared.run.iter().cloned());
@@ -118,6 +131,7 @@ mod tests {
             run: vec!["/usr/bin/pipewire".to_owned()],
             memory: Some("256M".to_owned()),
             cores: None,
+            restart: None,
         };
         assert_eq!(
             arguments("pipewire", &declared, "42"),
@@ -133,6 +147,37 @@ mod tests {
                 "/usr/bin/pipewire"
             ]
         );
+    }
+
+    #[test]
+    fn a_session_service_that_restarts_is_submitted_with_its_rule() {
+        let panel: Declared =
+            toml::from_str("run = [\"/usr/bin/panel\"]\nrestart = \"always\"\n").unwrap();
+        assert_eq!(
+            arguments("panel", &panel, "42"),
+            [
+                "submit",
+                "--bound-to",
+                "42",
+                "--label",
+                "session-service=panel",
+                "--restart",
+                "always",
+                "--",
+                "/usr/bin/panel"
+            ]
+        );
+        let place =
+            std::env::temp_dir().join(format!("job-session-restart-{}", std::process::id()));
+        std::fs::create_dir_all(&place).unwrap();
+        std::fs::write(
+            place.join("panel.toml"),
+            "run = [\"/usr/bin/panel\"]\nrestart = \"sometimes\"\n",
+        )
+        .unwrap();
+        assert!(declared(&place).is_err_and(|error| error.contains("sometimes")));
+        std::fs::remove_file(place.join("panel.toml")).unwrap();
+        std::fs::remove_dir(&place).unwrap();
     }
 
     #[test]

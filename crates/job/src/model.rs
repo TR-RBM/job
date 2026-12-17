@@ -75,6 +75,8 @@ pub struct Declared {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retries: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart: Option<Again>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_directory: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_directory: Option<PathBuf>,
@@ -94,6 +96,41 @@ pub struct Declared {
     pub deadline_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub as_user: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Again {
+    Always,
+    OnFailure,
+}
+
+impl Again {
+    pub fn named(word: &str) -> Result<Self, String> {
+        match word {
+            "always" => Ok(Self::Always),
+            "on-failure" => Ok(Self::OnFailure),
+            _ => Err(format!("--restart takes always or on-failure, not {word}")),
+        }
+    }
+
+    pub fn after(self, job: &Job) -> bool {
+        let by_itself = match job.stop.as_ref().map(|stop| stop.kind) {
+            None
+            | Some(
+                StopKind::Memory
+                | StopKind::Processes
+                | StopKind::HostMemory
+                | StopKind::MemoryPressure,
+            ) => true,
+            Some(_) => false,
+        };
+        by_itself
+            && match self {
+                Self::Always => matches!(job.state, State::Succeeded | State::Failed),
+                Self::OnFailure => job.state == State::Failed,
+            }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

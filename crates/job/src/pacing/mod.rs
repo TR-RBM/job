@@ -451,3 +451,118 @@ pub fn starter_failed(what: &str) {
 pub fn starter_failures() -> u64 {
     STARTER_FAILURES.load(Ordering::Relaxed)
 }
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Again {
+    At(u64),
+    Limited,
+}
+
+#[derive(Debug)]
+struct Pace {
+    delay_ms: u64,
+    ends: Vec<u64>,
+}
+
+#[derive(Debug, Default)]
+pub struct Restarts {
+    paces: std::collections::BTreeMap<u64, Pace>,
+    waiting: Vec<(u64, u64, u64)>,
+}
+
+impl Restarts {
+    pub fn ended(&mut self, id: u64, attempt: u64, ran_ms: u64, now: u64) -> Again {
+        use crate::services::{
+            FIRST_DELAY_MS, LAST_DELAY_MS, LIMIT_STARTS, LIMIT_WINDOW_MS, STEADY_MS,
+        };
+        let pace = self.paces.entry(id).or_insert(Pace {
+            delay_ms: FIRST_DELAY_MS,
+            ends: Vec::new(),
+        });
+        if ran_ms >= STEADY_MS {
+            pace.delay_ms = FIRST_DELAY_MS;
+        }
+        pace.ends
+            .retain(|at| now.saturating_sub(*at) < LIMIT_WINDOW_MS);
+        pace.ends.push(now);
+        if pace.ends.len() >= LIMIT_STARTS {
+            self.paces.remove(&id);
+            return Again::Limited;
+        }
+        let due = now.saturating_add(pace.delay_ms);
+        pace.delay_ms = pace.delay_ms.saturating_mul(2).min(LAST_DELAY_MS);
+        self.waiting.retain(|(waiting, _, _)| *waiting != id);
+        self.waiting.push((id, attempt, due));
+        Again::At(due)
+    }
+
+    pub fn due(&mut self, now: u64) -> Vec<(u64, u64)> {
+        let (due, waiting) = std::mem::take(&mut self.waiting)
+            .into_iter()
+            .partition(|(_, _, at)| *at <= now);
+        self.waiting = waiting;
+        due.into_iter()
+            .map(|(id, attempt, _)| (id, attempt))
+            .collect()
+    }
+
+    pub fn later(&mut self, id: u64, attempt: u64, now: u64) {
+        self.waiting.push((id, attempt, now));
+    }
+
+    pub fn waits(&self, id: u64) -> Option<u64> {
+        self.waiting
+            .iter()
+            .find(|(waiting, _, _)| *waiting == id)
+            .map(|(_, _, at)| *at)
+    }
+
+    pub fn waiting(&self) -> bool {
+        !self.waiting.is_empty()
+    }
+
+    pub fn forget(&mut self, id: u64) {
+        self.paces.remove(&id);
+        self.waiting.retain(|(waiting, _, _)| *waiting != id);
+    }
+}
+
+#[cfg(test)]
+mod restart_tests {
+    use super::*;
+
+    #[test]
+    fn a_job_that_ends_at_once_is_started_again_later_each_time_and_then_no_more() {
+        let mut restarts = Restarts::default();
+        assert_eq!(restarts.ended(7, 1, 5, 0), Again::At(1000));
+        assert!(restarts.due(999).is_empty());
+        assert_eq!(restarts.due(1000), vec![(7, 1)]);
+        assert!(restarts.due(1000).is_empty());
+        assert_eq!(restarts.ended(7, 2, 5, 1000), Again::At(3000));
+        assert_eq!(restarts.ended(7, 3, 5, 3000), Again::At(7000));
+        assert_eq!(restarts.ended(7, 4, 5, 7000), Again::At(15_000));
+        assert_eq!(restarts.ended(7, 5, 5, 15_000), Again::Limited);
+    }
+
+    #[test]
+    fn a_job_that_ran_for_a_while_is_started_again_after_the_first_delay() {
+        let mut restarts = Restarts::default();
+        assert_eq!(restarts.ended(7, 1, 5, 0), Again::At(1000));
+        assert_eq!(restarts.ended(7, 2, 5, 1000), Again::At(3000));
+        assert_eq!(restarts.ended(7, 3, 20_000, 100_000), Again::At(101_000));
+        assert_eq!(restarts.waits(7), Some(101_000));
+        restarts.forget(7);
+        assert_eq!(restarts.waits(7), None);
+        assert!(restarts.due(200_000).is_empty());
+    }
+
+    #[test]
+    fn one_job_does_not_use_up_the_starts_of_another() {
+        let mut restarts = Restarts::default();
+        for at in [0, 10, 20, 30] {
+            assert!(matches!(restarts.ended(1, 1, 5, at), Again::At(_)));
+        }
+        assert_eq!(restarts.ended(2, 1, 5, 40), Again::At(1040));
+        assert_eq!(restarts.ended(1, 1, 5, 50), Again::Limited);
+    }
+}

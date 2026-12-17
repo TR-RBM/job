@@ -234,12 +234,13 @@ impl Helper {
     }
 
     fn listening(program: &str, args: &[&str], dir: &Path, address: &str) -> Helper {
+        let errors = dir.join(format!("helper-{}.err", address.replace(['/', ':'], "-")));
         let mut child = Command::new(program)
             .args(args)
             .current_dir(dir)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(std::fs::File::create(&errors).unwrap())
             .spawn()
             .unwrap();
         let mut line = String::new();
@@ -248,7 +249,10 @@ impl Helper {
             .unwrap();
         if read == 0 {
             let status = child.wait().unwrap();
-            panic!("{program} {args:?} ended with {status} before it listened on {address}");
+            let said = std::fs::read_to_string(&errors).unwrap_or_default();
+            panic!(
+                "{program} {args:?} ended with {status} before it listened on {address}: {said}"
+            );
         }
         Helper(child)
     }

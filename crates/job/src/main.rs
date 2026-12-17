@@ -406,6 +406,7 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
                         })?,
                 )
             }
+            "--restart" => options.declared.restart = Some(model::Again::named(value)?),
             "--after" => options
                 .declared
                 .after

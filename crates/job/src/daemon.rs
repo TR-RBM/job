@@ -86,6 +86,7 @@ pub struct Daemon {
     launches: crate::pacing::Launches,
     pass_memory: std::cell::Cell<Option<host::MemInfo>>,
     cancel_retries: crate::pacing::Retries,
+    restarts: crate::pacing::Restarts,
     services: crate::services::Manager,
     submitting_service: bool,
     machine_ending: bool,
@@ -573,6 +574,7 @@ impl Daemon {
             launches: Default::default(),
             pass_memory: Default::default(),
             cancel_retries: Default::default(),
+            restarts: Default::default(),
             services: Default::default(),
             submitting_service: false,
             candidates: BTreeMap::new(),
@@ -2011,6 +2013,32 @@ impl Daemon {
         }
     }
 
+    fn restart_ended(&mut self, now: u64) {
+        for (id, attempt) in self.restarts.due(now) {
+            let orphan = self.load(id).is_none_or(|job| {
+                job.spec.declared.bound_to.is_some_and(|bound| {
+                    self.jobs
+                        .get(&bound)
+                        .is_none_or(|other| other.state.terminal())
+                })
+            });
+            if orphan {
+                self.restarts.forget(id);
+                continue;
+            }
+            match self.retry(id, attempt, false, None, None, false) {
+                Response::RetryPending => self.restarts.later(id, attempt, now),
+                Response::Error { message } => {
+                    self.restarts.forget(id);
+                    crate::service::log::warning(&format!(
+                        "job {id}: not started again after attempt {attempt}: {message}"
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn drop_unmet_dependencies(&mut self, now: u64) {
         let unmet: Vec<(u64, String)> = self
             .jobs
@@ -2304,6 +2332,7 @@ impl Daemon {
     pub fn idle_now(&self) -> bool {
         if self.update_pending()
             || self.resource_worker.is_some()
+            || self.restarts.waiting()
             || self
                 .cancellations
                 .values()
@@ -2344,6 +2373,7 @@ impl Daemon {
     fn admit_pass(&mut self, now: u64) {
         self.drop_unmet_dependencies(now);
         self.retry_failed();
+        self.restart_ended(now);
         self.pressure_control.checkpoint(
             &self.store,
             &self.objects,
@@ -2918,6 +2948,30 @@ impl Daemon {
         let preempted = job.preempted_for.is_some() && job.state != State::Succeeded;
         if retried || preempted {
             self.launches.retries.push((job.id, job.attempt));
+        } else if !self.machine_ending
+            && job
+                .spec
+                .declared
+                .restart
+                .is_some_and(|again| again.after(&job))
+            && self.unmet_dependency(&job).is_none()
+        {
+            let ran_ms = job
+                .finished_ms
+                .unwrap_or(now)
+                .saturating_sub(job.started_ms.unwrap_or(now));
+            if self.restarts.ended(job.id, job.attempt, ran_ms, now)
+                == crate::pacing::Again::Limited
+            {
+                crate::service::log::warning(&format!(
+                    "job {}: not started again: it ended {} times within {} s",
+                    job.id,
+                    crate::services::LIMIT_STARTS,
+                    crate::services::LIMIT_WINDOW_MS / 1000
+                ));
+            }
+        } else {
+            self.restarts.forget(job.id);
         }
         if let Some(name) = self.services.ended(&job, now) {
             for id in self.services.dependents_to_restart(&name) {
@@ -3754,6 +3808,12 @@ impl Daemon {
     }
 
     fn cancel(&mut self, id: u64, _session: &str, now: u64) -> Response {
+        if self.restarts.waits(id).is_some() {
+            self.restarts.forget(id);
+            if let Some(job) = self.load(id).filter(|job| job.state.terminal()) {
+                return Response::Cancelled { job };
+            }
+        }
         let result = (|| -> io::Result<Response> {
             let selection = crate::cancellation::select(
                 &self.store,
@@ -4454,28 +4514,56 @@ impl Daemon {
             return;
         }
         self.services.observe(&self.jobs);
+        self.submit_service_cleanups(now);
         let starts = self.services.due(now);
-        if !starts.is_empty() && !self.queues.contains_key(crate::services::QUEUE) {
-            let _ = self.queue_add(
-                crate::services::QUEUE.to_owned(),
-                QueueChange {
-                    parallel: Some(Parallel::All),
-                    ..QueueChange::default()
-                },
-            );
+        if !starts.is_empty() {
+            self.services_queue();
         }
         for start in starts {
-            self.submitting_service = true;
-            let response = self.submit(start.spec, start.env, false, None);
-            self.submitting_service = false;
-            let result = match response {
-                Response::Submitted { job } => Ok(job.id),
-                Response::Error { message } => Err(message),
-                other => Err(format!("{other:?}")),
-            };
+            let result = self.submit_for_service(start.spec, start.env);
             self.services.submitted(&start.name, result, now);
         }
         self.write_services_status(now);
+    }
+
+    fn services_queue(&mut self) {
+        if self.queues.contains_key(crate::services::QUEUE) {
+            return;
+        }
+        let _ = self.queue_add(
+            crate::services::QUEUE.to_owned(),
+            QueueChange {
+                parallel: Some(Parallel::All),
+                ..QueueChange::default()
+            },
+        );
+    }
+
+    fn submit_for_service(&mut self, spec: Spec, env: Env) -> Result<u64, String> {
+        self.submitting_service = true;
+        let response = self.submit(spec, env, false, None);
+        self.submitting_service = false;
+        match response {
+            Response::Submitted { job } => Ok(job.id),
+            Response::Error { message } => Err(message),
+            other => Err(format!("{other:?}")),
+        }
+    }
+
+    fn submit_service_cleanups(&mut self, now: u64) -> Vec<u64> {
+        let cleanups = self.services.cleanups();
+        if !cleanups.is_empty() {
+            self.services_queue();
+        }
+        let mut ids = Vec::new();
+        for cleanup in cleanups {
+            let result = self.submit_for_service(cleanup.spec, cleanup.env);
+            if let Ok(id) = &result {
+                ids.push(*id);
+            }
+            self.services.cleanup_submitted(&cleanup.name, result, now);
+        }
+        ids
     }
 
     fn write_services_status(&self, now: u64) {
@@ -7234,11 +7322,52 @@ fn end_jobs_for_shutdown(shared: &Arc<Shared>, ending: &str) {
         };
         if left == 0 {
             log::info(&format!("job daemon: system {ending}: every Job has ended"));
-            return;
+            break;
         }
         if std::time::Instant::now() >= deadline {
             log::warning(&format!(
                 "job daemon: system {ending}: {left} Jobs were still running after {} s; job-init stops them",
+                SHUTDOWN_WAIT.as_secs()
+            ));
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    clean_up_services_for_shutdown(shared, ending);
+}
+
+fn clean_up_services_for_shutdown(shared: &Arc<Shared>, ending: &str) {
+    use crate::service::log;
+    let ids = {
+        let mut daemon = shared.daemon.lock().unwrap_or_else(|p| p.into_inner());
+        daemon.services.end_all();
+        daemon.submit_service_cleanups(now_ms())
+    };
+    if ids.is_empty() {
+        return;
+    }
+    shared.changed.notify_all();
+    log::info(&format!(
+        "job daemon: system {ending}: {} services clean up",
+        ids.len()
+    ));
+    let deadline = std::time::Instant::now() + SHUTDOWN_WAIT;
+    loop {
+        let left = {
+            let daemon = shared.daemon.lock().unwrap_or_else(|p| p.into_inner());
+            ids.iter()
+                .filter(|id| daemon.jobs.get(id).is_some_and(|job| !job.state.terminal()))
+                .count()
+        };
+        if left == 0 {
+            log::info(&format!(
+                "job daemon: system {ending}: every cleanup has ended"
+            ));
+            return;
+        }
+        if std::time::Instant::now() >= deadline {
+            log::warning(&format!(
+                "job daemon: system {ending}: {left} cleanups had not ended after {} s; job-init stops them",
                 SHUTDOWN_WAIT.as_secs()
             ));
             return;

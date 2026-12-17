@@ -175,11 +175,13 @@ A Job whose execution state is unknown is `lost`. job never reruns lost work, be
 
 `--bound-to ID` cancels the Job when Job ID ends. Inside a login session `$JOB_ID` is the session's number, so `job --system submit --bound-to "$JOB_ID" -- pipewire` starts a user service that ends with the session.
 
-`job session start` submits every service declared in `~/.config/job/session/*.toml` (`run = ["/usr/bin/pipewire"]`, optionally `memory` and `cores`) bound to the login session in `$JOB_ID`, so they end at logout.
+`job session start` submits every service declared in `~/.config/job/session/*.toml` (`run = ["/usr/bin/pipewire"]`, optionally `memory`, `cores` and `restart = "always"` or `"on-failure"`) bound to the login session in `$JOB_ID`, so they end at logout.
 
 `--deadline +2h` or `--deadline 2026-10-14T06:00:00Z` (UTC) stops a Job at that time however long it waited, and a Job still waiting then ends without starting; `--time` instead limits how long it runs once started. Where Jobs are ranked by priority, a deadline also orders Jobs of the same rank: the earlier one starts first.
 
 `--retries N` on `run`, `submit` or `create` makes the service retry an attempt that failed, up to N times; a cancelled or lost attempt is not retried. Each retry is an attempt of its own, as with `job retry`.
+
+`--restart always` starts a Job again as a new attempt whenever it has ended by itself, `--restart on-failure` whenever it failed. The first restart comes after 1 s, each next one after twice that, up to 60 s; a Job that ends 5 times within 60 s is not started again. A cancelled Job is not started again, and `job cancel ID` between two attempts ends the restarts. Use it for a program that should stay, such as a service of a login session; `--retries` is for work that should succeed once.
 
 `--preemptible` lets the service stop a running Job to make room for a waiting Job of the same Queue that has a higher priority and cannot start for lack of cores, memory or processes. The stopped attempt ends as cancelled, the record `preempt` in the audit journal names it, its priority and the Job it made room for, and the service starts it again as a new attempt, which waits like any other. Jobs without the option are never stopped this way, and one preemption is finished before the next is chosen. A stopped attempt counts as an attempt in `job attempts`, but not toward `--retries`, which counts only the Job's own failures.
 
