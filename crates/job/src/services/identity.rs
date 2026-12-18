@@ -237,10 +237,14 @@ impl Prepared {
         self.capabilities.contains(&number)
     }
 
+    fn reduces_bounding(&self) -> bool {
+        self.uid == 0
+    }
+
     pub fn apply(&self) -> std::io::Result<()> {
         let fail = || Err(std::io::Error::last_os_error());
         unsafe {
-            for number in bounding_order() {
+            for number in bounding_order().filter(|_| self.reduces_bounding()) {
                 if !self.kept(number)
                     && libc::prctl(libc::PR_CAPBSET_DROP, number as libc::c_ulong, 0, 0, 0) != 0
                     && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINVAL)
@@ -409,6 +413,18 @@ mod tests {
         let mut sorted = order.clone();
         sorted.sort_unstable();
         assert_eq!(sorted, (0..=63).collect::<Vec<u32>>());
+    }
+
+    #[test]
+    fn only_an_identity_without_no_new_privs_has_its_bounding_set_reduced() {
+        let identity = |uid| Prepared {
+            uid,
+            gid: uid,
+            groups: Vec::new(),
+            capabilities: Vec::new(),
+        };
+        assert!(identity(0).reduces_bounding());
+        assert!(!identity(1000).reduces_bounding());
     }
 
     #[test]
