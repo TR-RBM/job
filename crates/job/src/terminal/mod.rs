@@ -438,21 +438,29 @@ fn show(screens: &mut Screens, bytes: &[u8], clients: &mut [Peer]) {
             parser.screen_mut().set_scrollback(1);
         }
         parser.process(step);
-        let pushed = if parser.screen().alternate_screen() != alternate {
-            0
-        } else if before > 0 {
-            parser.screen().scrollback().saturating_sub(1)
-        } else {
-            history_len(parser.screen_mut())
+        let switched = parser.screen().alternate_screen() != alternate;
+        let offset = parser.screen().scrollback();
+        let len = history_len(parser.screen_mut());
+        let pushed_since = |from_offset: usize, from_len: usize| {
+            if switched {
+                0
+            } else if before > 0 {
+                offset.saturating_sub(from_offset)
+            } else {
+                len.saturating_sub(from_len)
+            }
         };
-        parser.screen_mut().set_scrollback(0);
-        if std::mem::take(&mut parser.callbacks_mut().cleared) {
-            cleared = true;
-            scrolled = 0;
-            *kept = 0;
-        } else {
-            scrolled = (scrolled + pushed).min(HISTORY_ROWS);
-            *kept = (*kept + pushed).min(HISTORY_ROWS);
+        match parser.callbacks_mut().cleared.take() {
+            Some((at_offset, at_len)) => {
+                cleared = true;
+                scrolled = pushed_since(at_offset, at_len).min(HISTORY_ROWS);
+                *kept = scrolled;
+            }
+            None => {
+                let pushed = pushed_since(1, 0);
+                scrolled = (scrolled + pushed).min(HISTORY_ROWS);
+                *kept = (*kept + pushed).min(HISTORY_ROWS);
+            }
         }
     }
     for peer in clients.iter_mut() {
@@ -548,7 +556,7 @@ fn history_bytes(lines: &[Vec<u8>], rows: u16) -> Vec<u8> {
 #[derive(Default)]
 struct Replies {
     bytes: Vec<u8>,
-    cleared: bool,
+    cleared: Option<(usize, usize)>,
 }
 
 impl vt100::Callbacks for Replies {
@@ -562,7 +570,11 @@ impl vt100::Callbacks for Replies {
     ) {
         let first = params.first().and_then(|p| p.first()).copied().unwrap_or(0);
         if (i1, c, first) == (None, 'J', 3) {
-            self.cleared = true;
+            let offset = screen.scrollback();
+            screen.set_scrollback(usize::MAX);
+            let len = screen.scrollback();
+            screen.set_scrollback(offset);
+            self.cleared = Some((offset, len));
             return;
         }
         if self.bytes.len() > MAX_INPUT {
@@ -739,6 +751,43 @@ mod tests {
                 .windows(3)
                 .any(|s| s == b"]52")
         );
+    }
+
+    fn lines(from: u32, to: u32) -> Vec<u8> {
+        (from..=to)
+            .flat_map(|n| format!("LINE{n}\r\n").into_bytes())
+            .collect()
+    }
+
+    #[test]
+    fn lines_that_follow_a_clear_in_the_same_bytes_stay_in_the_history() {
+        let size = Size { rows: 24, cols: 80 };
+        let mut apart = Screens::new(size);
+        show(&mut apart, &lines(1, 40), &mut []);
+        assert_eq!(apart.kept, 17);
+        show(&mut apart, b"\x1b[H\x1b[2J\x1b[3J", &mut []);
+        assert_eq!(apart.kept, 0);
+        show(&mut apart, &lines(41, 70), &mut []);
+        assert_eq!(apart.kept, 7);
+        let mut together = Screens::new(size);
+        show(&mut together, &lines(1, 40), &mut []);
+        let mut bytes = b"\x1b[H\x1b[2J\x1b[3J".to_vec();
+        bytes.extend(lines(41, 70));
+        show(&mut together, &bytes, &mut []);
+        assert_eq!(together.kept, 7);
+        let mut first = Screens::new(size);
+        let mut bytes = b"\x1b[H\x1b[2J\x1b[3J".to_vec();
+        bytes.extend(lines(1, 40));
+        show(&mut first, &bytes, &mut []);
+        assert_eq!(first.kept, 17);
+        let mut twice = Screens::new(size);
+        let mut bytes = lines(1, 40);
+        bytes.extend(b"\x1b[3J");
+        bytes.extend(lines(41, 70));
+        bytes.extend(b"\x1b[3J");
+        bytes.extend(lines(71, 72));
+        show(&mut twice, &bytes, &mut []);
+        assert_eq!(twice.kept, 2);
     }
 
     #[test]
