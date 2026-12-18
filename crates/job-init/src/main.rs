@@ -255,6 +255,10 @@ impl Login {
     }
 }
 
+fn silence(silent_ms: u64, elapsed_ms: u64, asked_ms: u64) -> u64 {
+    silent_ms.saturating_add(elapsed_ms.min(asked_ms))
+}
+
 fn console_is_a_terminal_screen() -> bool {
     let mut buffer = [0u8; 256];
     let used = system::read_small(c"/sys/class/tty/console/active", &mut buffer).unwrap_or(0);
@@ -287,7 +291,9 @@ struct Init {
     jobd_started_ms: u64,
     jobd_ready: bool,
     jobd_stage: usize,
-    jobd_sign_ms: u64,
+    jobd_silent_ms: u64,
+    watched_ms: u64,
+    asked_ms: u64,
     watchdog_seen: bool,
     jobd_ends: [u64; CRASHES],
     rescue_pid: libc::pid_t,
@@ -543,19 +549,23 @@ impl Init {
     }
 
     fn watch_jobd(&mut self, now: u64) {
+        let elapsed = now.saturating_sub(self.watched_ms);
+        self.watched_ms = now;
         if !self.watchdog_seen || !self.jobd_ready || self.jobd_pid <= 0 {
+            self.jobd_silent_ms = 0;
             return;
         }
-        if now.saturating_sub(self.jobd_sign_ms) <= WATCHDOG_LIMIT_MS {
+        self.jobd_silent_ms = silence(self.jobd_silent_ms, elapsed, self.asked_ms);
+        if self.jobd_silent_ms <= WATCHDOG_LIMIT_MS {
             return;
         }
         say!(
             "jobd gave no watchdog sign for {} ms; it is killed and started again",
-            now.saturating_sub(self.jobd_sign_ms)
+            self.jobd_silent_ms
         );
         self.rescue("jobd stopped answering");
         child::signal(self.jobd_pid, libc::SIGKILL);
-        self.jobd_sign_ms = now;
+        self.jobd_silent_ms = 0;
     }
 
     fn finish_screen(&mut self) {
@@ -655,12 +665,12 @@ impl Init {
             .get(..usize::try_from(got).unwrap_or(0))
             .unwrap_or(&[]);
         if bytes.windows(10).any(|window| window == b"WATCHDOG=1") {
-            self.jobd_sign_ms = now_ms();
+            self.jobd_silent_ms = 0;
             self.watchdog_seen = true;
             self.rescue_armed = true;
         }
         if bytes.windows(7).any(|window| window == b"READY=1") {
-            self.jobd_sign_ms = now_ms();
+            self.jobd_silent_ms = 0;
             self.jobd_ready = true;
             self.jobd_delay_ms = RESTART_FIRST_MS;
             let now = now_ms();
@@ -735,6 +745,7 @@ impl Init {
                 .flatten()
                 .min()
                 .map_or(tick, |at| at.saturating_sub(now).min(tick));
+            self.asked_ms = next;
             let [signalled, ready, entered, output] = poll_ready(
                 [
                     self.signals,
@@ -1204,7 +1215,9 @@ fn main() {
         jobd_started_ms: 0,
         jobd_ready: false,
         jobd_stage,
-        jobd_sign_ms: 0,
+        jobd_silent_ms: 0,
+        watched_ms: 0,
+        asked_ms: 0,
         watchdog_seen: false,
         jobd_ends: [0; CRASHES],
         rescue_pid: 0,
@@ -1343,6 +1356,18 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn time_in_which_init_itself_did_not_run_is_not_jobd_s_silence() {
+        let mut silent = 0;
+        for _ in 0..30 {
+            silent = silence(silent, 1000, 1000);
+        }
+        assert_eq!(silent, WATCHDOG_LIMIT_MS);
+        assert_eq!(silence(0, 71_618, 1000), 1000);
+        assert_eq!(silence(29_000, 3_600_000, 100), 29_100);
+        assert_eq!(silence(5000, 40, 1000), 5040);
+    }
 
     #[test]
     fn jobd_s_last_output_is_said_before_its_end() {
