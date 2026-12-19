@@ -296,12 +296,12 @@ pub fn allowed(request: &Request) -> Allowed {
 pub fn refusal(uid: u32) -> String {
     if crate::management::required() && in_group(uid, ADMIN_GROUP) {
         return format!(
-            "{} administers only through the management channel of the management portal at an admin login; here they may submit Jobs and see and steer their own",
+            "{} administers only through the management channel of the management portal at an admin login; here they may submit Jobs and see and steer their own, listed by `job list`",
             describe(uid)
         );
     }
     format!(
-        "{} may submit Jobs and see and steer their own; everything else is for root and the members of {ADMIN_GROUP}",
+        "{} may submit Jobs and see and steer their own, listed by `job list`; everything else is for root and the members of {ADMIN_GROUP}",
         describe(uid)
     )
 }
@@ -423,6 +423,19 @@ mod tests {
         assert!(made_runtime_dir(&base, uid, gid).is_err());
         std::fs::remove_file(&made).unwrap();
         std::fs::remove_dir(&base).unwrap();
+    }
+
+    #[test]
+    fn a_refused_user_is_told_to_see_their_own_jobs_with_job_list() {
+        assert_eq!(
+            allowed(&Request::Extended {
+                call: crate::cli2::Call::List {
+                    query: Default::default()
+                }
+            }),
+            Allowed::Listing
+        );
+        assert!(refusal(u32::MAX - 1).contains("`job list`"));
     }
 
     #[test]

@@ -4479,6 +4479,39 @@ fn a_job_that_restarts_is_started_again_after_it_ended_until_it_ends_too_often()
 }
 
 #[test]
+fn status_of_a_job_between_two_restarts_says_when_it_is_started_again() {
+    let daemon = Daemon::start("restart-status");
+    let id = daemon.ok(&["submit", "--restart", "always", "--", "true"]);
+    let id = id.trim().to_owned();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let text = loop {
+        let text = out(&daemon.job(&["status", &id]));
+        if text.contains("started again") {
+            break text;
+        }
+        assert!(Instant::now() < deadline, "{text}");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(
+        text.contains(&format!(
+            "[job] job {id} will be started again by its restart rule in "
+        )),
+        "{text}"
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let status = json(&out(&daemon.job(&["status", &id, "--json"])));
+        if let Some(at) = status["restart_at_ms"].as_u64() {
+            assert!(at >= status["finished_ms"].as_u64().unwrap_or(u64::MAX));
+            break;
+        }
+        assert!(Instant::now() < deadline, "{status}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    daemon.ok(&["cancel", &id]);
+}
+
+#[test]
 fn a_job_after_started_waits_until_the_other_runs_and_fails_when_that_one_has_ended() {
     let daemon = Daemon::start("after-started");
     let first = daemon.ok(&["create", "--", "sleep", "60"]);

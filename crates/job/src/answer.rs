@@ -160,6 +160,16 @@ pub fn pending(job: &Job, now: u64, position: Option<usize>) -> String {
     )
 }
 
+pub fn restart(job: &Job, now: u64) -> Option<String> {
+    job.restart_at_ms.map(|at| {
+        format!(
+            "[job] job {} will be started again by its restart rule in {}",
+            job.id,
+            format_duration_ms(at.saturating_sub(now))
+        )
+    })
+}
+
 fn finishing(ended: &crate::durability::exit::Exit) -> String {
     match (ended.exit_code, ended.signal) {
         (Some(code), _) => crate::streams::text(

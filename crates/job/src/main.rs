@@ -552,6 +552,9 @@ fn finish(response: Response, json: bool) -> ExitCode {
                     "{}",
                     answer::render(&job, &templates::known(&store, &job.key))
                 );
+                if let Some(line) = answer::restart(&job, shim::now_ms()) {
+                    println!("{line}");
+                }
                 if let Some(line) = cli2::labels::line(&job.spec.declared.labels) {
                     println!("{line}");
                 }

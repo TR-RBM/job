@@ -500,9 +500,30 @@ pub struct Start {
 pub struct Manager {
     pub entries: BTreeMap<String, Entry>,
     directory: PathBuf,
+    root: PathBuf,
+    state: PathBuf,
     status: Option<PathBuf>,
     disabled_file: Option<PathBuf>,
     active: bool,
+}
+
+fn declaration_of(
+    path: &Path,
+    name: &str,
+    root: &Path,
+    integrity: &crate::manifest::Integrity,
+) -> Result<Declaration, String> {
+    let inside = path.strip_prefix(root).map_or_else(
+        |_| path.display().to_string(),
+        |relative| format!("/{}", relative.display()),
+    );
+    check_name(name)
+        .and_then(|()| crate::manifest::check(integrity, root, &inside))
+        .and_then(|()| {
+            std::fs::read_to_string(path)
+                .map_err(|error| format!("{}: {error}", path.display()))
+                .and_then(|text| declare(&text, root))
+        })
 }
 
 fn read_disabled(path: &Path) -> BTreeSet<String> {
@@ -532,12 +553,6 @@ impl Manager {
                 "no service starts: the signed configuration manifest is refused: {reason}"
             ));
         }
-        let inside = |path: &Path| {
-            path.strip_prefix(root).map_or_else(
-                |_| path.display().to_string(),
-                |relative| format!("/{}", relative.display()),
-            )
-        };
         for missing in crate::manifest::missing(&integrity, root) {
             let path = root.join(missing.trim_start_matches('/'));
             if path.parent() == Some(directory)
@@ -559,13 +574,7 @@ impl Manager {
             let Some(name) = path.file_stem().and_then(|stem| stem.to_str()) else {
                 continue;
             };
-            let declaration = check_name(name)
-                .and_then(|()| crate::manifest::check(&integrity, root, &inside(&path)))
-                .and_then(|()| {
-                    std::fs::read_to_string(&path)
-                        .map_err(|error| format!("{}: {error}", path.display()))
-                        .and_then(|text| declare(&text, root))
-                });
+            let declaration = declaration_of(&path, name, root, &integrity);
             let enabled = !disabled.contains(name);
             entries.insert(name.to_owned(), Entry::new(declaration, enabled, now));
         }
@@ -577,6 +586,8 @@ impl Manager {
         let mut manager = Manager {
             entries,
             directory: directory.to_path_buf(),
+            root: root.to_path_buf(),
+            state: state.to_path_buf(),
             status: Some(status),
             disabled_file: Some(disabled_file),
             active: true,
@@ -590,6 +601,103 @@ impl Manager {
         self.active
     }
 
+    fn reread(&mut self, name: &str, now: u64) -> Result<(), String> {
+        if check_name(name).is_err() {
+            return Ok(());
+        }
+        let running = self.job_of(name).is_some();
+        let path = self.directory.join(format!("{name}.toml"));
+        if !path.is_file() {
+            if running {
+                return Err(format!(
+                    "{} is gone; the running {name} goes on until job system stop {name}",
+                    path.display()
+                ));
+            }
+            self.entries.remove(name);
+            self.check_requirements();
+            return Ok(());
+        }
+        let integrity = crate::manifest::integrity(&self.root, Some(&self.state));
+        let declaration = declaration_of(&path, name, &self.root, &integrity);
+        if running {
+            let declaration = declaration
+                .and_then(|declaration| match self.conflict(name, &declaration) {
+                    Some(reason) => Err(reason),
+                    None => Ok(declaration),
+                })
+                .map_err(|error| {
+                    format!("the running {name} goes on with its earlier declaration: {error}")
+                })?;
+            if let Some(entry) = self.entries.get_mut(name) {
+                entry.declaration = Ok(declaration);
+            }
+            return Ok(());
+        }
+        match self.entries.get_mut(name) {
+            Some(entry) => {
+                match &declaration {
+                    Err(error) => {
+                        entry.phase = Phase::Invalid(error.clone());
+                        entry.wanted = false;
+                    }
+                    Ok(_) if matches!(entry.phase, Phase::Invalid(_)) => {
+                        entry.phase = if entry.enabled {
+                            Phase::Stopped
+                        } else {
+                            Phase::Disabled
+                        };
+                    }
+                    Ok(_) => {}
+                }
+                entry.declaration = declaration;
+            }
+            None => {
+                let enabled = self
+                    .disabled_file
+                    .as_deref()
+                    .is_none_or(|file| !read_disabled(file).contains(name));
+                let mut entry = Entry::new(declaration, enabled, now);
+                entry.wanted = false;
+                if matches!(entry.phase, Phase::Waiting(_)) {
+                    entry.phase = Phase::Stopped;
+                }
+                self.entries.insert(name.to_owned(), entry);
+            }
+        }
+        self.check_requirements();
+        self.check_listen_clashes();
+        Ok(())
+    }
+
+    fn conflict(&self, name: &str, declaration: &Declaration) -> Option<String> {
+        if let Some(missing) = declaration
+            .file
+            .requires
+            .iter()
+            .chain(&declaration.file.after)
+            .find(|other| !self.entries.contains_key(*other))
+        {
+            return Some(format!(
+                "it names the service {missing}, which is not declared"
+            ));
+        }
+        let declared: Vec<(String, Vec<listen::Socket>)> = self
+            .entries
+            .iter()
+            .filter(|(other, _)| other.as_str() != name)
+            .filter_map(|(other, entry)| {
+                let declaration = entry.declaration.as_ref().ok()?;
+                Some((other.clone(), declaration.listen.clone()))
+            })
+            .chain([(name.to_owned(), declaration.listen.clone())])
+            .collect();
+        listen::clashes(&declared)
+            .into_iter()
+            .find(|(service, _)| service == name)
+            .map(|(_, reason)| reason)
+    }
+
     fn check_listen_clashes(&mut self) {
         let declared: Vec<(String, Vec<listen::Socket>)> = self
             .entries
@@ -600,7 +708,9 @@ impl Manager {
             })
             .collect();
         for (service, reason) in listen::clashes(&declared) {
-            if let Some(entry) = self.entries.get_mut(&service) {
+            if let Some(entry) = self.entries.get_mut(&service)
+                && entry.job.is_none()
+            {
                 entry.phase = Phase::Invalid(reason.clone());
                 entry.declaration = Err(reason);
                 entry.wanted = false;
@@ -614,6 +724,9 @@ impl Manager {
             let Ok(declaration) = &entry.declaration else {
                 continue;
             };
+            if entry.job.is_some() {
+                continue;
+            }
             if let Some(missing) = declaration
                 .file
                 .requires
@@ -955,6 +1068,9 @@ impl Manager {
     }
 
     pub fn start(&mut self, name: &str, now: u64) -> Result<String, String> {
+        if self.job_of(name).is_none() {
+            self.reread(name, now)?;
+        }
         let entry = self.entry(name)?;
         if let Err(error) = &entry.declaration {
             return Err(format!("{name} cannot start: {error}"));
@@ -990,6 +1106,7 @@ impl Manager {
     }
 
     pub fn restart(&mut self, name: &str, now: u64) -> Result<(String, Option<u64>), String> {
+        self.reread(name, now)?;
         let entry = self.entry(name)?;
         if let Err(error) = &entry.declaration {
             return Err(format!("{name} cannot start: {error}"));
@@ -1470,6 +1587,20 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_service_file_written_after_the_load_starts_on_job_system_start() {
+        let root = std::env::temp_dir().join(format!("job-services-added-{}", std::process::id()));
+        let services = root.join("etc/job/services");
+        std::fs::create_dir_all(&services).unwrap();
+        std::fs::create_dir_all(root.join("state")).unwrap();
+        std::fs::write(services.join("network.toml"), "run = [\"/bin/net\"]\n").unwrap();
+        let mut loaded = Manager::load(&services, &root, &root.join("run"), &root.join("state"), 0);
+        assert_eq!(names(&loaded.due(0)), vec!["network"]);
+        std::fs::write(services.join("seatd.toml"), "run = [\"/usr/bin/seatd\"]\n").unwrap();
+        assert_eq!(loaded.start("seatd", 1), Ok("seatd is started".to_owned()));
+        assert_eq!(names(&loaded.due(1)), vec!["seatd"]);
+    }
+
     fn manager(files: &[(&str, &str)]) -> Manager {
         let mut entries = BTreeMap::new();
         for (name, text) in files {
@@ -1481,6 +1612,8 @@ mod tests {
         let mut manager = Manager {
             entries,
             directory: PathBuf::from("/etc/job/services"),
+            root: PathBuf::from("/"),
+            state: PathBuf::new(),
             status: None,
             disabled_file: None,
             active: true,

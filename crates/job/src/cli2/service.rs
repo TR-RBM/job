@@ -210,11 +210,15 @@ impl Daemon {
     pub(super) fn candidates(
         &self,
         query: &Query,
+        owner: Option<u32>,
     ) -> Result<(Vec<QueueEntry>, Vec<QueueEntry>, bool), String> {
         let limit = usize::try_from(query.limit.clamp(1, crate::cli2::listing::MAX_LIMIT))
             .unwrap_or(usize::MAX);
         let mut active = Vec::new();
         self.walked(query, true, |entry| {
+            if owner.is_some() && entry.job.owner != owner {
+                return true;
+            }
             if entry.job.state.active() {
                 active.push(entry);
             }
@@ -222,7 +226,7 @@ impl Daemon {
         })?;
         let mut others = Vec::new();
         let more = self.walked(query, false, |entry| {
-            if entry.job.state.active() {
+            if entry.job.state.active() || (owner.is_some() && entry.job.owner != owner) {
                 return true;
             }
             if others.len() == limit {
@@ -282,8 +286,9 @@ pub(super) fn ordered(
     daemon: std::sync::MutexGuard<'_, Daemon>,
     query: &Query,
     measure: crate::clientif::figures::Measure,
+    owner: Option<u32>,
 ) -> Response {
-    let (active, others, walked_more) = match daemon.candidates(query) {
+    let (active, others, walked_more) = match daemon.candidates(query, owner) {
         Ok(found) => found,
         Err(text) => return refused(text),
     };
@@ -341,5 +346,54 @@ pub(super) fn ordered(
                 reading: Some(reading.summary()),
             },
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn owned(id: u64, owner: u32) -> Job {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "attempt": 1, "queue_id": crate::objects::DEFAULT_QUEUE, "policy": "ordinary",
+            "state": "Queued", "submitted_ms": id, "released_ms": id, "owner": owner,
+            "spec": {"argv": ["true"], "cwd": "/", "session": "test", "declared": {"devices": []}},
+            "key": "test", "backend": "Watch", "log": "/unused", "usage": crate::model::Usage::default(),
+            "reservation": {"vector": {"cores_milli": 0, "memory": 0, "pids": 0}, "disk": 0, "devices": [],
+                "cores_source": "Declared", "memory_source": "Unset", "disk_source": "Unset"}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_user_ordering_the_list_sees_only_their_own_jobs() {
+        let root = std::env::temp_dir().join(format!("job-ordered-owner-{}", std::process::id()));
+        let store = crate::store::Store::open(root).unwrap();
+        let all =
+            crate::service::unfinished::Selection::All(crate::service::unfinished::Reason::Absent);
+        let mut daemon = Daemon::new(store, None, &all).unwrap();
+        for job in [owned(1, 1000), owned(2, 1001), owned(3, 0)] {
+            daemon.jobs.insert(job.id, job);
+        }
+        let query = Query {
+            states: vec!["queued".to_owned()],
+            limit: 10,
+            ..Default::default()
+        };
+        let shared = std::sync::Mutex::new(daemon);
+        for measure in [
+            crate::clientif::figures::Measure::Memory,
+            crate::clientif::figures::Measure::Cpu,
+        ] {
+            let response = ordered(shared.lock().unwrap(), &query, measure, Some(1000));
+            let Response::Extended { answer } = response else {
+                panic!("unexpected answer {response:?}");
+            };
+            let Answer::Jobs { listing } = *answer else {
+                panic!("unexpected answer");
+            };
+            let ids: Vec<u64> = listing.jobs.iter().map(|entry| entry.job.id).collect();
+            assert_eq!(ids, vec![1]);
+        }
     }
 }

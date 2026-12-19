@@ -635,8 +635,19 @@ fn asked(request: &Request, prompt: &str) -> Result<BufReader<UnixStream>, Strin
     let mut secret = read_secret(prompt)?;
     let sent = writer.write_all(&secret);
     wipe(&mut secret);
-    sent.map_err(|error| error.to_string())?;
+    delivered(sent, &mut reader)?;
     Ok(reader)
+}
+
+fn delivered(sent: io::Result<()>, reader: &mut BufReader<UnixStream>) -> Result<(), String> {
+    match sent {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => match answer(reader) {
+            Ok(Response::Error { message }) => Err(message),
+            _ => Err(error.to_string()),
+        },
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 const NEW_PIN: &str = "new PIN: ";
@@ -662,7 +673,7 @@ pub fn converse(request: &Request) -> Result<Response, String> {
         }
         let sent = writer.write_all(&secret);
         wipe(&mut secret);
-        sent.map_err(|error| error.to_string())?;
+        delivered(sent, &mut reader)?;
     }
 }
 
@@ -834,6 +845,33 @@ pub fn login(rest: &[String]) -> Result<ExitCode, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refusal_sent_before_the_secret_is_shown_instead_of_a_broken_pipe() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let refusal = Response::Error {
+            message: "the password of x y was not accepted".to_owned(),
+        };
+        line(&mut server, &refusal).unwrap();
+        drop(server);
+        let mut writer = client.try_clone().unwrap();
+        let mut reader = BufReader::new(client);
+        let sent = writer.write_all(b"secret\n");
+        assert!(
+            sent.as_ref()
+                .is_err_and(|e| e.kind() == io::ErrorKind::BrokenPipe)
+        );
+        assert_eq!(
+            delivered(sent, &mut reader),
+            Err("the password of x y was not accepted".to_owned())
+        );
+        let (client, server) = UnixStream::pair().unwrap();
+        drop(server);
+        let mut writer = client.try_clone().unwrap();
+        let mut reader = BufReader::new(client);
+        let sent = writer.write_all(b"secret\n");
+        assert!(delivered(sent, &mut reader).is_err_and(|text| text.contains("Broken pipe")));
+    }
 
     #[test]
     fn a_refusal_names_the_count_and_the_wait_but_no_reason() {

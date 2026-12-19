@@ -1661,7 +1661,7 @@ impl Daemon {
         let job = Job {
             preempted_for: None,
             preempted_attempts,
-            owner: Some(actor),
+            owner: owner_of_attempt(retry, previous.as_ref().and_then(|job| job.owner), actor),
             dynamic: None,
             durability: crate::durability::idempotency::record(
                 idempotency.as_ref(),
@@ -1742,6 +1742,7 @@ impl Daemon {
             supervisor_boot_id: None,
             termination_deadline_ms: None,
             waited_for: None,
+            restart_at_ms: None,
             stop: None,
             result: None,
             usage: Default::default(),
@@ -5906,7 +5907,7 @@ fn respond(shared: &Shared, request: Request) -> Response {
         Request::Extended {
             call: crate::cli2::Call::List { query },
         } if let Some(measure) = crate::cli2::listing::measure(&query) => {
-            cli2_service::ordered(daemon, &query, measure)
+            cli2_service::ordered(daemon, &query, measure, listing_owner)
         }
         Request::Extended {
             call: crate::cli2::Call::Integration { call },
@@ -6576,7 +6577,10 @@ fn respond(shared: &Shared, request: Request) -> Response {
             response
         }
         Request::Status { id } => match daemon.load(id) {
-            Some(job) => finished_or_running(job),
+            Some(mut job) => {
+                job.restart_at_ms = daemon.restarts.waits(id);
+                finished_or_running(job)
+            }
             None => Response::Error {
                 message: format!("there is no job {id}"),
             },
@@ -7728,9 +7732,25 @@ fn slot_words(words: &[String]) -> Result<(), String> {
     }
 }
 
+fn owner_of_attempt(retry: bool, previous: Option<u32>, actor: u32) -> Option<u32> {
+    match previous {
+        Some(owner) if retry => Some(owner),
+        _ => Some(actor),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_attempt_keeps_the_owner_of_the_job_whoever_makes_it() {
+        let service = 973;
+        assert_eq!(owner_of_attempt(true, Some(1000), service), Some(1000));
+        assert_eq!(owner_of_attempt(true, Some(1000), 0), Some(1000));
+        assert_eq!(owner_of_attempt(true, None, service), Some(service));
+        assert_eq!(owner_of_attempt(false, Some(1000), 0), Some(0));
+    }
 
     #[test]
     fn a_line_for_the_system_takes_only_plain_words() {
@@ -7839,6 +7859,7 @@ mod tests {
             supervisor_boot_id: None,
             termination_deadline_ms: None,
             waited_for: None,
+            restart_at_ms: None,
             stop: None,
             result: None,
             usage: Default::default(),
@@ -7939,6 +7960,7 @@ mod tests {
                     supervisor_boot_id: None,
                     termination_deadline_ms: None,
                     waited_for: None,
+                    restart_at_ms: None,
                     stop: None,
                     result: None,
                     usage: Default::default(),

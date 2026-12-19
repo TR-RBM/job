@@ -612,6 +612,8 @@ pub struct Job {
     pub termination_deadline_ms: Option<u64>,
     #[serde(default)]
     pub waited_for: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart_at_ms: Option<u64>,
     pub stop: Option<Stop>,
     pub result: Option<ShimResult>,
     pub usage: Usage,
