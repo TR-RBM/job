@@ -513,10 +513,7 @@ fn declaration_of(
     root: &Path,
     integrity: &crate::manifest::Integrity,
 ) -> Result<Declaration, String> {
-    let inside = path.strip_prefix(root).map_or_else(
-        |_| path.display().to_string(),
-        |relative| format!("/{}", relative.display()),
-    );
+    let inside = inside(path, root);
     check_name(name)
         .and_then(|()| crate::manifest::check(integrity, root, &inside))
         .and_then(|()| {
@@ -524,6 +521,17 @@ fn declaration_of(
                 .map_err(|error| format!("{}: {error}", path.display()))
                 .and_then(|text| declare(&text, root))
         })
+}
+
+fn inside(path: &Path, root: &Path) -> String {
+    path.strip_prefix(root).map_or_else(
+        |_| path.display().to_string(),
+        |relative| format!("/{}", relative.display()),
+    )
+}
+
+fn missing_signed(missing: &str) -> String {
+    format!("{missing} is in the signed configuration manifest but missing")
 }
 
 fn read_disabled(path: &Path) -> BTreeSet<String> {
@@ -560,13 +568,7 @@ impl Manager {
             {
                 entries.insert(
                     name.to_owned(),
-                    Entry::new(
-                        Err(format!(
-                            "{missing} is in the signed configuration manifest but missing"
-                        )),
-                        !disabled.contains(name),
-                        now,
-                    ),
+                    Entry::new(Err(missing_signed(&missing)), !disabled.contains(name), now),
                 );
             }
         }
@@ -607,19 +609,24 @@ impl Manager {
         }
         let running = self.job_of(name).is_some();
         let path = self.directory.join(format!("{name}.toml"));
-        if !path.is_file() {
-            if running {
-                return Err(format!(
-                    "{} is gone; the running {name} goes on until job system stop {name}",
-                    path.display()
-                ));
-            }
-            self.entries.remove(name);
-            self.check_requirements();
-            return Ok(());
+        if running && !path.is_file() {
+            return Err(format!(
+                "{} is gone; the running {name} goes on until job system stop {name}",
+                path.display()
+            ));
         }
         let integrity = crate::manifest::integrity(&self.root, Some(&self.state));
-        let declaration = declaration_of(&path, name, &self.root, &integrity);
+        let declaration = if path.is_file() {
+            declaration_of(&path, name, &self.root, &integrity)
+        } else {
+            let inside = inside(&path, &self.root);
+            if !crate::manifest::missing(&integrity, &self.root).contains(&inside) {
+                self.entries.remove(name);
+                self.check_requirements();
+                return Ok(());
+            }
+            Err(missing_signed(&inside))
+        };
         if running {
             let declaration = declaration
                 .and_then(|declaration| match self.conflict(name, &declaration) {
@@ -1075,7 +1082,13 @@ impl Manager {
         if let Err(error) = &entry.declaration {
             return Err(format!("{name} cannot start: {error}"));
         }
-        if entry.job.is_some() {
+        if let Some(id) = entry.job {
+            if !entry.wanted && !entry.again {
+                entry.again = true;
+                return Ok(format!(
+                    "{name} is stopping (Job {id}); it starts again once that Job ended"
+                ));
+            }
             return Ok(format!("{name} is {} already", entry.phase.word()));
         }
         entry.wanted = true;
@@ -1599,6 +1612,58 @@ mod tests {
         std::fs::write(services.join("seatd.toml"), "run = [\"/usr/bin/seatd\"]\n").unwrap();
         assert_eq!(loaded.start("seatd", 1), Ok("seatd is started".to_owned()));
         assert_eq!(names(&loaded.due(1)), vec!["seatd"]);
+    }
+
+    #[test]
+    fn a_signed_service_file_deleted_after_the_load_is_named_on_job_system_start() {
+        use p256::pkcs8::{EncodePrivateKey, EncodePublicKey, LineEnding};
+        let root =
+            std::env::temp_dir().join(format!("job-services-deleted-{}", std::process::id()));
+        let services = root.join("etc/job/services");
+        std::fs::create_dir_all(&services).unwrap();
+        std::fs::create_dir_all(root.join("usr/share/job")).unwrap();
+        std::fs::create_dir_all(root.join("state")).unwrap();
+        std::fs::write(services.join("sshd.toml"), "run = [\"/usr/bin/sshd\"]\n").unwrap();
+        let key = p256::ecdsa::SigningKey::from_slice(&[9u8; 32]).unwrap();
+        std::fs::write(
+            root.join(crate::manifest::PUBLIC_KEY),
+            key.verifying_key()
+                .to_public_key_pem(LineEnding::LF)
+                .unwrap(),
+        )
+        .unwrap();
+        let pem = key.to_pkcs8_pem(LineEnding::LF).unwrap();
+        let (text, signature) = crate::manifest::sign(&root, &pem, 1).unwrap();
+        std::fs::write(root.join(crate::manifest::MANIFEST), text).unwrap();
+        std::fs::write(root.join(crate::manifest::SIGNATURE), signature).unwrap();
+        let mut loaded = Manager::load(&services, &root, &root.join("run"), &root.join("state"), 0);
+        assert!(loaded.entries["sshd"].declaration.is_ok());
+        std::fs::remove_file(services.join("sshd.toml")).unwrap();
+        assert_eq!(
+            loaded.start("sshd", 1),
+            Err("sshd cannot start: /etc/job/services/sshd.toml is in the signed configuration manifest but missing".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_start_while_the_stop_is_settling_starts_the_service_again() {
+        let mut services = manager(&[("seatd", "run = [\"/usr/bin/seatd\"]\n")]);
+        assert_eq!(names(&services.due(0)), vec!["seatd"]);
+        services.submitted("seatd", Ok(5), 0);
+        assert_eq!(
+            services.stop("seatd", 1),
+            Ok(("seatd is stopped (Job 5)".to_owned(), Some(5)))
+        );
+        assert_eq!(
+            services.start("seatd", 2),
+            Ok("seatd is stopping (Job 5); it starts again once that Job ended".to_owned())
+        );
+        assert!(
+            services
+                .entries
+                .get("seatd")
+                .is_some_and(|entry| entry.again)
+        );
     }
 
     fn manager(files: &[(&str, &str)]) -> Manager {

@@ -629,6 +629,39 @@ fn first_attempt() -> u64 {
 }
 
 impl Job {
+    pub fn recorded(&self) -> Job {
+        Job {
+            restart_at_ms: None,
+            ..self.clone()
+        }
+    }
+
+    pub fn contradiction(&self) -> Option<String> {
+        let state = &self.state;
+        if let Some(finished) = self.finished_ms.filter(|_| !state.terminal()) {
+            return Some(format!(
+                "its state is {state:?} but it finished at {finished}"
+            ));
+        }
+        if let Some(started) = self.started_ms.filter(|_| state.editable()) {
+            return Some(format!(
+                "its state is {state:?} but it started at {started}"
+            ));
+        }
+        if let Some(started) = self.started_ms.filter(|&at| at < self.submitted_ms) {
+            return Some(format!(
+                "it started at {started}, before it was submitted at {}",
+                self.submitted_ms
+            ));
+        }
+        self.finished_ms
+            .zip(self.started_ms)
+            .filter(|(finished, started)| finished < started)
+            .map(|(finished, started)| {
+                format!("it finished at {finished}, before it started at {started}")
+            })
+    }
+
     pub fn update_timing(&mut self, now: u64) {
         let end = self.finished_ms.unwrap_or(now);
         let elapsed = self.started_ms.map_or(0, |start| end.saturating_sub(start));

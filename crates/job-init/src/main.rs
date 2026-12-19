@@ -108,7 +108,7 @@ fn read_signals(fd: libc::c_int, mut each: impl FnMut(Event)) {
     }
 }
 
-const JOBD_SHUTDOWN_MS: u64 = 20_000;
+const JOBD_SHUTDOWN_MS: u64 = 30_000;
 
 fn reap(mut each: impl FnMut(libc::pid_t, libc::c_int)) -> bool {
     loop {
@@ -1367,6 +1367,49 @@ mod tests {
         assert_eq!(silence(0, 71_618, 1000), 1000);
         assert_eq!(silence(29_000, 3_600_000, 100), 29_100);
         assert_eq!(silence(5000, 40, 1000), 5040);
+    }
+
+    #[test]
+    fn a_full_output_pipe_is_read_to_its_end_when_jobd_ends() {
+        let pipe = output_pipe();
+        assert!(pipe.is_some());
+        let Some((read, write)) = pipe else {
+            return;
+        };
+        let capacity = unsafe { libc::fcntl(write, libc::F_GETPIPE_SZ) };
+        let filled = usize::try_from(capacity).unwrap_or(0);
+        let mut written = vec![b'x'; filled];
+        if let Some(last) = written.last_mut() {
+            *last = b'\n';
+        }
+        let sent = unsafe {
+            let flags = libc::fcntl(write, libc::F_GETFL);
+            libc::fcntl(write, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            libc::write(write, written.as_ptr().cast(), written.len())
+        };
+        relay_to_end(read, &mut relay::Relay::new());
+        let mut left = [0u8; 1];
+        let got = unsafe { libc::read(read, left.as_mut_ptr().cast(), left.len()) };
+        unsafe {
+            libc::close(read);
+            libc::close(write);
+        }
+        assert_eq!(usize::try_from(sent).ok(), Some(filled));
+        assert!(filled >= usize::try_from(OUTPUT_PIPE_BYTES).unwrap_or(usize::MAX));
+        assert!(got <= 0);
+    }
+
+    #[test]
+    fn a_jobd_that_never_becomes_ready_ends_three_times_within_the_crash_window() {
+        let ready_ms = conf::settings("")
+            .map(|settings| u64::from(settings.jobd_ready_s).saturating_mul(1000))
+            .unwrap_or(u64::MAX);
+        let idle_pass_ms = 1000;
+        let between_ends = RESTART_LAST_MS
+            .saturating_add(ready_ms)
+            .saturating_add(idle_pass_ms);
+        let gaps = u64::try_from(CRASHES.saturating_sub(1)).unwrap_or(u64::MAX);
+        assert!(between_ends.saturating_mul(gaps) < CRASH_WINDOW_MS);
     }
 
     #[test]

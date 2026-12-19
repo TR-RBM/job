@@ -468,6 +468,11 @@ impl Daemon {
             let Some(job) = store.load_job(id) else {
                 continue;
             };
+            if let Some(contradiction) = job.contradiction() {
+                crate::service::log::warning(&format!(
+                    "job {id}: its record contradicts itself: {contradiction}"
+                ));
+            }
             if job.state.active() && job.supervisor_boot_id.is_none() {
                 return Err(io::Error::other(crate::process::missing_boot_identity()));
             }
@@ -1336,10 +1341,15 @@ impl Daemon {
         }
         if !self.submitting_service
             && !self.elevating
-            && role != crate::users::Role::System
             && spec.declared.identity.is_none()
+            && let Some(account) = identity_account(
+                retry,
+                previous.as_ref().and_then(|job| job.owner),
+                actor,
+                crate::users::role,
+            )
         {
-            match crate::services::identity::resolve_uid(std::path::Path::new("/"), actor) {
+            match crate::services::identity::resolve_uid(std::path::Path::new("/"), account) {
                 Ok(mut identity) => {
                     let admins = crate::users::group_id(crate::users::ADMIN_GROUP);
                     identity.groups.retain(|group| Some(*group) != admins);
@@ -1419,7 +1429,9 @@ impl Daemon {
                 ),
             };
         }
-        if let Some(message) = self.waiting_full(queue_id, actor, existing_id) {
+        if let Some(message) =
+            self.waiting_full_for_attempt(queue_id, retry, previous.as_ref(), actor)
+        {
             return Response::Error { message };
         }
         spec.queue = Some(self.objects.path(queue_id));
@@ -1932,6 +1944,18 @@ impl Daemon {
                 .map_or(0, |path| Tree::counters(&path).written()),
             _ => self.watched.get(&id).map_or(0, |w| w.written),
         }
+    }
+
+    fn waiting_full_for_attempt(
+        &self,
+        queue_id: u64,
+        retry: bool,
+        previous: Option<&Job>,
+        actor: u32,
+    ) -> Option<String> {
+        let owner =
+            owner_of_attempt(retry, previous.and_then(|job| job.owner), actor).unwrap_or(actor);
+        self.waiting_full(queue_id, owner, previous.map(|job| job.id))
     }
 
     fn waiting_full(&self, queue_id: u64, owner: u32, replaced: Option<u64>) -> Option<String> {
@@ -7739,9 +7763,126 @@ fn owner_of_attempt(retry: bool, previous: Option<u32>, actor: u32) -> Option<u3
     }
 }
 
+fn identity_account(
+    retry: bool,
+    previous: Option<u32>,
+    actor: u32,
+    role: impl Fn(u32) -> crate::users::Role,
+) -> Option<u32> {
+    let owner = owner_of_attempt(retry, previous, actor).unwrap_or(actor);
+    (role(owner) != crate::users::Role::System).then_some(owner)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn roles(uid: u32) -> crate::users::Role {
+        match uid {
+            0 | 973 => crate::users::Role::System,
+            1001 => crate::users::Role::Admin,
+            other => crate::users::Role::User(other),
+        }
+    }
+
+    #[test]
+    fn a_new_attempt_runs_as_its_owner_whoever_makes_it() {
+        let service = 973;
+        assert_eq!(
+            identity_account(true, Some(1000), service, roles),
+            Some(1000)
+        );
+        assert_eq!(identity_account(true, Some(0), 1001, roles), None);
+        assert_eq!(identity_account(true, None, 1000, roles), Some(1000));
+        assert_eq!(identity_account(false, None, 1000, roles), Some(1000));
+        assert_eq!(identity_account(false, None, service, roles), None);
+    }
+
+    fn waiting_job(daemon: &Daemon, id: u64, owner: u32, state: State) -> Job {
+        let root = daemon.store.root.clone();
+        let queue_id = daemon.objects.resolve("default").unwrap();
+        let spec = Spec {
+            argv: vec!["true".to_string()],
+            cwd: root.to_path_buf(),
+            session: "test".to_string(),
+            declared: crate::model::Declared::default(),
+            queue: None,
+        };
+        let reservation = daemon.reserve(&spec, &Env { vars: Vec::new() });
+        Job {
+            preempted_for: None,
+            preempted_attempts: 0,
+            owner: Some(owner),
+            dynamic: None,
+            durability: Default::default(),
+            preset_snapshot: None,
+            guard: Vec::new(),
+            marks: Vec::new(),
+            output_mode: None,
+            workload_cgroup: None,
+            admission_snapshot: None,
+            priority_source: None,
+            priority_changes: Vec::new(),
+            aggregate_domains: Vec::new(),
+            applied_resources: Default::default(),
+            resource_sources: Default::default(),
+            suspension: Default::default(),
+            timing: Default::default(),
+            attempt: 1,
+            attempt_submitted_ms: None,
+            submitted_spec: None,
+            requested_spec: None,
+            effective_spec: None,
+            released_ms: None,
+            policy: crate::config::Profile::Ordinary,
+            queue_id: Some(queue_id),
+            id,
+            log: root.join("log"),
+            key: estimate::history_key(&spec),
+            spec,
+            reservation,
+            backend: Backend::Watch,
+            state,
+            submitted_ms: 0,
+            started_ms: None,
+            finished_ms: None,
+            shim_pid: None,
+            shim_start_ticks: None,
+            supervisor_boot_id: None,
+            termination_deadline_ms: None,
+            waited_for: None,
+            restart_at_ms: None,
+            stop: None,
+            result: None,
+            usage: Default::default(),
+            link: None,
+            network: None,
+        }
+    }
+
+    #[test]
+    fn a_new_attempt_counts_against_the_waiting_limit_of_its_owner() {
+        let root = std::env::temp_dir().join(format!("job-waiting-owner-{}", std::process::id()));
+        let store = Store::open(root.clone()).unwrap();
+        let mut daemon = Daemon::new(store, None, &ALL).unwrap();
+        let queue_id = daemon.objects.resolve("default").unwrap();
+        daemon
+            .objects
+            .nodes
+            .get_mut(&queue_id)
+            .unwrap()
+            .config
+            .insert("max_waiting_per_user".to_string(), serde_json::json!(1));
+        let ended = waiting_job(&daemon, 2, 1000, State::Failed);
+        let service = 973;
+        let free = daemon.waiting_full_for_attempt(queue_id, true, Some(&ended), service);
+        let waiting = waiting_job(&daemon, 1, 1000, State::Queued);
+        daemon.jobs.insert(1, waiting);
+        let full = daemon.waiting_full_for_attempt(queue_id, true, Some(&ended), service);
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(free, None);
+        assert!(full.is_some_and(|message| message.contains("max-waiting-per-user is 1")));
+    }
 
     #[test]
     fn a_new_attempt_keeps_the_owner_of_the_job_whoever_makes_it() {

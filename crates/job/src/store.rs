@@ -253,6 +253,7 @@ impl Store {
                 None => read_json(&self.job_file(id))?,
             },
         };
+        job = job.recorded();
         job.log = self.log_file(id);
         if job.state == crate::model::State::Finished {
             job.state = job.outcome();
@@ -511,7 +512,7 @@ pub fn shadowed(written: io::Result<()>) {
 }
 
 pub fn revised(job: &Job) -> Job {
-    let mut saved = job.clone();
+    let mut saved = job.recorded();
     saved.durability.revision = Some(crate::clientif::index::revised(job));
     saved
 }
@@ -658,5 +659,56 @@ mod tests {
         }
         assert_eq!(store.trim_logs(150), vec![1, 2]);
         assert!(store.log_file(3).exists());
+    }
+
+    fn earlier_record(fields: serde_json::Value) -> Job {
+        let mut record = serde_json::json!({
+            "id": 7, "attempt": 2, "queue_id": crate::objects::DEFAULT_QUEUE, "policy": "ordinary",
+            "state": "Queued", "submitted_ms": 100, "released_ms": 100,
+            "started_ms": null, "finished_ms": null, "shim_pid": null, "shim_start_ticks": null,
+            "stop": null, "result": null,
+            "spec": {"argv": ["true"], "cwd": "/", "session": "test", "declared": {"priority": null, "devices": []}},
+            "key": "test", "backend": "Watch", "log": "/unused", "usage": crate::model::Usage::default(),
+            "reservation": {"vector": {"cores_milli": 0, "memory": 0, "pids": 0}, "disk": 0, "devices": [],
+                "cores_source": "Declared", "memory_source": "Unset", "disk_source": "Unset"}
+        });
+        record
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        serde_json::from_value(record).unwrap()
+    }
+
+    #[test]
+    fn a_restart_time_in_an_earlier_record_is_neither_kept_nor_written() {
+        let job = earlier_record(serde_json::json!({"restart_at_ms": 500}));
+        assert_eq!(job.recorded().restart_at_ms, None);
+        let written = serde_json::to_value(revised(&job)).unwrap();
+        assert!(written.get("restart_at_ms").is_none());
+    }
+
+    #[test]
+    fn a_queued_record_with_an_end_time_contradicts_itself() {
+        let job = earlier_record(serde_json::json!({"finished_ms": 200}));
+        assert!(
+            job.contradiction()
+                .is_some_and(|text| text.contains("Queued"))
+        );
+    }
+
+    #[test]
+    fn a_record_that_ends_before_it_starts_contradicts_itself() {
+        let job = earlier_record(serde_json::json!({
+            "state": "Failed", "started_ms": 300, "finished_ms": 200
+        }));
+        assert!(job.contradiction().is_some());
+    }
+
+    #[test]
+    fn an_ended_record_in_order_does_not_contradict_itself() {
+        let job = earlier_record(serde_json::json!({
+            "state": "Succeeded", "started_ms": 150, "finished_ms": 200
+        }));
+        assert_eq!(job.contradiction(), None);
     }
 }
