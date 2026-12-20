@@ -32,16 +32,7 @@ struct Handed {
 }
 
 fn memory_file() -> io::Result<fs::File> {
-    let fd = unsafe {
-        libc::memfd_create(
-            c"job-record".as_ptr(),
-            libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(unsafe { fs::File::from_raw_fd(fd) })
+    job_sys::fs::memory_file(c"job-record", libc::MFD_ALLOW_SEALING).map(fs::File::from)
 }
 
 pub fn sealed_record(job: &Job, env: Option<&Env>) -> io::Result<OwnedFd> {
@@ -51,33 +42,18 @@ pub fn sealed_record(job: &Job, env: Option<&Env>) -> io::Result<OwnedFd> {
     })?;
     let mut file = memory_file()?;
     file.write_all(&bytes)?;
-    if unsafe {
-        libc::fcntl(
-            file.as_raw_fd(),
-            libc::F_ADD_SEALS,
-            RECORD_SEALS | libc::F_SEAL_SEAL,
-        )
-    } < 0
-    {
-        return Err(io::Error::last_os_error());
-    }
+    job_sys::fs::add_seals(file.as_raw_fd(), RECORD_SEALS | libc::F_SEAL_SEAL)?;
     Ok(OwnedFd::from(file))
 }
 
 pub fn handed_record(fd: RawFd) -> io::Result<(Job, Option<Env>)> {
-    let seals = unsafe { libc::fcntl(fd, libc::F_GET_SEALS) };
-    if seals < 0 {
-        return Err(io::Error::last_os_error());
-    }
+    let seals = job_sys::fs::seals(fd)?;
     if seals & RECORD_SEALS != RECORD_SEALS {
         return Err(io::Error::other(
             "the record handed to the supervisor is not sealed",
         ));
     }
-    let mut status: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstat(fd, &mut status) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
+    let status = job_sys::fs::status(fd)?;
     if status.st_size > RECORD_LIMIT {
         return Err(io::Error::other(
             "the record handed to the supervisor is larger than 16 MiB",
@@ -86,6 +62,7 @@ pub fn handed_record(fd: RawFd) -> io::Result<(Job, Option<Env>)> {
     let mut bytes = vec![0u8; status.st_size as usize];
     let mut filled = 0;
     while filled < bytes.len() {
+        // SAFETY: bytes[filled..] is a writable buffer of bytes.len() - filled bytes that lives until the call returns.
         let got = unsafe {
             libc::pread(
                 fd,
@@ -123,14 +100,9 @@ pub fn gate(command: &mut Command) -> io::Result<(Gate, io::PipeReader)> {
     let (reader, writer) = io::pipe()?;
     let fd = reader.as_raw_fd();
     command.arg("--gate").arg(fd.to_string());
-    unsafe {
-        command.pre_exec(move || {
-            if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
+    let inherited = move || job_sys::fs::inherit(fd);
+    // SAFETY: the closure makes one fcntl call, which allocates nothing and takes no lock.
+    unsafe { command.pre_exec(inherited) };
     Ok((Gate(writer), reader))
 }
 
@@ -142,6 +114,7 @@ pub fn released(gate: Option<&str>) -> bool {
     let Some(fd) = gate.and_then(|text| text.parse::<i32>().ok()) else {
         return true;
     };
+    // SAFETY: the parent handed this descriptor to this process for the gate alone, so this process owns it and nothing else here uses it.
     let mut pipe = unsafe { fs::File::from_raw_fd(fd) };
     let mut byte = [0u8; 1];
     if pipe.read_exact(&mut byte).is_err() || byte[0] != GO {
@@ -318,8 +291,7 @@ mod tests {
     fn a_record_over_the_size_bound_is_refused() {
         let file = memory_file().unwrap();
         file.set_len(RECORD_LIMIT as u64 + 1).unwrap();
-        let sealed = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, RECORD_SEALS) };
-        assert_eq!(sealed, 0);
+        job_sys::fs::add_seals(file.as_raw_fd(), RECORD_SEALS).unwrap();
         let refused = handed_record(file.as_raw_fd());
         assert!(refused.is_err_and(|error| error.to_string().contains("16 MiB")));
     }

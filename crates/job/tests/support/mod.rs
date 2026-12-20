@@ -253,21 +253,9 @@ impl Service {
             .stderr(Stdio::from(
                 fs::File::create(root.join("daemon.err")).unwrap(),
             ));
-        unsafe {
-            command.pre_exec(move || {
-                let fd = libc::open(procs.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
-                if fd < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                let result = libc::write(fd, b"0".as_ptr().cast(), 1);
-                let error = std::io::Error::last_os_error();
-                libc::close(fd);
-                if result != 1 {
-                    return Err(error);
-                }
-                Ok(())
-            });
-        }
+        let joined = move || job_sys::fs::write(&procs, b"0");
+        // SAFETY: the closure opens, writes and closes one file, which allocates nothing and takes no lock.
+        unsafe { command.pre_exec(joined) };
         command.spawn().unwrap()
     }
 

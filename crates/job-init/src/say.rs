@@ -58,7 +58,9 @@ pub fn mirror_open() -> bool {
     let Some(paths) = MIRROR_PATHS.get() else {
         return false;
     };
+    // SAFETY: the directory is a NUL-terminated string that lives until the call returns.
     unsafe { libc::mkdir(paths.directory.as_ptr(), 0o755) };
+    // SAFETY: the log path is a NUL-terminated string that lives until the call returns.
     let fd = unsafe {
         libc::open(
             paths.log.as_ptr(),
@@ -74,15 +76,20 @@ pub fn mirror_open() -> bool {
     if fd < 0 {
         return false;
     }
+    // SAFETY: stat holds only numbers, for which all zero bytes are a valid value.
     let mut status: libc::stat = unsafe { core::mem::zeroed() };
+    // SAFETY: status is a stat the call fills, and fd was opened above.
     if unsafe { libc::fstat(fd, &mut status) } == 0 && status.st_size > MIRROR_LIMIT {
+        // SAFETY: ftruncate takes numbers only.
         unsafe { libc::ftruncate(fd, 0) };
     }
     write_all(fd, b"\n== job-init: a new boot ==\n");
+    // SAFETY: the source path is a NUL-terminated string that lives until the call returns.
     let source = unsafe { libc::open(paths.source.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
     if source >= 0 {
         let mut buffer = [0u8; 4096];
         loop {
+            // SAFETY: buffer is a writable buffer of buffer.len() bytes that lives until the call returns.
             let read = unsafe { libc::read(source, buffer.as_mut_ptr().cast(), buffer.len()) };
             let Ok(count) = usize::try_from(read) else {
                 break;
@@ -92,6 +99,7 @@ pub fn mirror_open() -> bool {
             }
             write_all(fd, buffer.get(..count).unwrap_or(&[]));
         }
+        // SAFETY: source was opened above, is owned here, and is not used after this.
         unsafe { libc::close(source) };
     }
     MIRROR.store(fd, Ordering::Relaxed);
@@ -99,6 +107,7 @@ pub fn mirror_open() -> bool {
 }
 
 pub fn open_console() -> bool {
+    // SAFETY: the path is a static NUL-terminated string.
     let fd = unsafe {
         libc::open(
             c"/proc/self/fd/2".as_ptr(),
@@ -247,6 +256,7 @@ pub fn say_again() {
 fn write_all(fd: i32, bytes: &[u8]) {
     let mut rest = bytes;
     while !rest.is_empty() {
+        // SAFETY: rest is a readable buffer of rest.len() bytes that lives until the call returns.
         let written = unsafe { libc::write(fd, rest.as_ptr().cast(), rest.len()) };
         if written <= 0 {
             return;
@@ -259,6 +269,7 @@ fn write_all(fd: i32, bytes: &[u8]) {
 }
 
 pub fn open_sinks(log: Option<&core::ffi::CStr>) {
+    // SAFETY: the path is a static NUL-terminated string.
     let kmsg = unsafe {
         libc::open(
             c"/dev/kmsg".as_ptr(),
@@ -272,6 +283,7 @@ pub fn open_sinks(log: Option<&core::ffi::CStr>) {
 }
 
 pub fn open_log(path: &core::ffi::CStr) {
+    // SAFETY: path is a NUL-terminated string that lives until the call returns.
     let fd = unsafe {
         libc::open(
             path.as_ptr(),
@@ -291,6 +303,7 @@ pub fn close_mirror() {
     MIRROR_CLOSED.store(true, Ordering::Relaxed);
     let fd = MIRROR.swap(-1, Ordering::Relaxed);
     if fd >= 0 {
+        // SAFETY: the swap took fd out of MIRROR, so nothing else uses it after this.
         unsafe { libc::close(fd) };
     }
 }
@@ -298,6 +311,7 @@ pub fn close_mirror() {
 pub fn close_log() {
     let fd = LOG.swap(-1, Ordering::Relaxed);
     if fd >= 0 {
+        // SAFETY: the swap took fd out of LOG, so nothing else uses it after this.
         unsafe { libc::close(fd) };
     }
 }
@@ -467,12 +481,16 @@ mod tests {
     }
     #[test]
     fn the_console_of_process_1_is_its_own_and_fd_2_keeps_its_flags() {
+        // SAFETY: F_GETFL takes numbers only.
         let before = unsafe { libc::fcntl(2, libc::F_GETFL) };
         assert!(open_console());
+        // SAFETY: F_GETFL takes numbers only.
         let own = unsafe { libc::fcntl(console(), libc::F_GETFL) };
         assert_ne!(console(), 2);
         assert_ne!(own & libc::O_NONBLOCK, 0);
-        assert_eq!(unsafe { libc::fcntl(2, libc::F_GETFL) }, before);
+        // SAFETY: F_GETFL takes numbers only.
+        let after = unsafe { libc::fcntl(2, libc::F_GETFL) };
+        assert_eq!(after, before);
     }
 
     #[test]

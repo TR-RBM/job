@@ -1,3 +1,8 @@
+#![expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "a test or a benchmark ends at the first result it does not expect"
+)]
 use std::io::{Read, Write};
 mod records;
 
@@ -1462,7 +1467,7 @@ impl Attached {
     }
 
     fn signal(&self, signal: i32) {
-        assert_eq!(unsafe { libc::kill(self.child.id() as i32, signal) }, 0);
+        assert!(job_sys::process::kill(self.child.id() as i32, signal).is_ok());
     }
 
     fn end(mut self) -> (std::process::ExitStatus, String, String) {
@@ -3389,7 +3394,7 @@ fn per_user_limits_hold_a_second_running_job_and_refuse_a_second_waiting_one() {
 #[test]
 fn a_dynamic_job_runs_under_a_subordinate_uid_that_cannot_read_the_users_files() {
     let subuid = std::fs::read_to_string("/etc/subuid").unwrap_or_default();
-    let uid = unsafe { libc::geteuid() }.to_string();
+    let uid = job_sys::ids::euid().to_string();
     let name = std::env::var("USER").unwrap_or_default();
     let start: Option<u64> = subuid.lines().find_map(|line| {
         let mut fields = line.split(':');

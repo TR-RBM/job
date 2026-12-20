@@ -191,7 +191,9 @@ pub struct Space {
 
 pub fn statvfs_space(path: &Path) -> Option<Space> {
     let c_path = CString::new(path.as_os_str().as_encoded_bytes()).ok()?;
+    // SAFETY: statvfs is plain integers, for which all zero bytes are a valid value.
     let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: c_path is a NUL-terminated string and stat a statvfs; both live until the call returns.
     if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } != 0 {
         return None;
     }

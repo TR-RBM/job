@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -13,36 +13,15 @@ thread_local! {
 }
 
 pub fn of(stream: &UnixStream) -> Option<Peer> {
-    let mut credentials: libc::ucred = unsafe { std::mem::zeroed() };
-    let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    let result = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&mut credentials as *mut libc::ucred).cast(),
-            &mut length,
-        )
-    };
-    (result == 0).then_some(Peer {
+    let credentials = job_sys::socket::peer(stream.as_fd()).ok()?;
+    Some(Peer {
         uid: credentials.uid,
         pid: credentials.pid,
     })
 }
 
 fn pidfd(stream: &UnixStream) -> Option<OwnedFd> {
-    let mut fd: libc::c_int = -1;
-    let mut length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-    let result = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERPIDFD,
-            (&mut fd as *mut libc::c_int).cast(),
-            &mut length,
-        )
-    };
-    (result == 0 && fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) })
+    job_sys::socket::peer_pidfd(stream.as_fd()).ok()
 }
 
 fn pid_of(pidfd: &OwnedFd) -> Option<i32> {
@@ -56,16 +35,10 @@ fn pid_of(pidfd: &OwnedFd) -> Option<i32> {
 }
 
 fn alive(pidfd: &OwnedFd) -> bool {
-    let sent = unsafe {
-        libc::syscall(
-            libc::SYS_pidfd_send_signal,
-            pidfd.as_raw_fd(),
-            0,
-            std::ptr::null::<libc::siginfo_t>(),
-            0u32,
-        )
-    };
-    sent == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    match job_sys::process::signal_pidfd(pidfd.as_raw_fd(), 0) {
+        Ok(()) => true,
+        Err(error) => error.raw_os_error() == Some(libc::EPERM),
+    }
 }
 
 pub struct Bound(OwnedFd);
@@ -120,10 +93,8 @@ mod tests {
 
     #[test]
     fn a_live_process_of_another_user_counts_as_alive() {
-        let init = unsafe { libc::syscall(libc::SYS_pidfd_open, 1, 0) };
-        assert!(init >= 0);
-        let pidfd = unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(init as i32) };
-        if unsafe { libc::geteuid() } != 0 {
+        let pidfd = job_sys::process::pidfd(1).unwrap();
+        if job_sys::ids::euid() != 0 {
             assert!(alive(&pidfd));
         }
     }
@@ -149,14 +120,14 @@ mod tests {
         let directory = std::env::temp_dir().join(format!("job-peer-{}", std::process::id()));
         let _ = std::fs::remove_file(&directory);
         let listener = std::os::unix::net::UnixListener::bind(&directory).unwrap();
+        // SAFETY: glibc keeps its allocator usable in a forked child, and the child only connects and exits, taking no other lock.
         let pid = unsafe { libc::fork() };
         if pid == 0 {
             let connected = UnixStream::connect(&directory).is_ok();
-            unsafe { libc::_exit(i32::from(!connected)) };
+            job_sys::process::exit_now(i32::from(!connected));
         }
         let (stream, _) = listener.accept().unwrap();
-        let mut status = 0;
-        unsafe { libc::waitpid(pid, &mut status, 0) };
+        let _ = job_sys::process::wait(pid, 0);
         let _ = std::fs::remove_file(&directory);
         assert!(bind(&stream, pid).is_err());
     }

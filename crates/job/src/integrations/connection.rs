@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -13,7 +13,6 @@ use super::Shared;
 use crate::clientif::scoped::{self, Grant};
 use crate::integrations::{Integration, Kind, message};
 
-const SO_PEERPIDFD: libc::c_int = 77;
 const GREETING_BYTES: u64 = 65536;
 const GREETING_WAIT: Duration = Duration::from_secs(10);
 const HEARTBEAT: Duration = Duration::from_secs(5);
@@ -94,6 +93,7 @@ pub(super) fn settle(shared: &Shared) {
             )),
         },
         (Some(listener), false) => {
+            // SAFETY: shutdown takes numbers only and touches no memory.
             unsafe { libc::shutdown(listener.as_raw_fd(), libc::SHUT_RDWR) };
             let _ = std::fs::remove_file(&state.path);
             state.listener = None;
@@ -136,7 +136,7 @@ fn open_parent(path: &Path, state_root: &Path) -> Option<u32> {
     }
     let meta = std::fs::metadata(parent).ok()?;
     let mode = meta.mode() & 0o7777;
-    if meta.uid() != unsafe { libc::geteuid() } || mode & 0o011 == 0o011 {
+    if meta.uid() != job_sys::ids::euid() || mode & 0o011 == 0o011 {
         return None;
     }
     std::fs::set_permissions(parent, std::fs::Permissions::from_mode(mode | 0o011)).ok()?;
@@ -185,21 +185,11 @@ pub(super) struct Peer {
 
 fn peer(stream: &UnixStream) -> Option<Peer> {
     let found = crate::durability::peer::of(stream)?;
-    let mut fd: libc::c_int = -1;
-    let mut length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-    let result = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            SO_PEERPIDFD,
-            (&mut fd as *mut libc::c_int).cast(),
-            &mut length,
-        )
-    };
-    let pidfd = (result == 0 && fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) });
+    let pidfd = job_sys::socket::peer_pidfd(stream.as_fd()).ok();
     let inode = pidfd.as_ref().and_then(|pidfd| {
-        let mut status: libc::stat = unsafe { std::mem::zeroed() };
-        (unsafe { libc::fstat(pidfd.as_raw_fd(), &mut status) } == 0).then_some(status.st_ino)
+        job_sys::fs::status(pidfd.as_raw_fd())
+            .ok()
+            .map(|status| status.st_ino)
     });
     Some(Peer {
         uid: found.uid,
@@ -338,9 +328,7 @@ fn serve(shared: &Arc<Shared>, mut stream: UnixStream) {
     let mut line = std::str::from_utf8(&bytes)
         .map(str::to_owned)
         .unwrap_or_default();
-    bytes
-        .iter_mut()
-        .for_each(|byte| unsafe { std::ptr::write_volatile(byte, 0) });
+    job_sys::memory::wipe(&mut bytes);
     if !line.ends_with('\n') {
         wipe(&mut line);
         refuse(
@@ -461,12 +449,13 @@ fn peer_ended(peer: &Peer) -> bool {
     let Some(pidfd) = &peer.pidfd else {
         return false;
     };
-    let mut poll = libc::pollfd {
+    let mut poll = [libc::pollfd {
         fd: pidfd.as_raw_fd(),
         events: libc::POLLIN,
         revents: 0,
-    };
-    unsafe { libc::poll(&mut poll, 1, 0) == 1 && poll.revents & libc::POLLIN != 0 }
+    }];
+    job_sys::process::poll(&mut poll, 0).is_ok_and(|ready| ready == 1)
+        && poll[0].revents & libc::POLLIN != 0
 }
 
 const PUMP: Duration = Duration::from_millis(200);
@@ -508,9 +497,7 @@ fn greeting_bytes(stream: &UnixStream) -> std::io::Result<Vec<u8>> {
 
 fn wipe(text: &mut String) {
     let mut bytes = std::mem::take(text).into_bytes();
-    bytes
-        .iter_mut()
-        .for_each(|byte| unsafe { std::ptr::write_volatile(byte, 0) });
+    job_sys::memory::wipe(&mut bytes);
 }
 
 fn send(stream: &mut UnixStream, line: &str) -> bool {
@@ -523,32 +510,10 @@ fn send_with(stream: &mut UnixStream, line: &str, descriptor: Option<&OwnedFd>) 
     };
     let mut bytes = line.as_bytes().to_vec();
     bytes.push(b'\n');
-    let mut iov = libc::iovec {
-        iov_base: bytes.as_mut_ptr().cast(),
-        iov_len: bytes.len(),
-    };
-    let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::c_int>() as u32) } as usize;
-    let mut control = vec![0u8; space];
-    let mut header: libc::msghdr = unsafe { std::mem::zeroed() };
-    header.msg_iov = &mut iov;
-    header.msg_iovlen = 1;
-    header.msg_control = control.as_mut_ptr().cast();
-    header.msg_controllen = space as _;
-    unsafe {
-        let first = libc::CMSG_FIRSTHDR(&header);
-        (*first).cmsg_level = libc::SOL_SOCKET;
-        (*first).cmsg_type = libc::SCM_RIGHTS;
-        (*first).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<libc::c_int>() as u32) as _;
-        std::ptr::write_unaligned(
-            libc::CMSG_DATA(first).cast::<libc::c_int>(),
-            descriptor.as_raw_fd(),
-        );
+    match job_sys::socket::send(stream.as_fd(), &bytes, &[descriptor.as_fd()]) {
+        Ok(sent) if sent > 0 => stream.write_all(&bytes[sent..]).is_ok(),
+        _ => false,
     }
-    let sent = unsafe { libc::sendmsg(stream.as_raw_fd(), &header, libc::MSG_NOSIGNAL) };
-    if sent <= 0 {
-        return false;
-    }
-    stream.write_all(&bytes[sent as usize..]).is_ok()
 }
 
 fn respond(

@@ -210,29 +210,36 @@ impl Condition {
 fn own_addresses() -> Vec<std::net::IpAddr> {
     let mut found = Vec::new();
     let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: list is a pointer that lives until the call returns, which the call sets to its own list.
     if unsafe { libc::getifaddrs(&mut list) } != 0 {
         return found;
     }
     let mut entry = list;
     while !entry.is_null() {
+        // SAFETY: entry is a non-null node of the list getifaddrs made, which stays valid until freeifaddrs.
         let address = unsafe { (*entry).ifa_addr };
         if !address.is_null() {
+            // SAFETY: address is a non-null sockaddr of the list, valid until freeifaddrs.
             match i32::from(unsafe { (*address).sa_family }) {
                 libc::AF_INET => {
+                    // SAFETY: an AF_INET entry's address is a sockaddr_in, valid until freeifaddrs.
                     let v4 = unsafe { &*address.cast::<libc::sockaddr_in>() };
                     found.push(std::net::IpAddr::from(
                         u32::from_be(v4.sin_addr.s_addr).to_be_bytes(),
                     ));
                 }
                 libc::AF_INET6 => {
+                    // SAFETY: an AF_INET6 entry's address is a sockaddr_in6, valid until freeifaddrs.
                     let v6 = unsafe { &*address.cast::<libc::sockaddr_in6>() };
                     found.push(std::net::IpAddr::from(v6.sin6_addr.s6_addr));
                 }
                 _ => {}
             }
         }
+        // SAFETY: entry is a non-null node of the list, valid until freeifaddrs.
         entry = unsafe { (*entry).ifa_next };
     }
+    // SAFETY: list came from getifaddrs, is freed once, and no pointer into it is used after this.
     unsafe { libc::freeifaddrs(list) };
     found
 }

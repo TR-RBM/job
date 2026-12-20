@@ -188,8 +188,7 @@ fn ticks(text: &str) -> Option<u64> {
 }
 
 fn ticks_per_second() -> u64 {
-    let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-    if ticks > 0 { ticks as u64 } else { 100 }
+    job_sys::process::clock_ticks().unwrap_or(100)
 }
 
 struct Counted {
@@ -337,7 +336,7 @@ static NEXT: AtomicU64 = AtomicU64::new(1);
 static KEPT: Mutex<VecDeque<Kept>> = Mutex::new(VecDeque::new());
 
 pub fn keep(reading: Reading) -> (u64, Arc<Reading>) {
-    let number = NEXT.fetch_add(1, Ordering::SeqCst);
+    let number = NEXT.fetch_add(1, Ordering::Relaxed);
     let reading = Arc::new(reading);
     let mut kept = KEPT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     kept.retain(|entry| entry.made.elapsed() < KEPT_FOR);

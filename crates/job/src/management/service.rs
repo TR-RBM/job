@@ -536,7 +536,10 @@ impl Daemon {
         Ok(change)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is a separate input of the call; no existing type groups them"
+    )]
     pub(super) fn apply_change(
         &mut self,
         staged: &[Staged],
@@ -590,7 +593,10 @@ impl Daemon {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is a separate input of the call; no existing type groups them"
+    )]
     pub(crate) fn commit_parts(
         &mut self,
         label: &str,

@@ -88,12 +88,13 @@ pub fn command(rest: &[String]) -> Result<ExitCode, String> {
             &[("pid", named.pid.to_string()), ("error", error.to_string())],
         )
     })?;
-    let mut poll = libc::pollfd {
+    let mut poll = [libc::pollfd {
         fd: handle.as_raw_fd(),
         events: libc::POLLIN,
         revents: 0,
-    };
-    let ended = unsafe { libc::poll(&mut poll, 1, STOP_WAIT.as_millis() as i32) } > 0;
+    }];
+    let ended = job_sys::process::poll(&mut poll, STOP_WAIT.as_millis() as i32)
+        .is_ok_and(|ready| ready > 0);
     if !ended {
         return Err(message(
             "the service (pid {pid}) did not end within {seconds} s after SIGTERM; its log says why",

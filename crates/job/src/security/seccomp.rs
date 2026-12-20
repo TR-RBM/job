@@ -294,13 +294,13 @@ mod tests {
     use super::*;
 
     fn in_child(check: impl FnOnce() -> bool) -> bool {
+        // SAFETY: the test child may take a lock another test thread held at the fork; it then hangs and the test fails, without touching the parent's memory.
         let pid = unsafe { libc::fork() };
         if pid == 0 {
             let passed = check();
-            unsafe { libc::_exit(if passed { 0 } else { 1 }) };
+            job_sys::process::exit_now(if passed { 0 } else { 1 });
         }
-        let mut status = 0;
-        unsafe { libc::waitpid(pid, &mut status, 0) };
+        let status = job_sys::process::wait(pid, 0).map_or(-1, |(_, status)| status);
         libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0
     }
 
@@ -309,16 +309,17 @@ mod tests {
             len: program.len() as u16,
             filter: program.as_ptr() as *mut libc::sock_filter,
         };
-        unsafe {
-            libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0
-                && libc::prctl(
+        job_sys::process::no_new_privileges().is_ok()
+            // SAFETY: fprog points at program, which lives until the call returns, and len is its length.
+            && unsafe {
+                libc::prctl(
                     libc::PR_SET_SECCOMP,
                     libc::SECCOMP_MODE_FILTER,
                     &fprog as *const libc::sock_fprog,
                     0,
                     0,
-                ) == 0
-        }
+                )
+            } == 0
     }
 
     #[test]
@@ -327,6 +328,7 @@ mod tests {
         let program = compile(&deny).unwrap();
         assert!(in_child(|| {
             installed(&program)
+                // SAFETY: unshare takes flags only and touches no memory.
                 && unsafe { libc::unshare(libc::CLONE_NEWUSER) } != 0
                 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
                 && std::process::Command::new("/usr/bin/true")
@@ -355,20 +357,40 @@ mod tests {
         let refused = |result: libc::c_int| {
             result < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
         };
-        let passed = in_child(|| unsafe {
-            installed(&program)
-                && refused(libc::chmod(existing.as_ptr(), 0o4755))
-                && refused(libc::fchmodat(libc::AT_FDCWD, existing.as_ptr(), 0o2755, 0))
-                && libc::chmod(existing.as_ptr(), 0o755) == 0
-                && refused(libc::open(
-                    created.as_ptr(),
-                    libc::O_CREAT | libc::O_WRONLY,
-                    0o4755,
-                ))
-                && libc::open(plain.as_ptr(), libc::O_CREAT | libc::O_WRONLY, 0o644) >= 0
-                && refused(libc::mkdir(directory.as_ptr(), 0o2755))
-                && libc::syscall(437, libc::AT_FDCWD, existing.as_ptr(), 0usize, 0usize) < 0
-                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOSYS)
+        let passed = in_child(|| {
+            if !installed(&program) {
+                return false;
+            }
+            // SAFETY: existing is a NUL-terminated CString that lives until the call returns.
+            if !refused(unsafe { libc::chmod(existing.as_ptr(), 0o4755) }) {
+                return false;
+            }
+            // SAFETY: existing is a NUL-terminated CString that lives until the call returns.
+            if !refused(unsafe { libc::fchmodat(libc::AT_FDCWD, existing.as_ptr(), 0o2755, 0) }) {
+                return false;
+            }
+            // SAFETY: existing is a NUL-terminated CString that lives until the call returns.
+            if unsafe { libc::chmod(existing.as_ptr(), 0o755) } != 0 {
+                return false;
+            }
+            // SAFETY: created is a NUL-terminated CString that lives until the call returns.
+            let opened =
+                unsafe { libc::open(created.as_ptr(), libc::O_CREAT | libc::O_WRONLY, 0o4755) };
+            if !refused(opened) {
+                return false;
+            }
+            // SAFETY: plain is a NUL-terminated CString that lives until the call returns.
+            if unsafe { libc::open(plain.as_ptr(), libc::O_CREAT | libc::O_WRONLY, 0o644) } < 0 {
+                return false;
+            }
+            // SAFETY: directory is a NUL-terminated CString that lives until the call returns.
+            if !refused(unsafe { libc::mkdir(directory.as_ptr(), 0o2755) }) {
+                return false;
+            }
+            // SAFETY: existing is a NUL-terminated CString that lives until the call returns. and the other arguments are numbers.
+            let changed =
+                unsafe { libc::syscall(437, libc::AT_FDCWD, existing.as_ptr(), 0usize, 0usize) };
+            changed < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOSYS)
         });
         let _ = std::fs::remove_file(&file);
         let _ = std::fs::remove_file(place.join("plain"));
@@ -386,29 +408,47 @@ mod tests {
             result < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
         };
         let (kind, description, payload) = (c"user", c"job-keyring-test", b"secret");
-        assert!(in_child(|| unsafe {
-            installed(&program)
-                && refused(libc::syscall(
+        assert!(in_child(|| {
+            if !installed(&program) {
+                return false;
+            }
+            // SAFETY: KEYCTL_GET_KEYRING_ID takes numbers only.
+            let got = unsafe {
+                libc::syscall(
                     libc::SYS_keyctl,
                     libc::KEYCTL_GET_KEYRING_ID,
                     libc::KEY_SPEC_USER_KEYRING,
                     0,
-                ))
-                && refused(libc::syscall(
+                )
+            };
+            if !refused(got) {
+                return false;
+            }
+            // SAFETY: kind and description are static NUL-terminated strings, and payload is a static buffer of payload.len() bytes.
+            let added = unsafe {
+                libc::syscall(
                     libc::SYS_add_key,
                     kind.as_ptr(),
                     description.as_ptr(),
                     payload.as_ptr(),
                     payload.len(),
                     libc::KEY_SPEC_USER_KEYRING,
-                ))
-                && refused(libc::syscall(
+                )
+            };
+            if !refused(added) {
+                return false;
+            }
+            // SAFETY: kind and description are static NUL-terminated strings, and the callout is null.
+            let requested = unsafe {
+                libc::syscall(
                     libc::SYS_request_key,
                     kind.as_ptr(),
                     description.as_ptr(),
                     std::ptr::null::<libc::c_char>(),
                     0,
-                ))
+                )
+            };
+            refused(requested)
         }));
     }
 
@@ -416,8 +456,9 @@ mod tests {
     fn without_the_entry_a_user_namespace_is_not_refused_by_the_filter() {
         let deny = Deny::try_from("bpf".to_owned()).unwrap();
         let program = compile(&deny).unwrap();
-        assert!(in_child(
-            || installed(&program) && unsafe { libc::unshare(libc::CLONE_NEWUSER) } == 0
-        ));
+        assert!(in_child(|| {
+            // SAFETY: unshare takes flags only and touches no memory.
+            installed(&program) && unsafe { libc::unshare(libc::CLONE_NEWUSER) } == 0
+        }));
     }
 }

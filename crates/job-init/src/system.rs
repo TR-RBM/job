@@ -156,8 +156,14 @@ const DEV_LINKS: [(&CStr, &CStr); 4] = [
     (c"/proc/self/fd/2", c"/dev/stderr"),
 ];
 
+pub fn exists(path: &CStr) -> bool {
+    // SAFETY: path is a NUL-terminated string that lives until the call returns.
+    unsafe { libc::access(path.as_ptr(), libc::F_OK) == 0 }
+}
+
 pub fn dev_links() {
     for (target, link) in DEV_LINKS {
+        // SAFETY: target and link are static NUL-terminated strings.
         unsafe { libc::symlink(target.as_ptr(), link.as_ptr()) };
     }
 }
@@ -305,6 +311,7 @@ pub fn partition_links(needed: &[String], wait_s: u32) {
 }
 
 pub fn close_root() {
+    // SAFETY: the path is a static NUL-terminated string.
     if unsafe { libc::chmod(c"/".as_ptr(), 0o755) } != 0 {
         say!(
             "the root directory could not be set to mode 755: errno {}",
@@ -315,6 +322,7 @@ pub fn close_root() {
 
 pub fn mount_api() -> Result<(), &'static CStr> {
     for mount in &MOUNTS {
+        // SAFETY: the target is a static NUL-terminated string.
         unsafe { libc::mkdir(mount.target.as_ptr(), 0o755) };
         if is_mount_point(mount.target) {
             continue;
@@ -324,6 +332,7 @@ pub fn mount_api() -> Result<(), &'static CStr> {
         } else {
             mount.data.as_ptr().cast()
         };
+        // SAFETY: source, target and kind are static NUL-terminated strings, and data is null or one too.
         let done = unsafe {
             libc::mount(
                 mount.source.as_ptr(),
@@ -352,7 +361,9 @@ pub fn mount_api() -> Result<(), &'static CStr> {
 }
 
 fn mount_root(target: &CStr) -> Option<bool> {
+    // SAFETY: statx holds only numbers, for which all zero bytes are a valid value.
     let mut found: libc::statx = unsafe { core::mem::zeroed() };
+    // SAFETY: target is a NUL-terminated string that lives until the call returns, and found is a statx the call fills.
     let done = unsafe {
         libc::statx(
             libc::AT_FDCWD,
@@ -384,12 +395,14 @@ fn differs_from_parent(target: &CStr) -> bool {
     for (slot, byte) in parent_path.iter_mut().zip(parent) {
         *slot = *byte;
     }
+    // SAFETY: stat holds only numbers, for which all zero bytes are a valid value.
     let mut own: libc::stat = unsafe { core::mem::zeroed() };
+    // SAFETY: stat holds only numbers, for which all zero bytes are a valid value.
     let mut above: libc::stat = unsafe { core::mem::zeroed() };
-    let ok = unsafe {
-        libc::stat(target.as_ptr(), &mut own) == 0
-            && libc::stat(parent_path.as_ptr().cast(), &mut above) == 0
-    };
+    // SAFETY: target is a NUL-terminated string that lives until the call returns, and own is a stat the call fills.
+    let own_read = unsafe { libc::stat(target.as_ptr(), &mut own) } == 0;
+    // SAFETY: parent_path holds the parent and is zero after it, so it is NUL-terminated; above is a stat the call fills.
+    let ok = own_read && unsafe { libc::stat(parent_path.as_ptr().cast(), &mut above) } == 0;
     ok && (own.st_dev != above.st_dev || own.st_ino == above.st_ino)
 }
 
@@ -400,6 +413,7 @@ fn read_all(fd: libc::c_int, buffer: &mut [u8]) -> Result<usize, i32> {
         if rest.is_empty() {
             return Ok(used);
         }
+        // SAFETY: rest is a writable buffer of rest.len() bytes that lives until the call returns.
         let count = unsafe { libc::read(fd, rest.as_mut_ptr().cast(), rest.len()) };
         match usize::try_from(count) {
             Ok(0) => return Ok(used),
@@ -410,17 +424,21 @@ fn read_all(fd: libc::c_int, buffer: &mut [u8]) -> Result<usize, i32> {
 }
 
 pub fn read_small(path: &CStr, buffer: &mut [u8]) -> Result<usize, i32> {
+    // SAFETY: path is a NUL-terminated string that lives until the call returns.
     let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
     if fd < 0 {
         return Err(errno());
     }
     let outcome = read_all(fd, buffer);
+    // SAFETY: fd was opened above, is owned here, and is not used after this.
     unsafe { libc::close(fd) };
     outcome
 }
 
 fn plain_file(fd: libc::c_int) -> Result<(), i32> {
+    // SAFETY: stat holds only numbers, for which all zero bytes are a valid value.
     let mut found: libc::stat = unsafe { core::mem::zeroed() };
+    // SAFETY: found is a stat the call fills; a bad fd only makes the call fail.
     if unsafe { libc::fstat(fd, &mut found) } != 0 {
         Err(errno())
     } else if found.st_mode & libc::S_IFMT != libc::S_IFREG {
@@ -435,11 +453,13 @@ fn plain_file(fd: libc::c_int) -> Result<(), i32> {
 const FOREIGN: libc::c_int = libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
 
 pub fn read_foreign(path: &CStr, buffer: &mut [u8]) -> Result<usize, i32> {
+    // SAFETY: path is a NUL-terminated string that lives until the call returns.
     let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | FOREIGN) };
     if fd < 0 {
         return Err(errno());
     }
     let outcome = plain_file(fd).and_then(|()| read_all(fd, buffer));
+    // SAFETY: fd was opened above, is owned here, and is not used after this.
     unsafe { libc::close(fd) };
     outcome
 }
@@ -453,6 +473,7 @@ pub enum Keep {
 fn write_all(fd: libc::c_int, bytes: &[u8]) -> Result<(), i32> {
     let mut rest = bytes;
     while !rest.is_empty() {
+        // SAFETY: rest is a readable buffer of rest.len() bytes that lives until the call returns.
         let count = unsafe { libc::write(fd, rest.as_ptr().cast(), rest.len()) };
         match usize::try_from(count) {
             Ok(0) => return Err(libc::EIO),
@@ -464,6 +485,7 @@ fn write_all(fd: libc::c_int, bytes: &[u8]) -> Result<(), i32> {
 }
 
 pub fn write_small(path: &CStr, bytes: &[u8], mode: libc::mode_t, keep: Keep) -> Result<(), i32> {
+    // SAFETY: path is a NUL-terminated string that lives until the call returns.
     let fd = unsafe {
         libc::open(
             path.as_ptr(),
@@ -478,12 +500,14 @@ pub fn write_small(path: &CStr, bytes: &[u8], mode: libc::mode_t, keep: Keep) ->
 }
 
 pub fn write_fresh(path: &CStr, bytes: &[u8], mode: libc::mode_t, keep: Keep) -> Result<(), i32> {
+    // SAFETY: path is a NUL-terminated string that lives until the call returns.
     if unsafe { libc::unlink(path.as_ptr()) } != 0 {
         let error = errno();
         if error != libc::ENOENT {
             return Err(error);
         }
     }
+    // SAFETY: path is a NUL-terminated string that lives until the call returns.
     let fd = unsafe {
         libc::open(
             path.as_ptr(),
@@ -495,6 +519,7 @@ pub fn write_fresh(path: &CStr, bytes: &[u8], mode: libc::mode_t, keep: Keep) ->
         return Err(errno());
     }
     if let Err(error) = plain_file(fd) {
+        // SAFETY: fd was opened above, is owned here, and is not used after this.
         unsafe { libc::close(fd) };
         return Err(error);
     }
@@ -503,9 +528,11 @@ pub fn write_fresh(path: &CStr, bytes: &[u8], mode: libc::mode_t, keep: Keep) ->
 
 fn finish(fd: libc::c_int, bytes: &[u8], keep: Keep) -> Result<(), i32> {
     let mut outcome = write_all(fd, bytes);
+    // SAFETY: fsync takes a number only.
     if outcome.is_ok() && keep == Keep::Durable && unsafe { libc::fsync(fd) } != 0 {
         outcome = Err(errno());
     }
+    // SAFETY: the caller hands over fd, which is not used after this.
     if unsafe { libc::close(fd) } != 0 && outcome.is_ok() {
         outcome = Err(errno());
     }
@@ -525,26 +552,32 @@ pub fn set_hostname() {
     if name.is_empty() || name.len() > 64 {
         return;
     }
+    // SAFETY: name is a readable buffer of name.len() bytes that lives until the call returns.
     if unsafe { libc::sethostname(name.as_ptr().cast(), name.len()) } != 0 {
         say!("setting the host name failed: errno {}", errno());
     }
 }
 
 pub fn loopback_up() {
+    // SAFETY: socket takes numbers only.
     let socket = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
     if socket < 0 {
         say!("no socket for the loopback interface: errno {}", errno());
         return;
     }
+    // SAFETY: ifreq holds a name and a union of numbers, for which all zero bytes are a valid value.
     let mut request: libc::ifreq = unsafe { core::mem::zeroed() };
     for (slot, byte) in request.ifr_name.iter_mut().zip(b"lo") {
         *slot = *byte as libc::c_char;
     }
-    let ok = unsafe {
-        libc::ioctl(socket, libc::SIOCGIFFLAGS, &mut request) == 0 && {
-            request.ifr_ifru.ifru_flags |= libc::IFF_UP as libc::c_short;
-            libc::ioctl(socket, libc::SIOCSIFFLAGS, &request) == 0
-        }
+    // SAFETY: request is an ifreq with a NUL-terminated name, which SIOCGIFFLAGS fills.
+    let read = unsafe { libc::ioctl(socket, libc::SIOCGIFFLAGS, &mut request) } == 0;
+    let ok = read && {
+        // SAFETY: SIOCGIFFLAGS filled the flags member of the union.
+        let flags = unsafe { request.ifr_ifru.ifru_flags };
+        request.ifr_ifru.ifru_flags = flags | libc::IFF_UP as libc::c_short;
+        // SAFETY: request is the ifreq read above with the flags set, and the call only reads it.
+        unsafe { libc::ioctl(socket, libc::SIOCSIFFLAGS, &request) == 0 }
     };
     if !ok {
         say!(
@@ -552,6 +585,7 @@ pub fn loopback_up() {
             errno()
         );
     }
+    // SAFETY: socket was opened above, is owned here, and is not used after this.
     unsafe { libc::close(socket) };
 }
 
@@ -593,6 +627,7 @@ fn fill_random(buffer: &mut [u8]) -> Result<(), i32> {
         if rest.is_empty() {
             return Ok(());
         }
+        // SAFETY: rest is a writable buffer of rest.len() bytes that lives until the call returns.
         let got = unsafe { libc::getrandom(rest.as_mut_ptr().cast(), rest.len(), flags) };
         match usize::try_from(got) {
             Ok(0) => return Err(libc::EIO),
@@ -609,7 +644,9 @@ fn fill_random(buffer: &mut [u8]) -> Result<(), i32> {
 type SeedFailure = (&'static str, i32);
 
 fn private_directory(directory: &CStr) -> Result<libc::c_int, SeedFailure> {
+    // SAFETY: directory is a NUL-terminated string that lives until the call returns.
     unsafe { libc::mkdir(directory.as_ptr(), 0o700) };
+    // SAFETY: directory is a NUL-terminated string that lives until the call returns.
     let fd = unsafe {
         libc::open(
             directory.as_ptr(),
@@ -619,11 +656,14 @@ fn private_directory(directory: &CStr) -> Result<libc::c_int, SeedFailure> {
     if fd < 0 {
         return Err(("opening the seed directory", errno()));
     }
+    // SAFETY: stat holds only numbers, for which all zero bytes are a valid value.
     let mut found: libc::stat = unsafe { core::mem::zeroed() };
+    // SAFETY: found is a stat the call fills, and fd was opened above.
     let failure = if unsafe { libc::fstat(fd, &mut found) } != 0 {
         Some(("reading the owner of the seed directory", errno()))
-    } else if found.st_uid != unsafe { libc::geteuid() } {
+    } else if found.st_uid != job_sys::ids::euid() {
         Some(("the seed directory belongs to another user", libc::EPERM))
+    // SAFETY: fchmod takes numbers only, and fd was opened above.
     } else if unsafe { libc::fchmod(fd, 0o700) } != 0 {
         Some(("making the seed directory private", errno()))
     } else {
@@ -632,6 +672,7 @@ fn private_directory(directory: &CStr) -> Result<libc::c_int, SeedFailure> {
     match failure {
         None => Ok(fd),
         Some(failure) => {
+            // SAFETY: fd was opened above, is owned here, and is not used after this.
             unsafe { libc::close(fd) };
             Err(failure)
         }
@@ -639,6 +680,7 @@ fn private_directory(directory: &CStr) -> Result<libc::c_int, SeedFailure> {
 }
 
 fn take_old_seed(directory: libc::c_int, old: &mut [u8]) -> Result<usize, i32> {
+    // SAFETY: the name is a static NUL-terminated string.
     let fd = unsafe { libc::openat(directory, SEED_FILE.as_ptr(), libc::O_RDONLY | FOREIGN) };
     let taken = if fd < 0 {
         match errno() {
@@ -647,17 +689,19 @@ fn take_old_seed(directory: libc::c_int, old: &mut [u8]) -> Result<usize, i32> {
         }
     } else {
         let read = plain_file(fd).and_then(|()| read_all(fd, old));
+        // SAFETY: fd was opened above, is owned here, and is not used after this.
         unsafe { libc::close(fd) };
         read
     };
-    unsafe {
-        libc::unlinkat(directory, SEED_FILE.as_ptr(), 0);
-        libc::fsync(directory);
-    }
+    // SAFETY: the name is a static NUL-terminated string.
+    unsafe { libc::unlinkat(directory, SEED_FILE.as_ptr(), 0) };
+    // SAFETY: fsync takes a number only.
+    unsafe { libc::fsync(directory) };
     taken
 }
 
 fn mix_in(pool: &CStr, bytes: &[u8]) -> Result<(), i32> {
+    // SAFETY: pool is a NUL-terminated string that lives until the call returns.
     let fd = unsafe { libc::open(pool.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC) };
     if fd < 0 {
         return Err(errno());
@@ -666,6 +710,7 @@ fn mix_in(pool: &CStr, bytes: &[u8]) -> Result<(), i32> {
 }
 
 fn store_seed(directory: libc::c_int, bytes: &[u8]) -> Result<(), i32> {
+    // SAFETY: the name is a static NUL-terminated string.
     let fd = unsafe {
         libc::openat(
             directory,
@@ -678,6 +723,7 @@ fn store_seed(directory: libc::c_int, bytes: &[u8]) -> Result<(), i32> {
         return Err(errno());
     }
     finish(fd, bytes, Keep::Durable)?;
+    // SAFETY: fsync takes a number only.
     if unsafe { libc::fsync(directory) } != 0 {
         return Err(errno());
     }
@@ -708,6 +754,7 @@ fn renew_seed_within(directory: libc::c_int, pool: &CStr) -> Result<Seed, SeedFa
 fn renew_seed_in(directory: &CStr, pool: &CStr) -> Result<Seed, SeedFailure> {
     let fd = private_directory(directory)?;
     let outcome = renew_seed_within(fd, pool);
+    // SAFETY: private_directory handed over fd, which is not used after this.
     unsafe { libc::close(fd) };
     outcome
 }
@@ -747,17 +794,19 @@ pub fn prepare_cgroups() {
             );
         }
     }
-    unsafe {
-        libc::mkdir(c"/sys/fs/cgroup/job".as_ptr(), 0o755);
-        libc::mkdir(c"/sys/fs/cgroup/job/daemon".as_ptr(), 0o755);
-    }
+    // SAFETY: the path is a static NUL-terminated string.
+    unsafe { libc::mkdir(c"/sys/fs/cgroup/job".as_ptr(), 0o755) };
+    // SAFETY: the path is a static NUL-terminated string.
+    unsafe { libc::mkdir(c"/sys/fs/cgroup/job/daemon".as_ptr(), 0o755) };
 }
 
 pub fn prepare_run() {
+    // SAFETY: the path is a static NUL-terminated string.
     unsafe { libc::mkdir(c"/run/job".as_ptr(), 0o755) };
 }
 
 pub fn each_entry(directory: &CStr, buffer: &mut [u8], visit: &mut dyn FnMut(&[u8])) -> bool {
+    // SAFETY: directory is a NUL-terminated string that lives until the call returns.
     let fd = unsafe {
         libc::open(
             directory.as_ptr(),
@@ -768,6 +817,7 @@ pub fn each_entry(directory: &CStr, buffer: &mut [u8], visit: &mut dyn FnMut(&[u
         return false;
     }
     loop {
+        // SAFETY: buffer is a writable buffer of buffer.len() bytes that lives until the call returns.
         let read =
             unsafe { libc::syscall(libc::SYS_getdents64, fd, buffer.as_mut_ptr(), buffer.len()) };
         let Ok(read) = usize::try_from(read) else {
@@ -798,6 +848,7 @@ pub fn each_entry(directory: &CStr, buffer: &mut [u8], visit: &mut dyn FnMut(&[u
             at = record_end;
         }
     }
+    // SAFETY: fd was opened above, is owned here, and is not used after this.
     unsafe { libc::close(fd) };
     true
 }
@@ -1160,6 +1211,7 @@ mod tests {
         assert_eq!(read_foreign(&c_path(&plain), &mut buffer), Ok(4));
         assert_eq!(read_foreign(&c_path(&link), &mut buffer), Err(libc::ELOOP));
         let pipe = directory.join("pipe");
+        // SAFETY: c_path gives a NUL-terminated CString that lives until the call returns.
         assert_eq!(unsafe { libc::mkfifo(c_path(&pipe).as_ptr(), 0o600) }, 0);
         assert_eq!(read_foreign(&c_path(&pipe), &mut buffer), Err(libc::EINVAL));
         let second = directory.join("second");

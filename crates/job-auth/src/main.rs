@@ -36,6 +36,7 @@ const SHORTEST_PASSWORD: usize = 8;
 
 pub fn new_hash(secret: &CStr) -> Option<String> {
     let mut setting = [0u8; 128];
+    // SAFETY: setting is a buffer of the length passed, and a null rbytes with nrbytes 0 asks the library for its own random bytes.
     let made = unsafe {
         crypt_gensalt_rn(
             c"$y$".as_ptr(),
@@ -49,6 +50,7 @@ pub fn new_hash(secret: &CStr) -> Option<String> {
     if made.is_null() {
         return None;
     }
+    // SAFETY: made is not null, so crypt_gensalt_rn wrote a NUL-terminated string into setting, which still lives.
     let setting = unsafe { CStr::from_ptr(made) }.to_owned();
     let hash = crypt(secret, &setting)?;
     String::from_utf8(hash).ok()
@@ -99,6 +101,7 @@ pub fn same(left: &[u8], right: &[u8]) -> bool {
 
 fn wipe(bytes: &mut [u8]) {
     for byte in bytes.iter_mut() {
+        // SAFETY: byte is a valid, aligned reference to one u8.
         unsafe { std::ptr::write_volatile(byte, 0) };
     }
     std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
@@ -106,10 +109,12 @@ fn wipe(bytes: &mut [u8]) {
 
 fn crypt(secret: &CStr, setting: &CStr) -> Option<Vec<u8>> {
     let mut data = vec![0u8; DATA_SIZE];
+    // SAFETY: secret and setting are NUL-terminated, and data is DATA_SIZE bytes, the size of struct crypt_data.
     let result = unsafe { crypt_r(secret.as_ptr(), setting.as_ptr(), data.as_mut_ptr().cast()) };
     let output = if result.is_null() {
         None
     } else {
+        // SAFETY: result is not null, so it points at the NUL-terminated hash inside data, which still lives.
         let text = unsafe { CStr::from_ptr(result) }.to_bytes().to_vec();
         (!text.starts_with(b"*")).then_some(text)
     };
@@ -130,6 +135,7 @@ pub fn verify(hash: Option<&str>, secret: &CStr) -> Verdict {
             let Ok(setting) = CString::new(hash) else {
                 return Verdict::Denied("unreadable");
             };
+            // SAFETY: setting is a NUL-terminated CString that lives until the call returns.
             match unsafe { crypt_checksalt(setting.as_ptr()) } {
                 CRYPT_SALT_OK => {}
                 CRYPT_SALT_METHOD_LEGACY => return Verdict::Denied("legacy"),
@@ -173,6 +179,7 @@ fn read_secret(fd: libc::c_int) -> Result<Secret, &'static str> {
     };
     let mut byte = [0u8; 1];
     let outcome = loop {
+        // SAFETY: byte is a writable buffer of one byte; a closed fd only makes the call fail.
         let got = unsafe { libc::read(fd, byte.as_mut_ptr().cast(), 1) };
         match got {
             0 => break Ok(()),
@@ -215,6 +222,7 @@ struct Scratch(std::path::PathBuf);
 impl Scratch {
     fn new() -> Result<Scratch, String> {
         let mut template = *b"/tmp/job-auth-XXXXXX\0";
+        // SAFETY: template is a writable NUL-terminated buffer that ends in XXXXXX.
         let made = unsafe { libc::mkdtemp(template.as_mut_ptr().cast()) };
         if made.is_null() {
             return Err(format!(
@@ -222,6 +230,7 @@ impl Scratch {
                 std::io::Error::last_os_error()
             ));
         }
+        // SAFETY: made is not null, so it points at template, which mkdtemp filled and which still lives.
         let path = unsafe { CStr::from_ptr(made) }
             .to_string_lossy()
             .into_owned();
@@ -477,6 +486,7 @@ fn main() {
         println!("denied {user} confinement");
         std::process::exit(1);
     }
+    // SAFETY: alarm takes a number only.
     unsafe { libc::alarm(SECRET_SECONDS) };
     let mut secret = match read_secret(libc::STDIN_FILENO) {
         Ok(secret) => secret,
@@ -539,29 +549,26 @@ fn main() {
 mod tests {
     use super::*;
 
-    fn piped(bytes: &[u8]) -> libc::c_int {
-        let mut ends = [0 as libc::c_int; 2];
-        assert_eq!(unsafe { libc::pipe(ends.as_mut_ptr()) }, 0);
-        let [reading, writing] = ends;
-        let written = unsafe { libc::write(writing, bytes.as_ptr().cast(), bytes.len()) };
-        assert_eq!(written, bytes.len() as isize);
-        unsafe { libc::close(writing) };
+    use std::io::{Read, Write};
+    use std::os::fd::AsRawFd;
+
+    fn piped(bytes: &[u8]) -> std::io::PipeReader {
+        let (reading, mut writing) = std::io::pipe().unwrap();
+        writing.write_all(bytes).unwrap();
         reading
     }
 
-    fn rest(fd: libc::c_int) -> Vec<u8> {
-        let mut left = vec![0u8; 64];
-        let got = unsafe { libc::read(fd, left.as_mut_ptr().cast(), left.len()) };
-        left.truncate(usize::try_from(got).unwrap_or(0));
+    fn rest(mut reading: std::io::PipeReader) -> Vec<u8> {
+        let mut left = Vec::new();
+        reading.read_to_end(&mut left).unwrap();
         left
     }
 
     #[test]
     fn a_secret_is_read_up_to_its_line_and_no_further() {
-        let fd = piped(b"old secret\r\nnew secret\n");
-        let first = read_secret(fd).map(|secret| secret.as_slice().to_vec());
-        let left = rest(fd);
-        unsafe { libc::close(fd) };
+        let reading = piped(b"old secret\r\nnew secret\n");
+        let first = read_secret(reading.as_raw_fd()).map(|secret| secret.as_slice().to_vec());
+        let left = rest(reading);
         assert_eq!(first, Ok(b"old secret".to_vec()));
         assert_eq!(left, b"new secret\n");
     }
@@ -570,15 +577,13 @@ mod tests {
     fn a_secret_longer_than_the_library_takes_is_refused_as_long() {
         let mut line = vec![b'a'; SECRET_LIMIT];
         line.push(b'\n');
-        let fd = piped(&line);
-        let fits = read_secret(fd).map(|secret| secret.as_slice().len());
-        unsafe { libc::close(fd) };
+        let reading = piped(&line);
+        let fits = read_secret(reading.as_raw_fd()).map(|secret| secret.as_slice().len());
         assert_eq!(fits, Ok(511));
         let mut line = vec![b'a'; SECRET_LIMIT + 1];
         line.push(b'\n');
-        let fd = piped(&line);
-        let refused = read_secret(fd).map(|secret| secret.as_slice().len());
-        unsafe { libc::close(fd) };
+        let reading = piped(&line);
+        let refused = read_secret(reading.as_raw_fd()).map(|secret| secret.as_slice().len());
         assert_eq!(refused, Err("long"));
     }
 

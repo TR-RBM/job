@@ -8,6 +8,9 @@ publish = false
 [dependencies]
 job-bpf = { path = "../job-bpf" }
 
+[lints.rust]
+unsafe_code = "forbid"
+
 [lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"

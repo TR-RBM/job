@@ -17,7 +17,9 @@ struct LocalTerminal {
 impl LocalTerminal {
     fn enter(history: bool) -> io::Result<Self> {
         require_terminal().map_err(io::Error::other)?;
+        // SAFETY: termios holds only numbers, for which all zero bytes are a valid value.
         let mut original = unsafe { std::mem::zeroed() };
+        // SAFETY: original is a termios the call fills.
         if unsafe { libc::tcgetattr(0, &mut original) } < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -34,16 +36,21 @@ impl LocalTerminal {
             libc::SIGQUIT,
             libc::SIGTSTP,
         ] {
+            // SAFETY: sigaction holds numbers, a mask and a handler address, for which all zero bytes are a valid value.
             let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+            // SAFETY: sigaction holds numbers, a mask and a handler address, for which all zero bytes are a valid value.
             let mut old = unsafe { std::mem::zeroed() };
             action.sa_sigaction = interrupted as *const () as usize;
+            // SAFETY: action names interrupted, an extern "C" fn that lives for the whole program, and old is a sigaction the call fills.
             if unsafe { libc::sigaction(signal, &action, &mut old) } < 0 {
                 return Err(io::Error::last_os_error());
             }
             terminal.signals.push((signal, old));
         }
         let mut raw = original;
+        // SAFETY: raw is a filled termios that the call changes.
         unsafe { libc::cfmakeraw(&mut raw) };
+        // SAFETY: raw is a filled termios that the call reads.
         if unsafe { libc::tcsetattr(0, libc::TCSANOW, &raw) } < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -66,15 +73,18 @@ impl Drop for LocalTerminal {
             b"\x1b[?1049l".as_slice()
         });
         let _ = io::stdout().flush();
+        // SAFETY: original is the termios read in enter, which the call reads.
         unsafe { libc::tcsetattr(0, libc::TCSANOW, &self.original) };
         for (signal, old) in &self.signals {
+            // SAFETY: old is the sigaction saved in enter, and a null old action asks for nothing back.
             unsafe { libc::sigaction(*signal, old, std::ptr::null_mut()) };
         }
     }
 }
 
 pub fn require_terminal() -> Result<(), String> {
-    if unsafe { libc::isatty(0) == 1 && libc::isatty(1) == 1 } {
+    let input = std::io::IsTerminal::is_terminal(&std::io::stdin());
+    if input && std::io::IsTerminal::is_terminal(&std::io::stdout()) {
         Ok(())
     } else {
         Err(message(
@@ -262,8 +272,7 @@ fn interact(stream: &mut UnixStream, key: key::DetachKey, history: bool) -> io::
                 revents: 0,
             },
         ];
-        if unsafe { libc::poll(polls.as_mut_ptr(), 2, 100) } < 0 {
-            let error = io::Error::last_os_error();
+        if let Err(error) = job_sys::process::poll(&mut polls, 100) {
             if error.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
@@ -299,9 +308,10 @@ fn interact(stream: &mut UnixStream, key: key::DetachKey, history: bool) -> io::
                         io::stdout().flush()?;
                     }
                     EXIT if body.len() == 4 => {
-                        return Ok(Some(
-                            i32::from_be_bytes(body.try_into().unwrap()).clamp(0, 255) as u8,
-                        ));
+                        let code = body
+                            .first_chunk::<4>()
+                            .map_or(0, |code| i32::from_be_bytes(*code));
+                        return Ok(Some(u8::try_from(code.clamp(0, 255)).unwrap_or(u8::MAX)));
                     }
                     _ => return Err(io::Error::other(message("invalid terminal response", &[]))),
                 }

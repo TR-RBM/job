@@ -1,3 +1,8 @@
+#![expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "a test or a benchmark ends at the first result it does not expect"
+)]
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
@@ -666,7 +671,7 @@ fn resource_default_overrides_unlimited_unset_and_restart_remain_explicit() {
         fs::read_to_string(path.join("cpu.weight")).unwrap().trim(),
         "42"
     );
-    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+    let page = job_sys::process::page_size().unwrap();
     let rounded = 16777217u64.div_ceil(page) * page;
     assert_eq!(
         fs::read_to_string(path.join("memory.high")).unwrap().trim(),
@@ -1624,7 +1629,7 @@ fn update_receipt(service: &Service, plan: &serde_json::Value, phase: &str, comp
     fs::write(
         directory.join(format!("{}.json", plan["operation"].as_str().unwrap())),
         serde_json::to_vec(&serde_json::json!({
-            "schema_version": 1, "actor_uid": unsafe {libc::geteuid()}, "requested_ms": 1,
+            "schema_version": 1, "actor_uid": job_sys::ids::euid(), "requested_ms": 1,
             "plan": plan, "phase": phase, "completed_steps": completed, "error": null
         }))
         .unwrap(),
@@ -3265,7 +3270,7 @@ fn client_interface_cpu_ms(pid: u32) -> u64 {
         .split_whitespace()
         .collect();
     let ticks: u64 = fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap();
-    ticks * 1000 / unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as u64
+    ticks * 1000 / job_sys::process::clock_ticks().unwrap()
 }
 
 #[test]

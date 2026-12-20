@@ -48,7 +48,7 @@ pub fn signed_by(digest: &str, signature: &str, key_pem: &str) -> bool {
 }
 
 pub fn key_places() -> Vec<PathBuf> {
-    if unsafe { libc::geteuid() } == 0 || crate::broker::active() {
+    if job_sys::ids::euid() == 0 || crate::broker::active() {
         return vec![
             PathBuf::from("/usr/share/job/image-keys"),
             PathBuf::from("/etc/job/image-keys"),

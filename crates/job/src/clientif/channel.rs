@@ -1,5 +1,5 @@
 use std::io::{self, Write};
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -15,32 +15,14 @@ use crate::durability::peer::Peer;
 fn send_with(stream: &UnixStream, line: &str, descriptor: &OwnedFd) -> io::Result<()> {
     let mut bytes = line.as_bytes().to_vec();
     bytes.push(b'\n');
-    let mut iov = libc::iovec {
-        iov_base: bytes.as_mut_ptr().cast(),
-        iov_len: bytes.len(),
-    };
-    let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::c_int>() as u32) } as usize;
-    let mut control = vec![0u8; space];
-    let mut header: libc::msghdr = unsafe { std::mem::zeroed() };
-    header.msg_iov = &mut iov;
-    header.msg_iovlen = 1;
-    header.msg_control = control.as_mut_ptr().cast();
-    header.msg_controllen = space as _;
-    unsafe {
-        let first = libc::CMSG_FIRSTHDR(&header);
-        (*first).cmsg_level = libc::SOL_SOCKET;
-        (*first).cmsg_type = libc::SCM_RIGHTS;
-        (*first).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<libc::c_int>() as u32) as _;
-        std::ptr::write_unaligned(
-            libc::CMSG_DATA(first).cast::<libc::c_int>(),
-            descriptor.as_raw_fd(),
-        );
+    let sent = job_sys::socket::send(stream.as_fd(), &bytes, &[descriptor.as_fd()])?;
+    if sent == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::WriteZero,
+            "the line with the descriptor was not sent",
+        ));
     }
-    let sent = unsafe { libc::sendmsg(stream.as_raw_fd(), &header, libc::MSG_NOSIGNAL) };
-    if sent <= 0 {
-        return Err(io::Error::last_os_error());
-    }
-    (&*stream).write_all(&bytes[sent as usize..])
+    (&*stream).write_all(&bytes[sent..])
 }
 
 const PUSH_EVERY: Duration = Duration::from_millis(200);
@@ -256,6 +238,7 @@ enum Answer {
 
 fn answered(socket: &UnixStream) -> Answer {
     let mut byte = 0u8;
+    // SAFETY: byte is one writable byte that lives until the call returns.
     let peeked = unsafe {
         libc::recv(
             socket.as_raw_fd(),
@@ -349,7 +332,10 @@ fn words_of(args: &Map<String, Value>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is a separate input of the call; no existing type groups them"
+)]
 fn request(
     shared: &Arc<Shared>,
     writer: &mut UnixStream,

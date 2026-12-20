@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 
@@ -40,33 +40,8 @@ fn sent_with(
 ) -> io::Result<()> {
     let mut line = serde_json::to_vec(value).map_err(io::Error::other)?;
     line.push(b'\n');
-    let raw: RawFd = fd.as_raw_fd();
-    let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) } as usize;
-    let mut control = vec![0u8; space];
-    let mut part = libc::iovec {
-        iov_base: line.as_mut_ptr().cast(),
-        iov_len: line.len(),
-    };
-    let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
-    message.msg_iov = &mut part;
-    message.msg_iovlen = 1;
-    message.msg_control = control.as_mut_ptr().cast();
-    message.msg_controllen = space;
-    unsafe {
-        let header = libc::CMSG_FIRSTHDR(&message);
-        if header.is_null() {
-            return Err(io::Error::other("no room for the descriptor"));
-        }
-        (*header).cmsg_level = libc::SOL_SOCKET;
-        (*header).cmsg_type = libc::SCM_RIGHTS;
-        (*header).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<RawFd>() as u32) as usize;
-        std::ptr::write_unaligned(libc::CMSG_DATA(header).cast::<RawFd>(), raw);
-    }
-    let written = unsafe { libc::sendmsg(stream.as_raw_fd(), &message, libc::MSG_NOSIGNAL) };
-    if written < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    stream.write_all(&line[written as usize..])
+    let written = job_sys::socket::send(stream.as_fd(), &line, &[fd])?;
+    stream.write_all(&line[written..])
 }
 
 struct Received {
@@ -78,45 +53,10 @@ struct Received {
 impl Received {
     fn fill(&mut self) -> io::Result<usize> {
         let mut chunk = vec![0u8; 64 * 1024];
-        let space = unsafe { libc::CMSG_SPACE((8 * std::mem::size_of::<RawFd>()) as u32) } as usize;
-        let mut control = vec![0u8; space];
-        let mut part = libc::iovec {
-            iov_base: chunk.as_mut_ptr().cast(),
-            iov_len: chunk.len(),
-        };
-        let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
-        message.msg_iov = &mut part;
-        message.msg_iovlen = 1;
-        message.msg_control = control.as_mut_ptr().cast();
-        message.msg_controllen = space;
-        let read = unsafe {
-            libc::recvmsg(
-                self.stream.as_raw_fd(),
-                &mut message,
-                libc::MSG_CMSG_CLOEXEC,
-            )
-        };
-        if read < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        unsafe {
-            let mut header = libc::CMSG_FIRSTHDR(&message);
-            while !header.is_null() {
-                if (*header).cmsg_level == libc::SOL_SOCKET
-                    && (*header).cmsg_type == libc::SCM_RIGHTS
-                {
-                    let data = libc::CMSG_DATA(header).cast::<RawFd>();
-                    let length = (*header).cmsg_len as usize - libc::CMSG_LEN(0) as usize;
-                    for index in 0..length / std::mem::size_of::<RawFd>() {
-                        let fd = std::ptr::read_unaligned(data.add(index));
-                        self.descriptors.push_back(OwnedFd::from_raw_fd(fd));
-                    }
-                }
-                header = libc::CMSG_NXTHDR(&message, header);
-            }
-        }
-        self.buffer.extend_from_slice(&chunk[..read as usize]);
-        Ok(read as usize)
+        let (read, descriptors) = job_sys::socket::receive(self.stream.as_fd(), &mut chunk, 8)?;
+        self.descriptors.extend(descriptors);
+        self.buffer.extend_from_slice(&chunk[..read]);
+        Ok(read)
     }
 
     fn line(&mut self) -> io::Result<Option<Vec<u8>>> {
@@ -147,22 +87,7 @@ impl Received {
 }
 
 pub fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
-    let mut credentials: libc::ucred = unsafe { std::mem::zeroed() };
-    let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    let result = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&mut credentials as *mut libc::ucred).cast(),
-            &mut length,
-        )
-    };
-    if result == 0 {
-        Ok(credentials.uid)
-    } else {
-        Err(io::Error::last_os_error())
-    }
+    job_sys::socket::peer(stream.as_fd()).map(|credentials| credentials.uid)
 }
 
 pub struct Client {

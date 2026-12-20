@@ -297,8 +297,10 @@ impl Daemon {
                 "only held or queued Jobs can be reprioritized",
             )));
         }
-        crate::admission::bounds(&self.objects, job.queue_id.unwrap(), priority)
-            .map_err(io::Error::other)?;
+        let queue = job
+            .queue_id
+            .ok_or_else(|| io::Error::other(crate::admission::message("a Job has no Queue")))?;
+        crate::admission::bounds(&self.objects, queue, priority).map_err(io::Error::other)?;
         job.priority_changes.push(crate::admission::PriorityChange {
             attempt,
             actor_uid: crate::service::access::actor_uid(),
@@ -725,7 +727,10 @@ impl Daemon {
                         || job.state == State::Suspended)
                     && (job.workload_cgroup.is_none()
                         || job.workload_cgroup != cgroup_of(&self.tree, &job)
-                        || crate::freezer::observed(job.workload_cgroup.as_ref().unwrap()).is_err())
+                        || job
+                            .workload_cgroup
+                            .as_ref()
+                            .is_some_and(|cgroup| crate::freezer::observed(cgroup).is_err()))
                 {
                     return Err(io::Error::other(crate::freezer::message(
                         "recovery requires the original cgroup backend for suspended work",
@@ -1310,7 +1315,7 @@ impl Daemon {
             .clone()
             .filter(|_| !(retry && spec.declared.identity.is_some()))
         {
-            if !crate::broker::active() && unsafe { libc::geteuid() } != 0 {
+            if !crate::broker::active() && job_sys::ids::euid() != 0 {
                 return Response::Error {
                     message: "--as NAME needs the system service; your own service runs everything as you".to_owned(),
                 };
@@ -2594,8 +2599,9 @@ impl Daemon {
                 Ok(()) => None,
             };
             if let Some(reason) = reason {
-                let job = self.jobs.get_mut(&id).unwrap();
-                if job.waited_for.as_ref() != Some(&reason) {
+                if let Some(job) = self.jobs.get_mut(&id)
+                    && job.waited_for.as_ref() != Some(&reason)
+                {
                     job.waited_for = Some(reason);
                 }
             } else if self.launches.take() {
@@ -2656,7 +2662,10 @@ impl Daemon {
                 None => self.explain(&job),
             });
         }
-        job.aggregate_domains = crate::aggregate::chain(&self.objects, job.queue_id.unwrap());
+        let Some(queue_id) = job.queue_id else {
+            return;
+        };
+        job.aggregate_domains = crate::aggregate::chain(&self.objects, queue_id);
         job.dynamic = None;
         if job.spec.declared.run_as.is_some() {
             let used: std::collections::BTreeSet<u32> = self
@@ -2672,7 +2681,7 @@ impl Daemon {
                     *last = (*last).max(at);
                 }
             }
-            let chosen = if crate::broker::active() || unsafe { libc::geteuid() } == 0 {
+            let chosen = if crate::broker::active() || job_sys::ids::euid() == 0 {
                 crate::isolation::subordinate::pick_from_pool(&used, &released, |uid| {
                     crate::users::by_uid(uid).is_some()
                 })
@@ -2811,9 +2820,14 @@ impl Daemon {
         let cgroup = match &self.tree {
             Some(tree) => {
                 let limits = Limits::for_job(&job);
-                match crate::aggregate::prepare(tree, &job.aggregate_domains)
-                    .and_then(|()| Tree::create_at(job.workload_cgroup.as_ref().unwrap(), &limits))
-                {
+                match crate::aggregate::prepare(tree, &job.aggregate_domains).and_then(|()| {
+                    Tree::create_at(
+                        job.workload_cgroup.as_ref().expect(
+                            "cgroup_of gives a path whenever the tree exists, and it was set above",
+                        ),
+                        &limits,
+                    )
+                }) {
                     Ok(path) => {
                         job.applied_resources = limits
                             .files()
@@ -3119,14 +3133,14 @@ impl Daemon {
         job.suspension.requested = false;
         job.suspension.pending = job.workload_cgroup.is_some();
         job.state = State::Stopping;
-        job.termination_deadline_ms = Some(if graceful {
+        let deadline = if graceful {
             now.saturating_add(GRACE_MS)
         } else {
             now
-        });
+        };
+        job.termination_deadline_ms = Some(deadline);
         self.store.save_job(&job)?;
-        self.terminating
-            .insert(id, job.termination_deadline_ms.unwrap());
+        self.terminating.insert(id, deadline);
         self.jobs.insert(id, job);
         let cgroup = self.cgroup(id);
         if graceful {
@@ -3382,9 +3396,9 @@ impl Daemon {
     fn sample(&mut self, id: u64, census: &procs::Census) {
         let path = self.cgroup(id);
         let entry = self.watched.entry(id).or_default();
-        match (&self.tree, self.backend) {
-            (Some(_), Backend::Cgroup) => {
-                let c = Tree::counters(path.as_ref().unwrap());
+        match (&self.tree, self.backend, path) {
+            (Some(_), Backend::Cgroup, Some(path)) => {
+                let c = Tree::counters(&path);
                 entry.memory = c.memory_current;
                 entry.peak_memory = entry.peak_memory.max(c.memory_peak.max(c.memory_current));
                 entry.peak_pids = entry.peak_pids.max(c.pids_peak.max(c.pids_current));
@@ -4182,10 +4196,16 @@ impl Daemon {
                 }
             }
         };
-        objects.update_queue(id, &queue);
-        crate::netsecret::shadow(&mut objects.nodes.get_mut(&id).unwrap().config);
+        if let Err(message) = objects.update_queue(id, &queue) {
+            return Response::Error { message };
+        }
+        let node = match objects.node_mut(id) {
+            Ok(node) => node,
+            Err(message) => return Response::Error { message },
+        };
+        crate::netsecret::shadow(&mut node.config);
         if unlimited {
-            objects.nodes.get_mut(&id).unwrap().config.insert(
+            node.config.insert(
                 "max_running".to_owned(),
                 serde_json::Value::from("unlimited"),
             );
@@ -4233,7 +4253,10 @@ impl Daemon {
             Err(message) => return Response::Error { message },
         };
         let mut graph = self.objects.clone();
-        let node = graph.nodes.get_mut(&id).unwrap();
+        let node = match graph.node_mut(id) {
+            Ok(node) => node,
+            Err(message) => return Response::Error { message },
+        };
         if let Some(parallel) = change.parallel {
             node.config.insert(
                 "max_running".to_owned(),
@@ -4246,11 +4269,7 @@ impl Daemon {
         if let Some(paused) = change.paused {
             node.paused = paused;
         }
-        for (key, value) in serde_json::to_value(change.settings)
-            .unwrap()
-            .as_object()
-            .unwrap()
-        {
+        for (key, value) in crate::json::fields(&change.settings) {
             if !value.is_null() {
                 node.config.insert(key.clone(), value.clone());
             }
@@ -4320,7 +4339,10 @@ impl Daemon {
             Ok(id) => id,
             Err(message) => return Response::Error { message },
         };
-        graph.nodes.get_mut(&id).unwrap().draining = true;
+        match graph.node_mut(id) {
+            Ok(node) => node.draining = true,
+            Err(message) => return Response::Error { message },
+        }
         if let Err(e) = graph.save(&self.store) {
             return Response::Error {
                 message: format!("cannot record queue {name}: {e}"),
@@ -4962,22 +4984,16 @@ fn spawn_shim(
     let shims_procs = shims.and_then(|p| {
         std::ffi::CString::new(p.join("cgroup.procs").as_os_str().as_encoded_bytes()).ok()
     });
-    unsafe {
-        command.pre_exec(move || {
-            libc::setsid();
-            if libc::fcntl(handed, libc::F_SETFD, 0) < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            if let Some(file) = &shims_procs {
-                let fd = libc::open(file.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
-                if fd >= 0 {
-                    libc::write(fd, b"0".as_ptr().cast(), 1);
-                    libc::close(fd);
-                }
-            }
-            Ok(())
-        });
-    }
+    let detached = move || {
+        let _ = job_sys::process::new_session();
+        job_sys::fs::inherit(handed)?;
+        if let Some(file) = &shims_procs {
+            let _ = job_sys::fs::write(file, b"0");
+        }
+        Ok(())
+    };
+    // SAFETY: the closure makes system calls on values moved into it and allocates nothing, so a lock another thread held at the fork does not matter.
+    unsafe { command.pre_exec(detached) };
     let (gate, held) = crate::durability::launch::gate(&mut command)?;
     let mut child = command.spawn()?;
     drop(held);
@@ -5246,10 +5262,14 @@ impl Shared {
             .get(&session)
             .filter(|job| job.state.active())
             .ok_or(Condition::NoMandate)?;
-        let owner = job.spec.declared.identity.as_ref().map_or(
-            job.owner.unwrap_or(unsafe { libc::geteuid() }),
-            |identity| identity.uid,
-        );
+        let owner = job
+            .spec
+            .declared
+            .identity
+            .as_ref()
+            .map_or(job.owner.unwrap_or(job_sys::ids::euid()), |identity| {
+                identity.uid
+            });
         if owner != uid {
             return Err(Condition::NoMandate);
         }
@@ -5424,7 +5444,10 @@ impl Shared {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is a separate input of the call; no existing type groups them"
+    )]
     fn carry_argv(
         &self,
         uid: u32,
@@ -5435,7 +5458,7 @@ impl Shared {
         carrier: &str,
         columns: Option<u64>,
     ) -> Result<u64, String> {
-        let own = unsafe { libc::geteuid() };
+        let own = job_sys::ids::euid();
         let identity = if uid == 0 || uid == own {
             None
         } else {
@@ -6415,7 +6438,7 @@ fn respond(shared: &Shared, request: Request) -> Response {
                         .to_owned(),
                 };
             }
-            if !(crate::broker::active() || unsafe { libc::geteuid() } == 0) {
+            if !(crate::broker::active() || job_sys::ids::euid() == 0) {
                 return Response::Error {
                     message: "the system's partitions and images are managed by the system service"
                         .to_owned(),
@@ -6459,7 +6482,7 @@ fn respond(shared: &Shared, request: Request) -> Response {
         }
         Request::Image { words }
             if words.first().is_some_and(|word| word == "commit")
-                && (crate::broker::active() || unsafe { libc::geteuid() } == 0) =>
+                && (crate::broker::active() || job_sys::ids::euid() == 0) =>
         {
             let actor = crate::service::access::actor_uid();
             if matches!(crate::users::role(actor), crate::users::Role::User(_)) {
@@ -6767,7 +6790,7 @@ pub(crate) fn lock_exclusively(path: &Path) -> io::Result<fs::File> {
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
         .open(path)?;
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+    if job_sys::fs::lock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB).is_err() {
         return Err(io::Error::other(format!(
             "another daemon holds {}",
             path.display()
@@ -6787,6 +6810,7 @@ pub fn serve(
     use crate::service::unfinished::{Reason, Selection};
     use crate::service::{record, startlock};
     let level = start.level;
+    // SAFETY: umask takes a number and touches no memory.
     unsafe { libc::umask(0o077) };
     store.make_private()?;
     let start_lock = match start.lock {
@@ -7910,7 +7934,7 @@ mod tests {
         let inner = base.join("inner");
         std::fs::create_dir_all(&inner).unwrap();
         std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let seen_by_root = unsafe { libc::geteuid() } == 0;
+        let seen_by_root = job_sys::ids::euid() == 0;
         let unseen = directory_gone(&inner);
         std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(!unseen || seen_by_root);

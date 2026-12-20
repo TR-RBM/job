@@ -1,6 +1,6 @@
 use std::cell::Cell;
 use std::io;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -39,78 +39,21 @@ fn numbered(text: &str, number: u32, named: Option<u32>) -> io::Result<u32> {
 }
 
 pub(crate) fn named_group(name: &str) -> io::Result<Option<u32>> {
-    let Ok(name) = std::ffi::CString::new(name) else {
-        return Ok(None);
-    };
-    let mut buffer = vec![0u8; 4096];
-    loop {
-        let mut group: libc::group = unsafe { std::mem::zeroed() };
-        let mut found: *mut libc::group = std::ptr::null_mut();
-        let result = unsafe {
-            libc::getgrnam_r(
-                name.as_ptr(),
-                &mut group,
-                buffer.as_mut_ptr().cast(),
-                buffer.len(),
-                &mut found,
-            )
-        };
-        if result == libc::ERANGE && buffer.len() < (1 << 24) {
-            buffer.resize(buffer.len() * 4, 0);
-            continue;
-        }
-        if result != 0 {
-            return Err(io::Error::from_raw_os_error(result));
-        }
-        return Ok((!found.is_null()).then_some(group.gr_gid));
-    }
+    crate::users::group_named(name)
 }
 
 fn credentials(stream: &UnixStream) -> Option<libc::ucred> {
-    let mut credentials: libc::ucred = unsafe { std::mem::zeroed() };
-    let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    let result = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&mut credentials as *mut libc::ucred).cast(),
-            &mut length,
-        )
-    };
-    (result == 0).then_some(credentials)
+    job_sys::socket::peer(stream.as_fd()).ok()
 }
 
 fn supplementary(stream: &UnixStream) -> Option<Vec<u32>> {
-    let mut groups = vec![0 as libc::gid_t; 64];
-    loop {
-        let mut length = std::mem::size_of_val(groups.as_slice()) as libc::socklen_t;
-        let result = unsafe {
-            libc::getsockopt(
-                stream.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_PEERGROUPS,
-                groups.as_mut_ptr().cast(),
-                &mut length,
-            )
-        };
-        let count = length as usize / std::mem::size_of::<libc::gid_t>();
-        if result == 0 {
-            groups.truncate(count);
-            return Some(groups);
-        }
-        if io::Error::last_os_error().raw_os_error() != Some(libc::ERANGE) || count <= groups.len()
-        {
-            return None;
-        }
-        groups.resize(count, 0);
-    }
+    job_sys::socket::peer_groups(stream.as_fd()).ok()
 }
 
 impl Policy {
     pub fn private() -> Self {
         Self {
-            uid: unsafe { libc::getuid() },
+            uid: job_sys::ids::uid(),
             group: None,
         }
     }
@@ -171,6 +114,7 @@ impl Policy {
         use std::os::unix::fs::PermissionsExt;
         let held = not_followed(path)?;
         if let Some((name, group)) = &self.group {
+            // SAFETY: the empty path is a NUL-terminated string literal, and AT_EMPTY_PATH makes the call act on held itself.
             let changed = unsafe {
                 libc::fchownat(
                     held.as_raw_fd(),
@@ -200,22 +144,9 @@ impl Policy {
 }
 
 fn not_followed(path: &Path) -> io::Result<std::os::fd::OwnedFd> {
-    use std::os::fd::FromRawFd;
     let text = std::ffi::CString::new(path.as_os_str().as_bytes())?;
-    let raw = unsafe {
-        libc::open(
-            text.as_ptr(),
-            libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if raw < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let held = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw) };
-    let mut found: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstat(held.as_raw_fd(), &mut found) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
+    let held = job_sys::fs::open(&text, libc::O_PATH | libc::O_NOFOLLOW, 0)?;
+    let found = job_sys::fs::status(held.as_raw_fd())?;
     if found.st_mode & libc::S_IFMT == libc::S_IFLNK {
         return Err(io::Error::other(message(
             "{path} is a link; a shared path is never a link",
@@ -259,12 +190,12 @@ pub fn enter(uid: u32) {
 }
 
 pub fn begin_service() {
-    SERVICE.store(true, std::sync::atomic::Ordering::SeqCst);
+    SERVICE.store(true, std::sync::atomic::Ordering::Release);
     enter_service();
 }
 
 pub fn enter_service() {
-    enter(unsafe { libc::geteuid() });
+    enter(job_sys::ids::euid());
 }
 
 fn unrecorded(in_service: bool) -> u32 {
@@ -276,14 +207,14 @@ fn unrecorded(in_service: bool) -> u32 {
     if in_service {
         NOBODY
     } else {
-        unsafe { libc::geteuid() }
+        job_sys::ids::euid()
     }
 }
 
 pub fn actor_uid() -> u32 {
     ACTOR
         .with(Cell::get)
-        .unwrap_or_else(|| unrecorded(SERVICE.load(std::sync::atomic::Ordering::SeqCst)))
+        .unwrap_or_else(|| unrecorded(SERVICE.load(std::sync::atomic::Ordering::Acquire)))
 }
 
 #[cfg(test)]
@@ -292,7 +223,7 @@ mod tests {
 
     #[test]
     fn outside_the_service_an_unrecorded_actor_is_the_running_user() {
-        assert_eq!(unrecorded(false), unsafe { libc::geteuid() });
+        assert_eq!(unrecorded(false), job_sys::ids::euid());
     }
 
     #[test]
@@ -349,6 +280,6 @@ mod tests {
         })
         .join()
         .ok();
-        assert_eq!(seen, Some((4242, unsafe { libc::geteuid() })));
+        assert_eq!(seen, Some((4242, job_sys::ids::euid())));
     }
 }

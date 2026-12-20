@@ -92,6 +92,7 @@ fn set_attr(path: &CString, flags: libc::c_int, set: u64, clear: u64) -> io::Res
         propagation: 0,
         userns_fd: 0,
     };
+    // SAFETY: path is a NUL-terminated CString that lives until the call returns, and attr is a MountAttr of the size passed.
     check(unsafe {
         libc::syscall(
             libc::SYS_mount_setattr,
@@ -104,6 +105,7 @@ fn set_attr(path: &CString, flags: libc::c_int, set: u64, clear: u64) -> io::Res
     })
 }
 fn bind(source: &CString, target: &CString, flags: libc::c_ulong) -> io::Result<()> {
+    // SAFETY: source and target are NUL-terminated CStrings that live until the call returns, and the other pointers are null.
     check(unsafe {
         libc::mount(
             source.as_ptr(),
@@ -114,31 +116,22 @@ fn bind(source: &CString, target: &CString, flags: libc::c_ulong) -> io::Result<
         )
     } as libc::c_long)
 }
-pub(super) fn write_file(path: &std::ffi::CStr, bytes: &[u8]) -> io::Result<()> {
-    let fd = unsafe { libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let written = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
-    let error = io::Error::last_os_error();
-    unsafe { libc::close(fd) };
-    if written == bytes.len() as isize {
-        Ok(())
-    } else {
-        Err(error)
-    }
-}
 fn read_only(path: &CString) -> io::Result<bool> {
+    // SAFETY: statvfs holds only numbers, for which all zero bytes are a valid value.
     let mut found: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: path is a NUL-terminated CString that lives until the call returns, and found is a statvfs the call fills.
     check(unsafe { libc::statvfs(path.as_ptr(), &mut found) } as libc::c_long)?;
     Ok(found.f_flag & libc::ST_RDONLY != 0)
 }
 fn identity(path: &CString) -> io::Result<(u64, u64)> {
+    // SAFETY: stat holds only numbers, for which all zero bytes are a valid value.
     let mut found: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: path is a NUL-terminated CString that lives until the call returns, and found is a stat the call fills.
     check(unsafe { libc::stat(path.as_ptr(), &mut found) } as libc::c_long)?;
     Ok((found.st_dev, found.st_ino))
 }
 fn mount_setattr_probe() -> Option<String> {
+    // SAFETY: the path is a static NUL-terminated string, and a null attribute of size 0 is refused before it is read.
     let result = unsafe {
         libc::syscall(
             libc::SYS_mount_setattr,
@@ -154,15 +147,18 @@ fn mount_setattr_probe() -> Option<String> {
 }
 
 fn open_at(parent: RawFd, name: &std::ffi::CStr, flags: libc::c_int) -> io::Result<OwnedFd> {
+    // SAFETY: name is a NUL-terminated string that lives until the call returns.
     let fd = unsafe { libc::openat(parent, name.as_ptr(), flags | libc::O_CLOEXEC) };
     if fd < 0 {
         Err(io::Error::last_os_error())
     } else {
+        // SAFETY: openat returned fd as a new descriptor that nothing else owns.
         Ok(unsafe { OwnedFd::from_raw_fd(fd) })
     }
 }
 
 fn remove_entry(parent: RawFd, name: &std::ffi::CStr, depth: usize) -> io::Result<()> {
+    // SAFETY: name is a NUL-terminated string that lives until the call returns.
     if unsafe { libc::unlinkat(parent, name.as_ptr(), 0) } == 0 {
         return Ok(());
     }
@@ -183,6 +179,7 @@ fn remove_entry(parent: RawFd, name: &std::ffi::CStr, depth: usize) -> io::Resul
         libc::O_PATH | libc::O_NOFOLLOW | libc::O_DIRECTORY,
     )?;
     if let Ok(link) = CString::new(format!("/proc/self/fd/{}", handle.as_raw_fd())) {
+        // SAFETY: link is a NUL-terminated CString that lives until the call returns.
         unsafe { libc::chmod(link.as_ptr(), 0o700) };
     }
     let listing = open_at(
@@ -190,28 +187,15 @@ fn remove_entry(parent: RawFd, name: &std::ffi::CStr, depth: usize) -> io::Resul
         c".",
         libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
     )?;
-    let stream = unsafe { libc::fdopendir(listing.as_raw_fd()) };
-    if stream.is_null() {
-        return Err(io::Error::last_os_error());
-    }
-    std::mem::forget(listing);
     let mut outcome = Ok(());
-    loop {
-        let entry = unsafe { libc::readdir(stream) };
-        if entry.is_null() {
-            break;
-        }
-        let child = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) }.to_owned();
-        if child.as_bytes() == b"." || child.as_bytes() == b".." {
-            continue;
-        }
+    for child in job_sys::fs::names(listing)? {
         if let Err(error) = remove_entry(handle.as_raw_fd(), &child, depth - 1) {
             outcome = Err(error);
             break;
         }
     }
-    unsafe { libc::closedir(stream) };
     outcome?;
+    // SAFETY: name is a NUL-terminated string that lives until the call returns.
     check(unsafe { libc::unlinkat(parent, name.as_ptr(), libc::AT_REMOVEDIR) } as libc::c_long)
 }
 
@@ -330,6 +314,7 @@ pub fn hidden_by_containment(cwd: &Path) -> bool {
 }
 
 fn tmpfs(target: &CString) -> io::Result<()> {
+    // SAFETY: the names, target and data are NUL-terminated strings that live until the call returns.
     check(unsafe {
         libc::mount(
             c"tmpfs".as_ptr(),
@@ -342,7 +327,9 @@ fn tmpfs(target: &CString) -> io::Result<()> {
 }
 
 fn is_tmpfs(path: &CString) -> io::Result<bool> {
+    // SAFETY: statfs holds only numbers, for which all zero bytes are a valid value.
     let mut found: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: path is a NUL-terminated CString that lives until the call returns, and found is a statfs the call fills.
     check(unsafe { libc::statfs(path.as_ptr(), &mut found) } as libc::c_long)?;
     Ok(found.f_type as u64 == TMPFS_MAGIC)
 }
@@ -371,7 +358,7 @@ pub fn admissible(declared: &crate::model::Declared, cwd: &Path) -> Result<(), S
     lockable(
         &declared.isolation,
         &declared.security,
-        unsafe { libc::geteuid() } == 0,
+        job_sys::ids::euid() == 0,
     )
 }
 
@@ -404,7 +391,7 @@ pub fn available(controls: &Controls) -> Result<(), String> {
             "this host does not let a user create namespaces, so it cannot run a job with --namespaces user",
         ));
     }
-    if controls.active() && !controls.has("user") && unsafe { libc::geteuid() } != 0 {
+    if controls.active() && !controls.has("user") && job_sys::ids::euid() != 0 {
         return Err(message(
             "this service is not privileged, so --namespaces needs user in its list; add user",
         ));
@@ -457,10 +444,13 @@ pub struct Applied {
 
 #[derive(Clone, Copy)]
 struct Step(*mut u32);
+// SAFETY: the page Step points at is shared memory that is never unmapped, read and written only with volatile u32 accesses.
 unsafe impl Send for Step {}
+// SAFETY: the page Step points at is shared memory that is never unmapped, read and written only with volatile u32 accesses.
 unsafe impl Sync for Step {}
 impl Step {
     fn new() -> Result<Self, String> {
+        // SAFETY: a null address with MAP_ANONYMOUS asks for new memory and touches none that exists.
         let page = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
@@ -477,9 +467,11 @@ impl Step {
         Ok(Self(page.cast()))
     }
     fn set(self, step: u32) {
+        // SAFETY: self.0 is the start of a mapped page, aligned for u32, that is never unmapped.
         unsafe { self.0.write_volatile(step) }
     }
     fn get(self) -> u32 {
+        // SAFETY: self.0 is the start of a mapped page, aligned for u32, that is never unmapped.
         unsafe { self.0.read_volatile() }
     }
 }
@@ -637,7 +629,7 @@ impl Prepared {
                 ));
             }
         } else {
-            lockable(controls, security, unsafe { libc::geteuid() } == 0)?;
+            lockable(controls, security, job_sys::ids::euid() == 0)?;
         }
         let context = |e: io::Error| {
             format!(
@@ -654,8 +646,8 @@ impl Prepared {
             }
         }
         if controls.has("user") && !in_user_namespace {
-            let uid = unsafe { libc::getuid() };
-            let gid = unsafe { libc::getgid() };
+            let uid = job_sys::ids::uid();
+            let gid = job_sys::ids::gid();
             prepared.maps = Some(Maps {
                 setgroups: c"/proc/self/setgroups".to_owned(),
                 uid_path: c"/proc/self/uid_map".to_owned(),
@@ -759,14 +751,16 @@ impl Prepared {
         };
         if let Some(maps) = &self.maps {
             step.set(1);
+            // SAFETY: unshare takes flags only and touches no memory.
             check(unsafe { libc::unshare(libc::CLONE_NEWUSER) } as libc::c_long)?;
             step.set(2);
-            write_file(&maps.setgroups, b"deny")?;
-            write_file(&maps.uid_path, &maps.uid_map)?;
-            write_file(&maps.gid_path, &maps.gid_map)?;
+            job_sys::fs::write(&maps.setgroups, b"deny")?;
+            job_sys::fs::write(&maps.uid_path, &maps.uid_map)?;
+            job_sys::fs::write(&maps.gid_path, &maps.gid_map)?;
         }
         if self.rest != 0 {
             step.set(3);
+            // SAFETY: unshare takes flags only and touches no memory.
             check(unsafe { libc::unshare(self.rest) } as libc::c_long)?;
         }
         if let Some(wire) = self.wire {
@@ -822,6 +816,7 @@ impl Prepared {
             }
             if let Some(cwd) = &self.cwd {
                 step.set(11);
+                // SAFETY: cwd is a NUL-terminated CString that lives until the call returns.
                 check(unsafe { libc::chdir(cwd.as_ptr()) } as libc::c_long)?;
             }
         }
@@ -904,7 +899,7 @@ pub struct Capabilities {
 pub fn capabilities() -> Capabilities {
     let exists = |kind: &str| Path::new("/proc/self/ns").join(file_of(kind)).exists();
     let user = crate::host::user_namespaces();
-    let privileged = unsafe { libc::geteuid() } == 0;
+    let privileged = job_sys::ids::euid() == 0;
     let probe = mount_setattr_probe();
     let abi = crate::confine::abi_version();
     let missing = crate::link::missing_tools();

@@ -203,8 +203,7 @@ pub fn enrolled(line: &str, now_ms: u64) -> Result<Key, String> {
 
 pub fn nonce() -> [u8; 32] {
     let mut bytes = [0u8; 32];
-    let read = unsafe { libc::getrandom(bytes.as_mut_ptr().cast(), bytes.len(), 0) };
-    if read != bytes.len() as isize {
+    if job_sys::memory::random(&mut bytes).is_err() {
         let mut hasher = Sha256::new();
         hasher.update(std::process::id().to_le_bytes());
         hasher.update(crate::shim::now_ms().to_le_bytes());

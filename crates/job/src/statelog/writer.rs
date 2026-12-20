@@ -31,16 +31,8 @@ pub struct Hooks {
 
 pub fn random() -> u64 {
     let mut bytes = [0u8; 8];
-    let mut filled = 0;
-    while filled < bytes.len() {
-        let got = unsafe {
-            libc::getrandom(bytes[filled..].as_mut_ptr().cast(), bytes.len() - filled, 0)
-        };
-        if got > 0 {
-            filled += got as usize;
-        } else if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-            std::process::abort();
-        }
+    if job_sys::memory::random(&mut bytes).is_err() {
+        std::process::abort();
     }
     u64::from_le_bytes(bytes)
 }

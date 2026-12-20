@@ -30,12 +30,12 @@ pub fn pins(tree: &Path) -> PathBuf {
 }
 
 pub struct Counts {
-    map: OwnedFd,
+    map: sys::Map,
 }
 
 impl Counts {
     pub fn open(tree: &Path) -> io::Result<Self> {
-        sys::open(&pins(&fs::canonicalize(tree)?).join(COUNTS), sys::READ_ONLY)
+        sys::open_map(&pins(&fs::canonicalize(tree)?).join(COUNTS), sys::READ_ONLY)
             .map(|map| Self { map })
     }
 

@@ -1,6 +1,6 @@
 use std::fs;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
@@ -30,7 +30,7 @@ pub struct Open(());
 
 impl Open {
     pub fn new() -> Self {
-        OPEN.fetch_add(1, Ordering::SeqCst);
+        OPEN.fetch_add(1, Ordering::Relaxed);
         Open(())
     }
 }
@@ -43,20 +43,20 @@ impl Default for Open {
 
 impl Drop for Open {
     fn drop(&mut self) {
-        OPEN.fetch_sub(1, Ordering::SeqCst);
+        OPEN.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
 pub fn open() -> usize {
-    OPEN.load(Ordering::SeqCst)
+    OPEN.load(Ordering::Relaxed)
 }
 
 pub fn listening() {
-    LISTENING.store(true, Ordering::SeqCst);
+    LISTENING.store(true, Ordering::Release);
 }
 
 pub fn launched() {
-    if !LISTENING.load(Ordering::SeqCst) {
+    if !LISTENING.load(Ordering::Acquire) {
         crate::durability::failpoint("spawn-before-listen");
     }
     *LAUNCHED.lock().unwrap_or_else(|p| p.into_inner()) = true;
@@ -83,12 +83,12 @@ pub fn await_first_launch() {
 
 pub fn rotate_log(state: &Path) {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstat(2, &mut stat) } != 0
-        || (stat.st_size as u64) <= crate::ondemand::LOG_ROTATE_BYTES
-    {
+    let Some(stat) = job_sys::fs::status(2)
+        .ok()
+        .filter(|stat| (stat.st_size as u64) > crate::ondemand::LOG_ROTATE_BYTES)
+    else {
         return;
-    }
+    };
     let log = state.join(crate::ondemand::LOG);
     if fs::metadata(&log).map_or(true, |meta| meta.ino() != stat.st_ino) {
         return;
@@ -105,10 +105,8 @@ pub fn rotate_log(state: &Path) {
     else {
         return;
     };
-    unsafe {
-        libc::dup2(fresh.as_raw_fd(), 1);
-        libc::dup2(fresh.as_raw_fd(), 2);
-    }
+    let _ = job_sys::fs::duplicate_onto(fresh.as_raw_fd(), 1);
+    let _ = job_sys::fs::duplicate_onto(fresh.as_raw_fd(), 2);
 }
 
 #[derive(Default)]
@@ -146,17 +144,11 @@ pub fn waited_for_start(state: &Path, signals: &OwnedFd) -> io::Result<fs::File>
                 )],
             )
         ));
-        let mut ends = [0 as libc::c_int; 2];
-        if unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let (done, told) =
-            unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) };
+        let (done, told) = job_sys::fs::pipe(0)?;
         let waiting = file.try_clone()?;
         std::thread::spawn(move || {
             let _ = startlock::lock(&waiting);
-            let byte = 1u8;
-            unsafe { libc::write(told.as_raw_fd(), (&byte as *const u8).cast(), 1) };
+            let _ = job_sys::fs::write_to(told.as_raw_fd(), &[1]);
         });
         loop {
             let mut fds = [
@@ -171,7 +163,7 @@ pub fn waited_for_start(state: &Path, signals: &OwnedFd) -> io::Result<fs::File>
                     revents: 0,
                 },
             ];
-            if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
+            if job_sys::process::poll(&mut fds, -1).is_err() {
                 continue;
             }
             if fds[0].revents != 0

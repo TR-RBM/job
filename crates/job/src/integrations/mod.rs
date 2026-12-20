@@ -543,19 +543,7 @@ fn check_digest(digest: &str) -> Result<(), String> {
 
 pub fn fresh_credential() -> io::Result<String> {
     let mut bytes = [0u8; CREDENTIAL_BYTES];
-    let mut filled = 0;
-    while filled < bytes.len() {
-        let rest = &mut bytes[filled..];
-        let n = unsafe { libc::getrandom(rest.as_mut_ptr().cast(), rest.len(), 0) };
-        if n < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(error);
-        }
-        filled += n as usize;
-    }
+    job_sys::memory::random(&mut bytes)?;
     Ok(hex(&bytes))
 }
 

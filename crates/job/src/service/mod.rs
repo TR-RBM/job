@@ -210,6 +210,7 @@ fn start_lock(text: &str) -> io::Result<fs::File> {
             &[("fd", fd.to_string()), ("error", error.to_string())],
         ))
     })?;
+    // SAFETY: the parent handed fd to this process for the start lock alone and it is open, so this process owns it and nothing else here takes it.
     Ok(fs::File::from(unsafe {
         <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd)
     }))
@@ -218,6 +219,7 @@ fn start_lock(text: &str) -> io::Result<fs::File> {
 fn inherited_environment() -> (Option<std::ffi::OsString>, activation::Passed) {
     let take = |name: &str| {
         let value = std::env::var_os(name);
+        // SAFETY: service start runs on the only thread of the process, before any thread is spawned, so nothing reads the environment at the same time.
         unsafe { std::env::remove_var(name) };
         value
     };
@@ -258,10 +260,10 @@ fn started(arguments: &[String]) -> io::Result<()> {
             )),
         ));
     }
-    unsafe {
-        std::env::remove_var("JOB_ID");
-        std::env::remove_var(crate::ondemand::inside::STORE);
-    }
+    // SAFETY: service start runs on the only thread of the process, before any thread is spawned, so nothing reads the environment at the same time.
+    unsafe { std::env::remove_var("JOB_ID") };
+    // SAFETY: service start runs on the only thread of the process, before any thread is spawned, so nothing reads the environment at the same time.
+    unsafe { std::env::remove_var(crate::ondemand::inside::STORE) };
     let signals = stop::signals()?;
     Store::validate_default_selection()
         .map_err(|error| status::tagged(status::Status::Unusable, error))?;
@@ -411,7 +413,7 @@ pub fn announce(
 ) -> String {
     let _ = PUBLISHED.set(Info {
         mode: endpoint.mode.name().to_owned(),
-        uid: unsafe { libc::getuid() },
+        uid: job_sys::ids::uid(),
         state: endpoint.state.clone(),
         socket: endpoint.runtime.socket.clone(),
         socket_rule: endpoint.rule().to_owned(),
@@ -486,7 +488,7 @@ fn claim(directory: &Path, state: &Path) -> io::Result<fs::File> {
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
         .open(&path)?;
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+    if job_sys::fs::lock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB).is_err() {
         let mut other = String::new();
         let _ = file.read_to_string(&mut other);
         return Err(io::Error::other(message(

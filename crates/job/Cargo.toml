@@ -7,6 +7,7 @@ rust-version.workspace = true
 
 [dependencies]
 libc = "0.2"
+job-sys = { path = "../job-sys" }
 png = "0.18"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -30,3 +31,10 @@ harness = false
 [[bench]]
 name = "release"
 harness = false
+
+[lints.clippy]
+unwrap_used = "deny"
+panic = "deny"
+allow_attributes_without_reason = "deny"
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"

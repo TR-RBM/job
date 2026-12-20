@@ -62,7 +62,7 @@ pub enum Feed {
 
 fn state_readable(store: &Store, id: u64) -> bool {
     std::ffi::CString::new(store.job_dir(id).as_os_str().as_encoded_bytes())
-        .is_ok_and(|path| unsafe { libc::access(path.as_ptr(), libc::R_OK | libc::X_OK) } == 0)
+        .is_ok_and(|path| job_sys::fs::accessible(&path, libc::R_OK | libc::X_OK))
 }
 
 fn store() -> Result<Store, String> {

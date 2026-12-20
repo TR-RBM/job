@@ -2,7 +2,6 @@ macro_rules! println {
     () => { $crate::commands::output::write(false, true, format_args!("")) };
     ($($argument:tt)*) => { $crate::commands::output::write(false, true, format_args!($($argument)*)) };
 }
-#[allow(unused_macros)]
 macro_rules! print {
     ($($argument:tt)*) => { $crate::commands::output::write(false, false, format_args!($($argument)*)) };
 }
@@ -46,6 +45,7 @@ mod integrations;
 mod io_policy;
 mod isolate;
 mod isolation;
+mod json;
 mod lifecycle;
 mod link;
 mod logfile;
@@ -86,7 +86,7 @@ mod services;
 mod shell;
 mod shim;
 mod slots;
-#[allow(dead_code)]
+#[expect(dead_code, reason = "nothing in the service uses the state log yet")]
 mod statelog;
 mod store;
 mod streams;
@@ -302,9 +302,7 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
                 return Err(security::message("duplicate security control"));
             }
             fields.insert(key, value);
-            options.declared.security =
-                serde_json::from_value(serde_json::to_value(fields).unwrap())
-                    .map_err(|e| e.to_string())?;
+            options.declared.security = crate::json::from_fields(fields)?;
             i += 2;
             continue;
         }
@@ -315,8 +313,7 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
                 return Err(streams::message("duplicate output quota"));
             }
             fields.insert(key, value);
-            options.declared.output = serde_json::from_value(serde_json::to_value(fields).unwrap())
-                .map_err(|e| e.to_string())?;
+            options.declared.output = crate::json::from_fields(fields)?;
             i += 2;
             continue;
         }
@@ -327,9 +324,7 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
                 return Err(process_policy::message("duplicate process control"));
             }
             fields.insert(key, value);
-            options.declared.process =
-                serde_json::from_value(serde_json::to_value(fields).unwrap())
-                    .map_err(|e| e.to_string())?;
+            options.declared.process = crate::json::from_fields(fields)?;
             i += 2;
             continue;
         }
@@ -337,9 +332,7 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
             let (key, value) = result?;
             let mut fields = options.declared.resources.fields();
             io_policy::insert(&mut fields, key, value)?;
-            options.declared.resources =
-                serde_json::from_value(serde_json::to_value(fields).unwrap())
-                    .map_err(|error| error.to_string())?;
+            options.declared.resources = crate::json::from_fields(fields)?;
             options.declared.resources.validate()?;
             i += 2;
             continue;
@@ -1004,7 +997,7 @@ fn remove_command(args: &[String], kind: Option<objects::Kind>) -> Result<ExitCo
 
 fn cancellation_result(operation: &cancellation::Operation, json: bool) -> ExitCode {
     if json {
-        println!("{}", serde_json::to_string_pretty(operation).unwrap());
+        println!("{}", crate::json::pretty(&operation));
     } else {
         println!(
             "{}: {}",
@@ -1080,10 +1073,9 @@ fn cancellation_command(args: &[String], kind: objects::Kind) -> Result<ExitCode
         if json {
             println!(
                 "{}",
-                serde_json::to_string_pretty(
-                    &serde_json::json!({"schema_version": 1, "selection": selection})
+                crate::json::pretty(
+                    &&serde_json::json!({"schema_version": 1, "selection": selection})
                 )
-                .unwrap()
             );
         } else {
             for member in &selection.members {
@@ -1770,6 +1762,7 @@ fn carry_out(args: &[String]) -> Result<ExitCode, String> {
                         .parse::<i32>()
                         .map_err(|_| format!("shim: --record {text} is not a descriptor"))?;
                     let read = durability::launch::handed_record(fd);
+                    // SAFETY: the parent handed fd to this process for the record alone, it is read above, and nothing uses it after this.
                     unsafe { libc::close(fd) };
                     let (job, env) = read.map_err(|error| format!("shim: --record: {error}"))?;
                     if job.id != id {
@@ -1799,7 +1792,8 @@ fn carry_out(args: &[String]) -> Result<ExitCode, String> {
             if gate.is_some() && !durability::launch::admitted(&store, &job) {
                 return Ok(ExitCode::from(3));
             }
-            Ok(ExitCode::from(shim::run(&store, job, env, cgroup) as u8))
+            let code = shim::run(&store, job, env, cgroup);
+            Ok(ExitCode::from(u8::try_from(code).unwrap_or(u8::MAX)))
         }
         "hook" => {
             ondemand::quiet();
@@ -2166,8 +2160,8 @@ fn screenshot(rest: &[String]) -> Result<ExitCode, String> {
                 name: "screen".to_string(),
                 x: 0,
                 y: 0,
-                width: right.unwrap_or(0) as u16,
-                height: bottom.unwrap_or(0) as u16,
+                width: u16::try_from(right.unwrap_or(0).max(0)).unwrap_or(u16::MAX),
+                height: u16::try_from(bottom.unwrap_or(0).max(0)).unwrap_or(u16::MAX),
                 primary: false,
             }
         }
@@ -2256,7 +2250,8 @@ fn parse_cores(value: &str) -> Result<u64, String> {
     let cores: f64 = value
         .parse()
         .map_err(|_| format!("--cores: `{value}` is not a number"))?;
-    Ok((cores * 1000.0).round() as u64)
+    units::rounded(cores * 1000.0)
+        .ok_or_else(|| format!("--cores: `{value}` is not a number of cores of 0 or more"))
 }
 
 fn show_queues(name: Option<&str>) -> Result<ExitCode, String> {

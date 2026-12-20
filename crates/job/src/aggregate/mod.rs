@@ -26,8 +26,8 @@ pub fn controls(config: &BTreeMap<String, Value>) -> Result<Controls, String> {
     if values.values().any(|value| value.is_null()) {
         return Err(message("use unset to remove an aggregate control"));
     }
-    let controls: Controls = serde_json::from_value(serde_json::to_value(values).unwrap())
-        .map_err(|error| error.to_string())?;
+    let controls: Controls =
+        serde_json::from_value(crate::json::value(&values)).map_err(|error| error.to_string())?;
     controls.validate()?;
     Ok(controls)
 }
@@ -320,7 +320,7 @@ mod tests {
             .unwrap();
         let mut queue = graph.queue(id);
         queue.paused = true;
-        graph.update_queue(id, &queue);
+        graph.update_queue(id, &queue).unwrap();
         assert_eq!(graph.nodes[&id].config["cpu_limit_milli"], 1000);
     }
 }

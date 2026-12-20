@@ -1,5 +1,4 @@
 use std::io::{self, BufRead, BufReader, Write};
-use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
@@ -57,6 +56,7 @@ fn sealed(bytes: &[u8]) -> io::Result<std::fs::File> {
     use std::io::{Seek, Write};
     use std::os::fd::FromRawFd;
     let name = c"job-secret";
+    // SAFETY: name is a NUL-terminated C string literal, and memfd_create only reads it.
     let raw = unsafe {
         libc::memfd_create(
             name.as_ptr(),
@@ -66,10 +66,12 @@ fn sealed(bytes: &[u8]) -> io::Result<std::fs::File> {
     if raw < 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: memfd_create returned raw as a new descriptor of this process that nothing else owns.
     let mut file = unsafe { std::fs::File::from_raw_fd(raw) };
     file.write_all(bytes)?;
     file.rewind()?;
     let seals = libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
+    // SAFETY: raw is the open descriptor that file owns, and F_ADD_SEALS takes a plain integer argument.
     if unsafe { libc::fcntl(raw, libc::F_ADD_SEALS, seals) } != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -124,37 +126,12 @@ impl Client {
     }
 
     fn send_descriptor(&mut self, file: Option<&std::fs::File>) -> Result<()> {
-        use std::os::fd::AsRawFd;
-        let mut byte = [0u8; 1];
-        let mut part = libc::iovec {
-            iov_base: byte.as_mut_ptr().cast(),
-            iov_len: 1,
-        };
-        let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::c_int>() as u32) } as usize;
-        let mut control = vec![0u8; space];
-        let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
-        message.msg_iov = &mut part;
-        message.msg_iovlen = 1;
-        if let Some(file) = file {
-            message.msg_control = control.as_mut_ptr().cast();
-            message.msg_controllen = space;
-            unsafe {
-                let header = libc::CMSG_FIRSTHDR(&message);
-                if header.is_null() {
-                    return Err(Error::Protocol("no room for the descriptor".to_owned()));
-                }
-                (*header).cmsg_level = libc::SOL_SOCKET;
-                (*header).cmsg_type = libc::SCM_RIGHTS;
-                (*header).cmsg_len =
-                    libc::CMSG_LEN(std::mem::size_of::<libc::c_int>() as u32) as usize;
-                std::ptr::write_unaligned(
-                    libc::CMSG_DATA(header).cast::<libc::c_int>(),
-                    file.as_raw_fd(),
-                );
-            }
-        }
-        if unsafe { libc::sendmsg(self.writer.as_raw_fd(), &message, libc::MSG_NOSIGNAL) } != 1 {
-            return Err(Error::Io(io::Error::last_os_error()));
+        use std::os::fd::AsFd;
+        let descriptors: Vec<_> = file.map(AsFd::as_fd).into_iter().collect();
+        if job_sys::socket::send(self.writer.as_fd(), &[0], &descriptors)? != 1 {
+            return Err(Error::Io(io::Error::other(
+                "the byte with the descriptor was not sent",
+            )));
         }
         Ok(())
     }
@@ -328,31 +305,11 @@ impl Client {
 }
 
 fn descriptor_sent(stream: &UnixStream, connection: &UnixStream) -> Result<()> {
-    let mut byte = *b"\n";
-    let mut iov = libc::iovec {
-        iov_base: byte.as_mut_ptr().cast(),
-        iov_len: 1,
-    };
-    let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::c_int>() as u32) } as usize;
-    let mut control = vec![0u8; space];
-    let mut header: libc::msghdr = unsafe { std::mem::zeroed() };
-    header.msg_iov = &mut iov;
-    header.msg_iovlen = 1;
-    header.msg_control = control.as_mut_ptr().cast();
-    header.msg_controllen = space as _;
-    unsafe {
-        let first = libc::CMSG_FIRSTHDR(&header);
-        (*first).cmsg_level = libc::SOL_SOCKET;
-        (*first).cmsg_type = libc::SCM_RIGHTS;
-        (*first).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<libc::c_int>() as u32) as _;
-        std::ptr::write_unaligned(
-            libc::CMSG_DATA(first).cast::<libc::c_int>(),
-            connection.as_raw_fd(),
-        );
-    }
-    let sent = unsafe { libc::sendmsg(stream.as_raw_fd(), &header, libc::MSG_NOSIGNAL) };
-    if sent != 1 {
-        return Err(Error::Io(io::Error::last_os_error()));
+    use std::os::fd::AsFd;
+    if job_sys::socket::send(stream.as_fd(), b"\n", &[connection.as_fd()])? != 1 {
+        return Err(Error::Io(io::Error::other(
+            "the byte with the descriptor was not sent",
+        )));
     }
     Ok(())
 }
@@ -446,6 +403,7 @@ mod secret_tests {
         let Ok(mut file) = sealed(b"correct horse") else {
             return;
         };
+        // SAFETY: the descriptor belongs to file, which is open for the whole call, and F_GET_SEALS takes no pointer.
         let seals = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GET_SEALS) };
         let wanted =
             libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;

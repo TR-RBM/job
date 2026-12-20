@@ -1,3 +1,8 @@
+#![expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "a test or a benchmark ends at the first result it does not expect"
+)]
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::MetadataExt;
@@ -8,7 +13,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "the support module is shared by several test and bench targets, each uses a different part"
+)]
 #[path = "../tests/support/mod.rs"]
 mod support;
 

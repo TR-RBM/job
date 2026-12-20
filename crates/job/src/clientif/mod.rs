@@ -182,7 +182,7 @@ fn limits() -> Value {
 
 fn greeting(shared: &Shared, version: u64, peer: crate::durability::peer::Peer) -> String {
     let facts = client_service::facts(shared);
-    let own = unsafe { libc::geteuid() };
+    let own = job_sys::ids::euid();
     let service = facts.service.as_ref();
     let mut capabilities: Vec<&str> = REQUESTS.to_vec();
     capabilities.push(USE_ORDERS);

@@ -148,7 +148,7 @@ impl From<Bound> for Value {
     fn from(v: Bound) -> Self {
         match v {
             Bound::Inherit => Value::from("inherit"),
-            Bound::Limit(limit) => serde_json::to_value(limit).unwrap(),
+            Bound::Limit(limit) => crate::json::value(&limit),
         }
     }
 }
@@ -200,16 +200,17 @@ pub struct Controls {
 
 impl Controls {
     pub fn fields(&self) -> BTreeMap<String, Value> {
-        serde_json::from_value(serde_json::to_value(self).unwrap()).unwrap()
+        crate::json::fields(self)
     }
     pub fn from_settings(settings: &crate::model::Settings) -> Self {
-        let fields = serde_json::to_value(settings).unwrap();
+        let fields = crate::json::value(&settings);
         let values: serde_json::Map<String, Value> = Self::default()
             .fields()
             .keys()
             .map(|k| (k.clone(), fields[format!("job_{k}")].clone()))
             .collect();
-        serde_json::from_value(Value::Object(values)).unwrap()
+        serde_json::from_value(Value::Object(values))
+            .expect("each control is copied from the setting of the same type, job_ and its name")
     }
     pub fn validate(&self) -> Result<(), String> {
         for (name, value) in self.fields() {
@@ -255,8 +256,7 @@ pub fn resolve(
             );
         }
     }
-    declared.process =
-        serde_json::from_value(serde_json::to_value(fields).unwrap()).map_err(|e| e.to_string())?;
+    declared.process = crate::json::from_fields(fields)?;
     declared.process.validate()?;
     Ok(sources)
 }
@@ -266,11 +266,11 @@ pub fn parse_option(option: &str, value: &str) -> Option<Result<(String, Value),
         let (key, value) = match option {
             "cpu-affinity" => (
                 "cpu_affinity".to_owned(),
-                serde_json::to_value(Affinity::try_from(value.to_owned())?).unwrap(),
+                crate::json::value(&Affinity::try_from(value.to_owned())?),
             ),
             "numa-policy" => (
                 "numa_policy".to_owned(),
-                serde_json::to_value(Numa::try_from(value.to_owned())?).unwrap(),
+                crate::json::value(&Numa::try_from(value.to_owned())?),
             ),
             "rlimit" => {
                 let (name, pair) = value
@@ -305,11 +305,10 @@ pub fn parse_option(option: &str, value: &str) -> Option<Result<(String, Value),
                 };
                 (
                     format!("rlimit_{name}"),
-                    serde_json::to_value(Pair {
+                    crate::json::value(&Pair {
                         soft: bound(soft)?,
                         hard: bound(hard)?,
-                    })
-                    .unwrap(),
+                    }),
                 )
             }
             _ => unreachable!(),
@@ -351,13 +350,9 @@ pub fn validate_job(job: &crate::model::Job) -> Result<(), String> {
             {
                 return Err(message("invalid applied process controls"));
             }
-            fields.insert(
-                format!("rlimit_{name}"),
-                serde_json::to_value(pair).unwrap(),
-            );
+            fields.insert(format!("rlimit_{name}"), crate::json::value(&pair));
         }
-        let controls: Controls = serde_json::from_value(serde_json::to_value(fields).unwrap())
-            .map_err(|e| e.to_string())?;
+        let controls: Controls = crate::json::from_fields(fields)?;
         controls.validate()?;
     }
     Ok(())

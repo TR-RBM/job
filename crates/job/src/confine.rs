@@ -1,6 +1,6 @@
 use std::ffi::CString;
 use std::io;
-use std::os::fd::RawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 
 const CREATE_RULESET_VERSION: u32 = 1;
@@ -51,6 +51,7 @@ pub fn write_access(abi: i64) -> u64 {
 }
 
 pub fn abi_version() -> i64 {
+    // SAFETY: a null attribute with size 0 and the version flag asks only for the ABI version.
     unsafe {
         libc::syscall(
             libc::SYS_landlock_create_ruleset,
@@ -85,7 +86,7 @@ pub fn tree_of(cwd: &Path) -> PathBuf {
 }
 
 pub struct Ruleset {
-    fd: RawFd,
+    fd: OwnedFd,
 }
 
 impl Ruleset {
@@ -98,6 +99,7 @@ impl Ruleset {
         let attr = RulesetAttr {
             handled_access_fs: access,
         };
+        // SAFETY: attr is a RulesetAttr of the size passed that lives until the call returns.
         let fd = unsafe {
             libc::syscall(
                 libc::SYS_landlock_create_ruleset,
@@ -109,15 +111,16 @@ impl Ruleset {
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
-        let ruleset = Ruleset { fd: fd as RawFd };
+        // SAFETY: landlock_create_ruleset returned a new descriptor that nothing else owns.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd as RawFd) };
+        let ruleset = Ruleset { fd };
         for place in places {
             let Ok(path) = CString::new(place.as_os_str().as_encoded_bytes()) else {
                 continue;
             };
-            let parent = unsafe { libc::open(path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
-            if parent < 0 {
+            let Ok(parent) = job_sys::fs::open(&path, libc::O_PATH, 0) else {
                 continue;
-            }
+            };
             let is_dir = std::fs::metadata(place).is_ok_and(|m| m.is_dir());
             let allowed = if is_dir {
                 access
@@ -126,41 +129,33 @@ impl Ruleset {
             };
             let rule = PathBeneathAttr {
                 allowed_access: allowed,
-                parent_fd: parent,
+                parent_fd: parent.as_raw_fd(),
             };
+            // SAFETY: rule is a PathBeneathAttr that lives until the call returns, and its parent_fd stays open until then.
             let added = unsafe {
                 libc::syscall(
                     libc::SYS_landlock_add_rule,
-                    ruleset.fd,
+                    ruleset.fd.as_raw_fd(),
                     RULE_PATH_BENEATH,
                     &rule as *const PathBeneathAttr,
                     0u32,
                 )
             };
-            let error = io::Error::last_os_error();
-            unsafe { libc::close(parent) };
             if added < 0 {
-                return Err(error);
+                return Err(io::Error::last_os_error());
             }
         }
         Ok(ruleset)
     }
 
     pub fn fd(&self) -> RawFd {
-        self.fd
-    }
-}
-
-impl Drop for Ruleset {
-    fn drop(&mut self) {
-        unsafe { libc::close(self.fd) };
+        self.fd.as_raw_fd()
     }
 }
 
 pub fn restrict_self(ruleset_fd: RawFd) -> io::Result<()> {
-    if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
+    job_sys::process::no_new_privileges()?;
+    // SAFETY: landlock_restrict_self takes a descriptor and flags and touches no memory.
     if unsafe { libc::syscall(libc::SYS_landlock_restrict_self, ruleset_fd, 0u32) } != 0 {
         return Err(io::Error::last_os_error());
     }

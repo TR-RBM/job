@@ -13,7 +13,7 @@ cargo build
 cargo build --release     # what `make build` runs
 ```
 
-You need Linux and stable Rust 1.98 or later. Nightly features are not used. The dependencies are the ones in `crates/job/Cargo.toml`; a change that adds a dependency says why it is needed.
+You need Linux and rustup: `rust-toolchain.toml` pins the stable Rust release the project is built and checked with (1.100.1), and rustup installs it on the first build. Nightly features are not used. The dependencies are the ones in `crates/job/Cargo.toml`; a change that adds a dependency says why it is needed.
 
 To try a build without installing it, start the service from the build directory with a state directory of its own:
 
@@ -85,7 +85,7 @@ Unit-test source is limited to 6 % of the code. The repository is above that lim
 These are the rules the existing code follows. Reviewers hold changes to them; only formatting and clippy are checked by a tool.
 
 - **Rust only**, apart from the `Makefile`, the service scripts under `deploy/` and the tools under `tools/`, which are POSIX shell.
-- **No comments in code.** Names and structure carry the meaning.
+- **No comments in code, except safety comments.** Names and structure carry the meaning. Every `unsafe` block has a comment directly above it that starts with `// SAFETY:` and says which condition the operation needs and why it holds at this place. A block holds one unsafe operation. Clippy checks both (`undocumented_unsafe_blocks`, `multiple_unsafe_ops_per_block`).
 - **Messages go through a catalogue.** Each module directory has a `messages.rs` with a table of English texts and their German translations and a `message()` function that picks by `LC_ALL`, `LC_MESSAGES` and `LANG`. `crates/job/src/security/messages.rs` is the model. The English text is the key. German addresses the reader as `du` and uses plain words. Identifiers a program reads, such as JSON field names, option names and outcome names, are never translated. Some older top-level files, among them `daemon.rs`, still build English messages in place; new text does not.
 - **Commands and options are declared once**, in `crates/job/src/commands/table.rs`, with a help text in `crates/job/src/commands/messages.rs`. Help, the option check, completion and the syntax reference come from that table. After changing it, regenerate the four generated files and never edit them by hand:
 

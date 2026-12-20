@@ -618,7 +618,7 @@ fn rewritten() -> (Vec<String>, Option<&'static str>) {
             eprintln!("{}: {text}", crate::grammar::program());
             std::process::exit(i32::from(crate::EXIT_SERVICE_ERROR));
         };
-        if unsafe { libc::isatty(0) } != 1 {
+        if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
             refused(
                 message("{line} asks before it acts; add force to act without asking")
                     .replace("{line}", &asked),

@@ -28,36 +28,16 @@ struct Service {
 }
 
 fn received(stream: &UnixStream) -> Result<(String, Option<std::os::fd::OwnedFd>), String> {
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::fd::AsFd;
     let mut buffer = vec![0u8; 65_536];
-    let mut vector = libc::iovec {
-        iov_base: buffer.as_mut_ptr().cast(),
-        iov_len: buffer.len(),
-    };
-    let mut control = [0u8; 64];
-    let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
-    message.msg_iov = &mut vector;
-    message.msg_iovlen = 1;
-    message.msg_control = control.as_mut_ptr().cast();
-    message.msg_controllen = control.len() as _;
-    let got = unsafe { libc::recvmsg(stream.as_raw_fd(), &mut message, libc::MSG_CMSG_CLOEXEC) };
-    if got <= 0 {
+    let (got, descriptors) = job_sys::socket::receive(stream.as_fd(), &mut buffer, 1)
+        .map_err(|error| error.to_string())?;
+    if got == 0 {
         return Err("the service closed the connection".to_owned());
     }
-    let mut descriptor = None;
-    unsafe {
-        let header = libc::CMSG_FIRSTHDR(&message);
-        if !header.is_null()
-            && (*header).cmsg_level == libc::SOL_SOCKET
-            && (*header).cmsg_type == libc::SCM_RIGHTS
-        {
-            let fd = std::ptr::read_unaligned(libc::CMSG_DATA(header).cast::<libc::c_int>());
-            descriptor = Some(OwnedFd::from_raw_fd(fd));
-        }
-    }
     Ok((
-        String::from_utf8_lossy(&buffer[..got as usize]).into_owned(),
-        descriptor,
+        String::from_utf8_lossy(&buffer[..got]).into_owned(),
+        descriptors.into_iter().next(),
     ))
 }
 

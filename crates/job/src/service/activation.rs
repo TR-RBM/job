@@ -90,6 +90,7 @@ fn chosen(passed: &Passed) -> io::Result<Option<i32>> {
     };
     let fd = FIRST + i32::try_from(index).unwrap_or(0);
     for other in (FIRST..last).filter(|other| *other != fd) {
+        // SAFETY: the service manager handed these descriptors to this process, which owns them and uses none but fd.
         unsafe { libc::close(other) };
     }
     Ok(Some(fd))
@@ -104,21 +105,9 @@ fn named(names: Option<&OsString>, count: u64) -> Option<usize> {
 }
 
 fn socket_option(fd: i32, name: libc::c_int) -> io::Result<libc::c_int> {
-    let mut value: libc::c_int = 0;
-    let mut length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-    let result = unsafe {
-        libc::getsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            name,
-            (&mut value as *mut libc::c_int).cast(),
-            &mut length,
-        )
-    };
-    if result != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(value)
+    // SAFETY: callers pass a descriptor that close_on_exec just found open, and it stays open for this call.
+    let socket = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
+    job_sys::socket::option_int(socket, name)
 }
 
 fn checked(fd: i32, source: Source) -> io::Result<Inherited> {
@@ -133,8 +122,7 @@ fn checked(fd: i32, source: Source) -> io::Result<Inherited> {
         ))
     };
     super::ready::close_on_exec(fd).map_err(|_| refused("an open descriptor"))?;
-    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstat(fd, &mut stat) } != 0 || stat.st_mode & libc::S_IFMT != libc::S_IFSOCK {
+    if !job_sys::fs::status(fd).is_ok_and(|stat| stat.st_mode & libc::S_IFMT == libc::S_IFSOCK) {
         return Err(refused("a socket"));
     }
     if socket_option(fd, libc::SO_DOMAIN).ok() != Some(libc::AF_UNIX)
@@ -145,6 +133,7 @@ fn checked(fd: i32, source: Source) -> io::Result<Inherited> {
     if socket_option(fd, libc::SO_ACCEPTCONN).ok() != Some(1) {
         return Err(refused("a listening socket"));
     }
+    // SAFETY: the service manager handed fd to this process, it is an open listening socket, and nothing else here takes it.
     let listener = UnixListener::from(unsafe { OwnedFd::from_raw_fd(fd) });
     let path = listener
         .local_addr()

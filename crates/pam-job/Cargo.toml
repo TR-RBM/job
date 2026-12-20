@@ -11,9 +11,12 @@ name = "pam_job"
 crate-type = ["cdylib"]
 
 [dependencies]
+job-sys = { path = "../job-sys" }
 libc = "0.2"
 
 [lints.clippy]
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
 unwrap_used = "deny"
 expect_used = "deny"
 panic = "deny"

@@ -1,3 +1,8 @@
+#![expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "a test or a benchmark ends at the first result it does not expect"
+)]
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
@@ -1753,7 +1758,7 @@ fn resource_update_receipts_survive_backup_restore_and_a_daemon_start() {
     fixture.stop();
     let receipt_id = "0123456789abcdef0123456789abcdef";
     let receipt = serde_json::json!({
-        "schema_version": 1, "actor_uid": unsafe { libc::getuid() }, "requested_ms": 17,
+        "schema_version": 1, "actor_uid": job_sys::ids::uid(), "requested_ms": 17,
         "plan": {
             "operation": receipt_id, "target": {"Job": {"id": 1}}, "object_id": null,
             "members": [{"id": 1, "attempt": 1}], "boot_id": "an-earlier-boot",
@@ -2371,7 +2376,7 @@ fn end_process(pid: u64, ticks: u64) {
     if ticks_of(pid) != Some(ticks) {
         return;
     }
-    unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+    let _ = job_sys::process::kill(pid as i32, libc::SIGKILL);
     let deadline = Instant::now() + Duration::from_secs(120);
     while ticks_of(pid) == Some(ticks) {
         assert!(Instant::now() < deadline, "process {pid} did not end");

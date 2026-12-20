@@ -2,7 +2,7 @@ use std::ffi::CStr;
 
 use crate::facts::path_of;
 use crate::say::say;
-use crate::system::{Keep, each_entry, read_small, write_fresh};
+use crate::system::{Keep, each_entry, exists, read_small, write_fresh};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ending {
@@ -97,6 +97,7 @@ fn swap_off_with(table: &[u8], turn_off: &mut dyn FnMut(&CStr) -> Result<(), i32
 }
 
 pub fn swap_off() {
+    // SAFETY: process 1 runs one thread and does not enter this function again while the borrow lives, so this is the only reference to SWAPS.
     let buffer = unsafe { &mut *core::ptr::addr_of_mut!(SWAPS) };
     let used = match read_small(c"/proc/swaps", buffer) {
         Ok(used) => used,
@@ -112,6 +113,7 @@ pub fn swap_off() {
         );
     }
     swap_off_with(buffer.get(..used).unwrap_or(&[]), &mut |area| {
+        // SAFETY: area is a NUL-terminated string that lives until the call returns.
         answer(unsafe { libc::swapoff(area.as_ptr()) })
     });
 }
@@ -149,8 +151,12 @@ fn answer(done: libc::c_int) -> Result<(), i32> {
 fn unmount_one(path: &CStr) {
     let name = path.to_str().unwrap_or("a mount");
     let left = unmount_by(
-        &mut |flags| answer(unsafe { libc::umount2(path.as_ptr(), flags) }),
+        &mut |flags| {
+            // SAFETY: path is a NUL-terminated string that lives until the call returns.
+            answer(unsafe { libc::umount2(path.as_ptr(), flags) })
+        },
         &mut || {
+            // SAFETY: path is a NUL-terminated string that lives until the call returns, and the other pointers are null.
             answer(unsafe {
                 libc::mount(
                     core::ptr::null(),
@@ -210,6 +216,7 @@ fn unmount_with(
 }
 
 pub fn unmount_all() {
+    // SAFETY: process 1 runs one thread and does not enter this function again while the borrow lives, so this is the only reference to MOUNTS.
     let buffer = unsafe { &mut *core::ptr::addr_of_mut!(MOUNTS) };
     let table = read_small(c"/proc/self/mounts", buffer);
     if table.is_ok_and(|used| used >= buffer.len()) {
@@ -247,7 +254,9 @@ fn remount_root_with(
 fn remount_root_read_only() {
     let errno = remount_root_with(
         &mut || {
+            // SAFETY: sync takes nothing and touches no memory.
             unsafe { libc::sync() };
+            // SAFETY: the target is a static NUL-terminated string, and the other pointers are null.
             let done = unsafe {
                 libc::mount(
                     core::ptr::null(),
@@ -265,6 +274,7 @@ fn remount_root_read_only() {
                 tv_sec: 0,
                 tv_nsec: REMOUNT_PAUSE_NS,
             };
+            // SAFETY: pause is a timespec that lives until the call returns, and a null rest asks for nothing back.
             unsafe { libc::nanosleep(&pause, core::ptr::null_mut()) };
         },
     );
@@ -290,6 +300,7 @@ fn remount_root_read_only() {
 static mut DIRENTS: [u8; 32768] = [0; 32768];
 
 fn remaining_processes(names: &mut [u8; 256]) -> (u32, usize) {
+    // SAFETY: process 1 runs one thread and does not enter this function again while the borrow lives, so this is the only reference to DIRENTS.
     let buffer = unsafe { &mut *core::ptr::addr_of_mut!(DIRENTS) };
     let mut count = 0u32;
     let mut used = 0usize;
@@ -387,14 +398,16 @@ fn set_up(name: &[u8], kind: Device) -> bool {
     let mut path = [0u8; 128];
     match kind {
         Device::Mapper => true,
-        Device::Loop => path_of(&mut path, &[b"/sys/block/", name, b"/loop/backing_file"])
-            .is_some_and(|file| unsafe { libc::access(file.as_ptr(), libc::F_OK) } == 0),
+        Device::Loop => {
+            path_of(&mut path, &[b"/sys/block/", name, b"/loop/backing_file"]).is_some_and(exists)
+        }
     }
 }
 
 fn take_down(name: &[u8], kind: Device, control: libc::c_int) -> Result<(), i32> {
     let mut path = [0u8; 128];
     let node = path_of(&mut path, &[b"/dev/", name]).ok_or(libc::ENAMETOOLONG)?;
+    // SAFETY: node is a NUL-terminated string that lives until the call returns.
     let fd = unsafe {
         libc::open(
             node.as_ptr(),
@@ -406,16 +419,18 @@ fn take_down(name: &[u8], kind: Device, control: libc::c_int) -> Result<(), i32>
             if fd < 0 {
                 return Err(last_errno());
             }
+            // SAFETY: LOOP_CLEAR takes no argument, and fd is the loop device opened above.
             let cleared = answer(unsafe { libc::ioctl(fd, LOOP_CLEAR, 0) });
+            // SAFETY: fd was opened above, is owned here, and is not used after this.
             unsafe { libc::close(fd) };
             cleared
         }
         Device::Mapper => {
             if fd >= 0 {
-                unsafe {
-                    libc::fsync(fd);
-                    libc::close(fd);
-                }
+                // SAFETY: fsync takes a number only.
+                unsafe { libc::fsync(fd) };
+                // SAFETY: fd was opened above, is owned here, and is not used after this.
+                unsafe { libc::close(fd) };
             }
             let mut number = [0u8; 32];
             let mut path = [0u8; 128];
@@ -423,10 +438,12 @@ fn take_down(name: &[u8], kind: Device, control: libc::c_int) -> Result<(), i32>
                 path_of(&mut path, &[b"/sys/block/", name, b"/dev"]).ok_or(libc::ENAMETOOLONG)?;
             let used = read_small(place, &mut number)?;
             let dev = device_number(number.get(..used).unwrap_or(&[])).ok_or(libc::EINVAL)?;
+            // SAFETY: MapperRequest holds only numbers and byte arrays, for which all zero bytes are a valid value.
             let mut request: MapperRequest = unsafe { core::mem::zeroed() };
             request.version = MAPPER_VERSION;
             request.data_size = u32::try_from(core::mem::size_of::<MapperRequest>()).unwrap_or(0);
             request.dev = dev;
+            // SAFETY: request is a MapperRequest of the size it names, which the call reads and writes.
             answer(unsafe { libc::ioctl(control, MAPPER_REMOVE, &mut request) })
         }
     }
@@ -458,6 +475,7 @@ fn holds_a_key(uuid: &str) -> bool {
 }
 
 fn devices_round(report: bool) {
+    // SAFETY: the path is a static NUL-terminated string.
     let control = unsafe {
         libc::open(
             c"/dev/mapper/control".as_ptr(),
@@ -501,6 +519,7 @@ fn devices_round(report: bool) {
         }
     });
     if control >= 0 {
+        // SAFETY: control was opened above, is owned here, and is not used after this.
         unsafe { libc::close(control) };
     }
 }
@@ -566,7 +585,7 @@ pub fn announce(ending: Ending) {
 }
 
 pub fn signal_everyone(signal: libc::c_int) {
-    unsafe { libc::kill(-1, signal) };
+    let _ = job_sys::process::kill(-1, signal);
 }
 
 fn exit_code_after(done: libc::c_int, errno: i32) -> libc::c_int {
@@ -578,23 +597,23 @@ fn reboot_refusal(status: libc::c_int) -> Option<i32> {
 }
 
 pub fn finish(ending: Ending, system: bool) -> ! {
+    // SAFETY: sync takes nothing and touches no memory.
     unsafe { libc::sync() };
     if !system {
         say!("{} (no system mode: the test ends here)", ending.name());
-        unsafe { libc::_exit(0) };
+        job_sys::process::exit_now(0);
     }
     say!("{}", ending.name());
     crate::say::say_again();
+    // SAFETY: process 1 runs one thread, so no lock in the child's copy of memory is held by another thread.
     let pid = unsafe { libc::fork() };
     if pid == 0 {
-        unsafe {
-            let done = libc::reboot(ending.command());
-            libc::_exit(exit_code_after(done, last_errno()))
-        }
+        // SAFETY: reboot takes a number only.
+        let done = unsafe { libc::reboot(ending.command()) };
+        job_sys::process::exit_now(exit_code_after(done, last_errno()))
     }
     if pid > 0 {
-        let mut status = 0;
-        let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
+        let (waited, status) = job_sys::process::wait(pid, 0).unwrap_or((-1, 0));
         match reboot_refusal(status).filter(|_| waited == pid) {
             Some(0) => say!("reboot() returned in the child without ending the machine"),
             Some(error) => say!("reboot() was refused in the child: errno {error}"),
@@ -602,6 +621,7 @@ pub fn finish(ending: Ending, system: bool) -> ! {
         }
     } else {
         let fork_error = last_errno();
+        // SAFETY: reboot takes a number only.
         let done = unsafe { libc::reboot(ending.command()) };
         match exit_code_after(done, last_errno()) {
             0 => say!(

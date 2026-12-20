@@ -344,9 +344,7 @@ mod tests {
         let (log, _) = Log::open(places(&root), Settings::default(), Hooks::default()).unwrap();
         for id in [1u64, 2] {
             let body = json!({"job": {"id": id, "attempt": 1, "state": "Queued"}});
-            let ticket = log
-                .append(Kind::Job, serde_json::to_vec(&body).unwrap())
-                .unwrap();
+            let ticket = log.append(Kind::Job, crate::json::bytes(&body)).unwrap();
             log.wait(ticket).unwrap();
         }
         drop(log);
@@ -392,10 +390,9 @@ mod tests {
             queue: 0,
             owner: 0,
         };
-        log.archive(meta, &serde_json::to_vec(&ended(3)).unwrap())
-            .unwrap();
+        log.archive(meta, &crate::json::bytes(&ended(3))).unwrap();
         let ticket = log
-            .append(Kind::Job, serde_json::to_vec(&ended(4)).unwrap())
+            .append(Kind::Job, crate::json::bytes(&ended(4)))
             .unwrap();
         log.wait(ticket).unwrap();
         drop(log);

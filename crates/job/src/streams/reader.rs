@@ -191,7 +191,9 @@ impl Reader {
         let mut offset = 0;
         let mut next = segment.first_sequence;
         while bytes.len() - offset >= HEADER {
-            let header = bytes[offset..offset + HEADER].try_into().unwrap();
+            let Some(header) = bytes[offset..].first_chunk::<HEADER>() else {
+                break;
+            };
             let length = Record::length(header)?;
             if bytes.len() - offset - HEADER < length {
                 break;

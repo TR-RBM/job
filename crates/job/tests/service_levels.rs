@@ -1,3 +1,8 @@
+#![expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "a test or a benchmark ends at the first result it does not expect"
+)]
 use std::fs;
 mod records;
 
@@ -140,7 +145,7 @@ impl Bench {
 
     fn terminate(&mut self) -> std::process::ExitStatus {
         let mut child = self.child.take().expect("a running service");
-        unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+        let _ = job_sys::process::kill(child.id() as i32, libc::SIGTERM);
         let deadline = Instant::now() + Duration::from_secs(120);
         loop {
             if let Some(status) = child.try_wait().unwrap() {
@@ -296,7 +301,7 @@ fn measure_first_answer_after_start_with_many_ended_jobs() {
 impl Bench {
     fn signal(&self, signal: i32) {
         let child = self.child.as_ref().expect("a running service");
-        assert_eq!(unsafe { libc::kill(child.id() as i32, signal) }, 0);
+        assert!(job_sys::process::kill(child.id() as i32, signal).is_ok());
     }
 
     fn ended(&mut self, limit: Duration) -> std::process::ExitStatus {
@@ -389,47 +394,34 @@ impl Bench {
 const IN_FLIGHT: &str = "JOB_FAILPOINT";
 
 fn pipe() -> (fs::File, fs::File) {
-    use std::os::fd::FromRawFd;
-    let mut ends = [0; 2];
-    assert_eq!(
-        unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) },
-        0
-    );
-    unsafe {
-        (
-            fs::File::from_raw_fd(ends[0]),
-            fs::File::from_raw_fd(ends[1]),
-        )
-    }
+    let (read, write) = job_sys::fs::pipe(0).unwrap();
+    (fs::File::from(read), fs::File::from(write))
 }
 
 fn handed(command: &mut Command, pairs: &[(i32, i32)]) {
     use std::os::unix::process::CommandExt;
     let pairs = pairs.to_vec();
-    unsafe {
-        command.pre_exec(move || {
-            let mut parked = Vec::new();
-            for (index, (from, _)) in pairs.iter().enumerate() {
-                let high = libc::fcntl(*from, libc::F_DUPFD_CLOEXEC, 200 + index as i32);
-                if high < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                parked.push(high);
-            }
+    let moved = move || {
+        let mut parked = Vec::new();
+        for (index, (from, _)) in pairs.iter().enumerate() {
+            parked.push(job_sys::fs::duplicate_above(*from, 200 + index as i32)?);
+        }
+        // SAFETY: close_range takes numbers only and touches no memory.
+        unsafe {
             libc::syscall(
                 libc::SYS_close_range,
                 3 as libc::c_uint,
                 libc::c_uint::MAX,
                 libc::CLOSE_RANGE_CLOEXEC,
-            );
-            for (high, (_, to)) in parked.iter().zip(&pairs) {
-                if libc::dup2(*high, *to) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-            }
-            Ok(())
-        });
-    }
+            )
+        };
+        for (high, (_, to)) in parked.iter().zip(&pairs) {
+            job_sys::fs::duplicate_onto(std::os::fd::AsRawFd::as_raw_fd(high), *to)?;
+        }
+        Ok(())
+    };
+    // SAFETY: glibc keeps its allocator usable in a forked child, and the closure otherwise makes only system calls.
+    unsafe { command.pre_exec(moved) };
 }
 
 fn logged(line: &str) -> bool {

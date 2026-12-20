@@ -195,16 +195,11 @@ fn message(
     out
 }
 
-struct Socket(i32);
-
-impl Drop for Socket {
-    fn drop(&mut self) {
-        unsafe { libc::close(self.0) };
-    }
-}
+struct Socket(std::os::fd::OwnedFd);
 
 impl Socket {
     fn open() -> io::Result<Socket> {
+        // SAFETY: socket takes numbers only and touches no memory.
         let fd = unsafe {
             libc::socket(
                 libc::AF_NETLINK,
@@ -215,16 +210,20 @@ impl Socket {
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(Socket(fd))
+        // SAFETY: socket returned a new descriptor that nothing else owns.
+        Ok(Socket(unsafe { std::os::fd::FromRawFd::from_raw_fd(fd) }))
     }
 
     fn exchange(&self, request: &[u8]) -> io::Result<Vec<u8>> {
-        let sent = unsafe { libc::send(self.0, request.as_ptr().cast(), request.len(), 0) };
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&self.0);
+        // SAFETY: request is a readable buffer of request.len() bytes that lives until the call returns.
+        let sent = unsafe { libc::send(fd, request.as_ptr().cast(), request.len(), 0) };
         if sent < 0 {
             return Err(io::Error::last_os_error());
         }
         let mut reply = vec![0u8; 65536];
-        let received = unsafe { libc::recv(self.0, reply.as_mut_ptr().cast(), reply.len(), 0) };
+        // SAFETY: reply is a writable buffer of reply.len() bytes that lives until the call returns.
+        let received = unsafe { libc::recv(fd, reply.as_mut_ptr().cast(), reply.len(), 0) };
         if received < 0 {
             return Err(io::Error::last_os_error());
         }

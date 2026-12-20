@@ -77,6 +77,7 @@ pub struct Directory {
 impl Directory {
     pub fn open(path: &Path) -> io::Result<Directory> {
         let path = CString::new(path.as_os_str().as_bytes())?;
+        // SAFETY: path is a NUL-terminated CString that lives until the call returns.
         let fd = unsafe {
             libc::open(
                 path.as_ptr(),
@@ -86,14 +87,11 @@ impl Directory {
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: open returned fd as a new descriptor that nothing else owns.
         let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-        let own = unsafe { libc::geteuid() };
+        let own = job_sys::ids::euid();
         let uid = if own == 0 {
-            let mut status: libc::stat = unsafe { std::mem::zeroed() };
-            if unsafe { libc::fstat(fd.as_raw_fd(), &mut status) } < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            status.st_uid
+            job_sys::fs::status(fd.as_raw_fd())?.st_uid
         } else {
             own
         };
@@ -101,10 +99,12 @@ impl Directory {
     }
 
     fn beneath(&self, name: &CString, flags: libc::c_int, mode: u32) -> io::Result<File> {
+        // SAFETY: open_how holds only numbers, for which all zero bytes are a valid value.
         let mut how: libc::open_how = unsafe { std::mem::zeroed() };
         how.flags = (flags | libc::O_CLOEXEC | libc::O_NOCTTY) as u64;
         how.mode = u64::from(mode);
         how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS;
+        // SAFETY: name is a NUL-terminated CString and how an open_how of the size passed, both living until the call returns.
         let fd = unsafe {
             libc::syscall(
                 libc::SYS_openat2,
@@ -117,15 +117,13 @@ impl Directory {
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: openat2 returned fd as a new descriptor that nothing else owns.
         Ok(unsafe { File::from_raw_fd(fd as i32) })
     }
 
     fn file(&self, name: &str, flags: libc::c_int, mode: u32) -> io::Result<File> {
         let file = self.beneath(&plain(name)?, flags | libc::O_NOFOLLOW, mode)?;
-        let mut status: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstat(file.as_raw_fd(), &mut status) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        let status = job_sys::fs::status(file.as_raw_fd())?;
         if !ours(status.st_mode, status.st_uid, status.st_nlink, self.uid) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -170,6 +168,7 @@ impl Disk for Directory {
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
         let (from, to) = (plain(from)?, plain(to)?);
         let fd = self.fd.as_raw_fd();
+        // SAFETY: from and to are NUL-terminated CStrings that live until the call returns.
         let done = unsafe {
             libc::syscall(
                 libc::SYS_renameat2,
@@ -188,6 +187,7 @@ impl Disk for Directory {
 
     fn remove(&self, name: &str) -> io::Result<()> {
         let name = plain(name)?;
+        // SAFETY: name is a NUL-terminated CString that lives until the call returns.
         if unsafe { libc::unlinkat(self.fd.as_raw_fd(), name.as_ptr(), 0) } < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -218,27 +218,10 @@ impl Disk for Directory {
     }
 
     fn list(&self) -> io::Result<Vec<String>> {
-        let listed = OwnedFd::from(self.itself()?);
-        let stream = unsafe { libc::fdopendir(listed.as_raw_fd()) };
-        if stream.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        std::mem::forget(listed);
-        let mut names = Vec::new();
-        loop {
-            let entry = unsafe { libc::readdir(stream) };
-            if entry.is_null() {
-                break;
-            }
-            let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) };
-            if let Ok(name) = name.to_str()
-                && name != "."
-                && name != ".."
-            {
-                names.push(name.to_owned());
-            }
-        }
-        unsafe { libc::closedir(stream) };
+        let mut names: Vec<String> = job_sys::fs::names(OwnedFd::from(self.itself()?))?
+            .into_iter()
+            .filter_map(|name| name.into_string().ok())
+            .collect();
         names.sort();
         Ok(names)
     }
@@ -576,7 +559,7 @@ pub mod testing {
                 return Ok(());
             }
             self.left
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
                     left.checked_sub(1)
                 })
                 .map(drop)

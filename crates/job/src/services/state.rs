@@ -76,7 +76,7 @@ pub fn prepare_private(declared: &Path, uid: u32, gid: u32) -> Result<PathBuf, S
     let real = private_place(declared)
         .ok_or_else(|| format!("{} names no state directory", declared.display()))?;
     let private = real.parent().unwrap_or(Path::new("/"));
-    let owner = unsafe { libc::geteuid() };
+    let owner = job_sys::ids::euid();
     let found = a_directory(private, 0o700)?;
     if found.uid() != owner {
         return Err(format!(
@@ -97,8 +97,8 @@ pub fn prepare_private(declared: &Path, uid: u32, gid: u32) -> Result<PathBuf, S
     }
     prepare(&real, uid, gid)?;
     let point = a_directory(declared, 0o755)?;
-    if point.uid() != owner || point.gid() != unsafe { libc::getegid() } {
-        std::os::unix::fs::lchown(declared, Some(owner), Some(unsafe { libc::getegid() }))
+    if point.uid() != owner || point.gid() != job_sys::ids::egid() {
+        std::os::unix::fs::lchown(declared, Some(owner), Some(job_sys::ids::egid()))
             .map_err(|error| fail(declared, error))?;
     }
     Ok(real)
@@ -114,8 +114,8 @@ mod tests {
         let declared = base.join("service");
         std::fs::create_dir_all(&declared).unwrap();
         std::fs::write(declared.join("kept"), "old").unwrap();
-        let uid = unsafe { libc::geteuid() };
-        let gid = unsafe { libc::getegid() };
+        let uid = job_sys::ids::euid();
+        let gid = job_sys::ids::egid();
         let real = prepare_private(&declared, uid, gid).unwrap();
         assert_eq!(real, base.join("private/service"));
         assert_eq!(std::fs::read_to_string(real.join("kept")).unwrap(), "old");
@@ -144,8 +144,8 @@ mod tests {
         let base = std::env::temp_dir().join(format!("job-state-{}", std::process::id()));
         let place = base.join("service");
         std::fs::create_dir_all(&base).unwrap();
-        let uid = unsafe { libc::geteuid() };
-        let gid = unsafe { libc::getegid() };
+        let uid = job_sys::ids::euid();
+        let gid = job_sys::ids::egid();
         prepare(&place, uid, gid).unwrap();
         std::fs::create_dir_all(place.join("deep")).unwrap();
         std::fs::write(place.join("deep/file"), "x").unwrap();

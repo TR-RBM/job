@@ -258,7 +258,7 @@ fn own_image() -> io::Result<i32> {
         return Ok(*fd);
     }
     let fd = fs::File::open("/proc/self/exe")?.into_raw_fd();
-    unsafe { libc::fcntl(fd, libc::F_SETFD, 0) };
+    let _ = job_sys::fs::inherit(fd);
     Ok(*IMAGE.get_or_init(|| fd))
 }
 

@@ -451,7 +451,7 @@ mod tests {
         assert!(denial.reason.contains("Instead: remove a file with rm -i"));
         let answer = Answer::deny(Some(&denial.rule), denial.reason);
         assert_eq!(
-            serde_json::to_value(&answer).unwrap()["decision"],
+            crate::json::value(&answer)["decision"],
             serde_json::json!("deny")
         );
     }

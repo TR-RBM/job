@@ -21,7 +21,7 @@ struct Slot;
 
 impl Slot {
     fn take() -> Option<Self> {
-        OPEN.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |open| {
+        OPEN.try_update(Ordering::Relaxed, Ordering::Relaxed, |open| {
             (open < CONNECTIONS).then_some(open + 1)
         })
         .ok()
@@ -31,7 +31,7 @@ impl Slot {
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        OPEN.fetch_sub(1, Ordering::SeqCst);
+        OPEN.fetch_sub(1, Ordering::Relaxed);
     }
 }
 

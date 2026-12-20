@@ -1,3 +1,8 @@
+#![expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "a test or a benchmark ends at the first result it does not expect"
+)]
 use std::io::{BufRead, BufReader, Read, Write};
 mod records;
 
@@ -483,7 +488,7 @@ fn audit(daemon: &Daemon, args: &[&str]) -> Vec<serde_json::Value> {
 }
 
 fn uid() -> u64 {
-    u64::from(unsafe { libc::getuid() })
+    u64::from(job_sys::ids::uid())
 }
 
 #[test]
@@ -1919,7 +1924,7 @@ fn end_as_a_reboot_would(pid: u64, ticks: u64) {
     if ticks_of(pid) != Some(ticks) {
         return;
     }
-    unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+    let _ = job_sys::process::kill(pid as i32, libc::SIGKILL);
     let deadline = Instant::now() + Duration::from_secs(120);
     while ticks_of(pid) == Some(ticks) {
         assert!(Instant::now() < deadline, "process {pid} did not end");

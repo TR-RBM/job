@@ -9,7 +9,7 @@ if git grep -n -E '^(<<<<<<<|>>>>>>>|\|\|\|\|\|\|\|) ' -- . > /dev/null; then
     exit 1
 fi
 cargo fmt --all --check
-cargo clippy --quiet --all-targets -- -D warnings
+CARGO_BUILD_WARNINGS=deny cargo clippy --quiet --all-targets
 cargo test --quiet
 if command -v cargo-deny >/dev/null 2>&1; then
     cargo deny check licenses bans sources
@@ -21,7 +21,7 @@ for own in crates/*/Cargo.toml; do
     (
         cd "$(dirname "$own")"
         cargo fmt --check
-        cargo clippy --quiet --all-targets -- -D warnings
+        CARGO_BUILD_WARNINGS=deny cargo clippy --quiet --all-targets
         cargo test --quiet
         if command -v cargo-deny >/dev/null 2>&1; then
             cargo deny check licenses bans sources

@@ -1045,7 +1045,7 @@ mod tests {
             whole.append(&[(meta(id), &record(id))]).unwrap();
         }
         whole.close().unwrap();
-        let steps = 1_000_000 - counting.left.load(Ordering::SeqCst);
+        let steps = 1_000_000 - counting.left.load(Ordering::Relaxed);
         assert!(steps > 30, "{steps}");
         for allowed in 0..=steps {
             for mode in MODES {
@@ -1090,7 +1090,7 @@ mod tests {
         let count = Arc::new(sparse_archive().crash(Crash::Unsynced, 1));
         let counting = Arc::new(Limited::new(&count, 1_000_000, false));
         opened(Arc::clone(&counting)).compact(1).unwrap();
-        let steps = 1_000_000 - counting.left.load(Ordering::SeqCst);
+        let steps = 1_000_000 - counting.left.load(Ordering::Relaxed);
         assert!(steps >= 10, "{steps}");
         let base = sparse_archive();
         for allowed in 0..=steps {
@@ -1220,7 +1220,7 @@ mod tests {
         opened(Arc::clone(&counting))
             .rewrite(&meta(2), &second(2))
             .unwrap();
-        let steps = 1_000_000 - counting.left.load(Ordering::SeqCst);
+        let steps = 1_000_000 - counting.left.load(Ordering::Relaxed);
         assert!(steps >= 5, "{steps}");
         for allowed in 0..=steps {
             for mode in MODES {

@@ -1,3 +1,8 @@
+#![expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "a test or a benchmark ends at the first result it does not expect"
+)]
 use std::collections::BTreeSet;
 mod records;
 
@@ -516,7 +521,7 @@ fn listings_page_every_order_forward_and_back_across_boundaries() {
 fn listings_filter_by_state_subtree_label_actor_session_and_text() {
     let mut mixed = mixed("filters");
     let client = &mut mixed.client;
-    let uid = unsafe { libc::geteuid() };
+    let uid = job_sys::ids::euid();
     let listed = |client: &mut Client, filter: Value| -> (Vec<u64>, Value) {
         let answer = client.ok("jobs", json!({"order": "id", "filter": filter}));
         (ids(&answer["rows"]), answer["matching"].clone())
@@ -908,7 +913,7 @@ fn listings_one_job_in_full_for_running_ended_absent_and_removed_jobs() {
     assert_eq!(row["argv_truncated"], false);
     assert_eq!(row["session"], "listings");
     assert_eq!(row["queue"], "default");
-    assert_eq!(row["actor_uid"], unsafe { libc::geteuid() });
+    assert_eq!(row["actor_uid"], job_sys::ids::euid());
     assert_eq!(row["actor_pid"], std::process::id());
     assert!(row["started_ms"].as_u64().is_some());
     assert_eq!(row["finished_ms"], Value::Null);

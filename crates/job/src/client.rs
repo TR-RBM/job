@@ -98,8 +98,7 @@ pub const AUTOMATIC_KEY: &str = "auto:";
 
 fn automatic_key() -> String {
     let mut bytes = [0u8; 16];
-    let read = unsafe { libc::getrandom(bytes.as_mut_ptr().cast(), bytes.len(), 0) };
-    if read != bytes.len() as isize {
+    if job_sys::memory::random(&mut bytes).is_err() {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()

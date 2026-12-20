@@ -73,10 +73,9 @@ fn secret_of(
         }
     };
     let raw = std::os::fd::AsRawFd::as_raw_fd(&fd);
-    let seals = unsafe { libc::fcntl(raw, libc::F_GET_SEALS) };
+    let seals = job_sys::fs::seals(raw).unwrap_or(-1);
     let wanted = libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
-    let mut status: libc::stat = unsafe { std::mem::zeroed() };
-    let sized = unsafe { libc::fstat(raw, &mut status) } == 0 && status.st_size <= SECRET_BYTES;
+    let sized = job_sys::fs::status(raw).is_ok_and(|status| status.st_size <= SECRET_BYTES);
     if seals < 0 || seals & wanted != wanted || !sized {
         return Ok(Err(message(
             "the secret did not come as a sealed memory file of at most 4096 bytes",
@@ -116,10 +115,9 @@ fn file_of(
                 .replace("{failure}", &failure.to_string())));
         }
     };
-    let mut status: libc::stat = unsafe { std::mem::zeroed() };
-    let regular = unsafe { libc::fstat(std::os::fd::AsRawFd::as_raw_fd(&fd), &mut status) } == 0
-        && status.st_mode & libc::S_IFMT == libc::S_IFREG;
-    let flags = unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(&fd), libc::F_GETFL) };
+    let regular = job_sys::fs::status(std::os::fd::AsRawFd::as_raw_fd(&fd))
+        .is_ok_and(|status| status.st_mode & libc::S_IFMT == libc::S_IFREG);
+    let flags = job_sys::fs::status_flags(std::os::fd::AsRawFd::as_raw_fd(&fd)).unwrap_or(-1);
     if !regular || flags < 0 || flags & libc::O_ACCMODE != libc::O_RDONLY {
         return Ok(Err(message(
             "the descriptor for {path} is not a regular file opened for reading only",

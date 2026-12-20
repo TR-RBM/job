@@ -873,7 +873,7 @@ impl Held {
     }
 
     fn kept(&mut self, job: &Job, env: &[u8]) -> io::Result<String> {
-        let owner = job.owner.unwrap_or_else(|| unsafe { libc::geteuid() });
+        let owner = job.owner.unwrap_or_else(job_sys::ids::euid);
         let key = self.log.blobs().put(owner, env).map_err(refused)?;
         Ok(hex(&key))
     }
@@ -1386,7 +1386,7 @@ mod tests {
                 } else {
                     Kind::Job
                 },
-                body: serde_json::to_vec(&body).unwrap(),
+                body: crate::json::bytes(&body),
             });
         }
         assert_eq!(

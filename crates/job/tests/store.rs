@@ -1,3 +1,8 @@
+#![expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "a test or a benchmark ends at the first result it does not expect"
+)]
 use std::collections::BTreeMap;
 mod records;
 
@@ -138,7 +143,7 @@ impl Bench {
 
     fn terminate(&mut self) {
         let mut child = self.child.take().expect("a running service");
-        unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+        let _ = job_sys::process::kill(child.id() as i32, libc::SIGTERM);
         let deadline = Instant::now() + Duration::from_secs(120);
         loop {
             if let Some(status) = child.try_wait().unwrap() {

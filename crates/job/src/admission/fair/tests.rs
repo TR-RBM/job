@@ -265,7 +265,6 @@ fn reference_ranked_branch(
     Ok(branch)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn reference_choose<'a>(
     accounting: &Accounting,
     graph: &Graph,

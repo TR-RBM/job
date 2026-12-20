@@ -41,7 +41,7 @@ fn publish(store: &mut Store, kind: &str, members: &str) {
 }
 
 fn published(store: &mut Store, kind: &str, members: &str, owner: Owner) {
-    let seq = LAST.load(Ordering::SeqCst) + 1;
+    let seq = LAST.load(Ordering::Relaxed) + 1;
     let line = format!(
         "{{\"push\":\"{kind}\",\"seq\":{seq},\"at_ms\":{},{members}}}",
         crate::shim::now_ms()
@@ -50,15 +50,15 @@ fn published(store: &mut Store, kind: &str, members: &str, owner: Owner) {
     while store.lines.len() > KEPT {
         store.lines.pop_front();
     }
-    LAST.store(seq, Ordering::SeqCst);
+    LAST.store(seq, Ordering::Release);
 }
 
 pub fn wanted() -> bool {
-    WANTED.load(Ordering::SeqCst)
+    WANTED.load(Ordering::Acquire)
 }
 
 pub fn last() -> u64 {
-    LAST.load(Ordering::SeqCst)
+    LAST.load(Ordering::Acquire)
 }
 
 pub fn job(row: &Row) {
@@ -88,7 +88,7 @@ pub fn begin(graph: &Graph) {
     if store.nodes.is_none() {
         store.nodes = Some(drawn(graph).into_iter().collect());
     }
-    WANTED.store(true, Ordering::SeqCst);
+    WANTED.store(true, Ordering::Release);
 }
 
 pub fn objects(graph: &Graph) {

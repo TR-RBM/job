@@ -214,7 +214,7 @@ pub fn client_sockets(mode: Mode, env: Lookup, uid: u32) -> Result<Vec<PathBuf>,
 }
 
 fn own_user() -> u32 {
-    unsafe { libc::getuid() }
+    job_sys::ids::uid()
 }
 
 fn answers(socket: &Path) -> bool {
@@ -249,9 +249,11 @@ pub fn socket_beside(state: &Path) -> PathBuf {
 }
 
 pub fn enter_system_mode() {
+    // SAFETY: callers choose the mode while they read the command line, before any thread is spawned, so nothing reads the environment at the same time.
     unsafe { std::env::set_var("JOB_SYSTEM", "1") };
 }
 
 pub fn enter_user_mode() {
+    // SAFETY: callers choose the mode while they read the command line, before any thread is spawned, so nothing reads the environment at the same time.
     unsafe { std::env::set_var("JOB_SYSTEM", "0") };
 }

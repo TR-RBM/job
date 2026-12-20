@@ -8,7 +8,7 @@ pub use messages::message;
 
 use std::fs;
 use std::io::{self, Read};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -264,11 +264,7 @@ pub fn bind(socket: &Path) -> io::Result<UnixListener> {
 }
 
 pub fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
-    let mut ends = [0 as libc::c_int; 2];
-    if unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) })
+    job_sys::fs::pipe(0)
 }
 
 pub fn arguments(listener: i32, ready: i32, lock: i32) -> Vec<String> {
@@ -332,25 +328,22 @@ fn launch(
 }
 
 pub fn readiness(ready: &OwnedFd, bound: Duration) -> Option<bool> {
-    let mut poll = libc::pollfd {
+    let mut poll = [libc::pollfd {
         fd: ready.as_raw_fd(),
         events: libc::POLLIN,
         revents: 0,
-    };
+    }];
     let deadline = Instant::now() + bound;
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
-        let result =
-            unsafe { libc::poll(&mut poll, 1, left.as_millis().min(i32::MAX as u128) as i32) };
-        if result < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-            continue;
-        }
-        if result <= 0 {
-            return None;
+        match job_sys::process::poll(&mut poll, left.as_millis().min(i32::MAX as u128) as i32) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Ok(0) | Err(_) => return None,
+            Ok(_) => {}
         }
         let mut bytes = [0u8; 64];
-        let read = unsafe { libc::read(ready.as_raw_fd(), bytes.as_mut_ptr().cast(), bytes.len()) };
-        return Some(read > 0 && bytes[..read as usize].starts_with(b"READY=1"));
+        let read = job_sys::fs::read_from(ready.as_raw_fd(), &mut bytes).unwrap_or(0);
+        return Some(bytes[..read].starts_with(b"READY=1"));
     }
 }
 

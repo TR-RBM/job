@@ -32,6 +32,7 @@ pub enum Fault {
 
 pub fn open(path: &Path, kind: Kind) -> Result<File, Fault> {
     let file = File::open(path).map_err(Fault::Unreadable)?;
+    // SAFETY: NS_GET_NSTYPE takes no argument, and file is open.
     let found = unsafe { libc::ioctl(file.as_raw_fd(), NS_GET_NSTYPE as _) };
     if found < 0 {
         return Err(Fault::NotNamespace);
@@ -104,18 +105,9 @@ fn mapping(buffer: &mut [u8; 32], inside: u32, outside: u32) -> usize {
     length + 2
 }
 
-fn write_file(path: &CString, bytes: &[u8]) -> bool {
-    let fd = unsafe { libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC) };
-    if fd < 0 {
-        return false;
-    }
-    let written = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
-    let kept = errno();
-    unsafe {
-        libc::close(fd);
-        *libc::__errno_location() = kept;
-    }
-    written == bytes.len() as isize
+fn entered(namespace: &File, kind: libc::c_int) -> bool {
+    // SAFETY: setns takes numbers only, and namespace is open.
+    unsafe { libc::setns(namespace.as_raw_fd(), kind) == 0 }
 }
 
 impl Joined {
@@ -147,8 +139,8 @@ impl Joined {
             setgroups: text("/proc/self/setgroups"),
             uid_path: text("/proc/self/uid_map"),
             gid_path: text("/proc/self/gid_map"),
-            uid: unsafe { libc::getuid() },
-            gid: unsafe { libc::getgid() },
+            uid: job_sys::ids::uid(),
+            gid: job_sys::ids::gid(),
         })
     }
 
@@ -162,14 +154,16 @@ impl Joined {
             errno: errno(),
         };
         if let Some(user) = &self.user
-            && unsafe { libc::setns(user.as_raw_fd(), libc::CLONE_NEWUSER) } != 0
+            && !entered(user, libc::CLONE_NEWUSER)
         {
             return Err(refused(Step::User));
         }
-        if unsafe { libc::setns(self.net.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
+        if !entered(&self.net, libc::CLONE_NEWNET) {
             return Err(refused(Step::Network));
         }
+        // SAFETY: stat holds only numbers, for which all zero bytes are a valid value.
         let mut seen: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: SELF_NET is a static NUL-terminated path, and seen is a stat the call fills.
         if unsafe { libc::stat(SELF_NET.as_ptr().cast(), &mut seen) } != 0 {
             return Err(refused(Step::Verify));
         }
@@ -180,40 +174,55 @@ impl Joined {
             });
         }
         if let Some(resolver) = &self.resolver {
-            let mounted = unsafe {
-                libc::unshare(libc::CLONE_NEWNS) == 0
-                    && libc::mount(
+            // SAFETY: unshare takes flags only and touches no memory.
+            let unshared = unsafe { libc::unshare(libc::CLONE_NEWNS) } == 0;
+            // SAFETY: root is a NUL-terminated CString that lives until the call returns, and the other pointers are null.
+            let private = unshared
+                && unsafe {
+                    libc::mount(
                         std::ptr::null(),
                         self.root.as_ptr(),
                         std::ptr::null(),
                         libc::MS_REC | libc::MS_PRIVATE,
                         std::ptr::null(),
-                    ) == 0
-                    && libc::mount(
+                    )
+                } == 0;
+            // SAFETY: resolver and target are NUL-terminated CStrings that live until the call returns, and the other pointers are null.
+            let mounted = private
+                && unsafe {
+                    libc::mount(
                         resolver.as_ptr(),
                         self.target.as_ptr(),
                         std::ptr::null(),
                         libc::MS_BIND,
                         std::ptr::null(),
-                    ) == 0
-            };
+                    )
+                } == 0;
             if !mounted {
                 return Err(refused(Step::Resolver));
             }
         }
         if self.user.is_some() {
-            let inner_uid = unsafe { libc::getuid() };
-            let inner_gid = unsafe { libc::getgid() };
+            let inner_uid = job_sys::ids::uid();
+            let inner_gid = job_sys::ids::gid();
             let mut uid_map = [0u8; 32];
             let mut gid_map = [0u8; 32];
             let uid_length = mapping(&mut uid_map, self.uid, inner_uid);
             let gid_length = mapping(&mut gid_map, self.gid, inner_gid);
-            let mapped = unsafe { libc::unshare(libc::CLONE_NEWUSER) } == 0
-                && write_file(&self.setgroups, b"deny")
-                && write_file(&self.uid_path, &uid_map[..uid_length])
-                && write_file(&self.gid_path, &gid_map[..gid_length]);
-            if !mapped {
-                return Err(refused(Step::Identity));
+            let mapped = (|| {
+                // SAFETY: unshare takes flags only and touches no memory.
+                if unsafe { libc::unshare(libc::CLONE_NEWUSER) } != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                job_sys::fs::write(&self.setgroups, b"deny")?;
+                job_sys::fs::write(&self.uid_path, &uid_map[..uid_length])?;
+                job_sys::fs::write(&self.gid_path, &gid_map[..gid_length])
+            })();
+            if let Err(error) = mapped {
+                return Err(Refusal {
+                    step: Step::Identity,
+                    errno: error.raw_os_error().unwrap_or(libc::EIO),
+                });
             }
         }
         Ok(())
@@ -225,23 +234,16 @@ impl Joined {
     }
 
     pub fn probe(&self) -> Result<(), Refusal> {
-        let mut ends = [0 as libc::c_int; 2];
-        if unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        let (mut reading, mut writing) = io::pipe().map_err(|error| Refusal {
+            step: Step::Verify,
+            errno: error.raw_os_error().unwrap_or(libc::EIO),
+        })?;
+        // SAFETY: the child makes only system calls and takes no lock until it exits, so a lock another thread held at the fork does not matter.
+        let child = unsafe { libc::fork() };
+        if child < 0 {
             return Err(Refusal {
                 step: Step::Verify,
                 errno: errno(),
-            });
-        }
-        let child = unsafe { libc::fork() };
-        if child < 0 {
-            let failed = errno();
-            unsafe {
-                libc::close(ends[0]);
-                libc::close(ends[1]);
-            }
-            return Err(Refusal {
-                step: Step::Verify,
-                errno: failed,
             });
         }
         if child == 0 {
@@ -249,20 +251,17 @@ impl Joined {
                 Ok(()) => [0u8, 0u8],
                 Err(refusal) => [refusal.step as u8, refusal.errno.clamp(1, 255) as u8],
             };
-            unsafe {
-                libc::write(ends[1], report.as_ptr().cast(), 2);
-                libc::_exit(0);
-            }
+            let _ = io::Write::write_all(&mut writing, &report);
+            job_sys::process::exit_now(0);
         }
+        drop(writing);
         let mut report = [0u8; 2];
-        let read = unsafe {
-            libc::close(ends[1]);
-            let read = libc::read(ends[0], report.as_mut_ptr().cast(), 2);
-            libc::close(ends[0]);
-            let mut status = 0;
-            libc::waitpid(child, &mut status, 0);
-            read
+        let read = if io::Read::read_exact(&mut reading, &mut report).is_ok() {
+            2
+        } else {
+            0
         };
+        let _ = job_sys::process::wait(child, 0);
         if read != 2 {
             return Err(Refusal {
                 step: Step::Verify,

@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 
 use serde::{Deserialize, Serialize};
 
@@ -164,13 +164,13 @@ pub fn pick_from_pool(
 }
 
 fn own_name() -> String {
-    crate::users::by_uid(unsafe { libc::geteuid() })
+    crate::users::by_uid(job_sys::ids::euid())
         .map(|entry| entry.name.to_string_lossy().into_owned())
         .unwrap_or_default()
 }
 
 pub fn own_ranges() -> Result<(Range, Range), String> {
-    let uid = unsafe { libc::geteuid() };
+    let uid = job_sys::ids::euid();
     let name = own_name();
     let read = |path: &str| {
         let text = std::fs::read_to_string(path).unwrap_or_default();
@@ -182,8 +182,8 @@ pub fn own_ranges() -> Result<(Range, Range), String> {
 
 pub fn image_holder() -> Result<Holder, String> {
     let ((uid_start, uid_count), (gid_start, gid_count)) = own_ranges()?;
-    let uid = unsafe { libc::geteuid() };
-    let gid = unsafe { libc::getegid() };
+    let uid = job_sys::ids::euid();
+    let gid = job_sys::ids::egid();
     Holder::mapping(
         &[(0, uid, 1), (1, uid_start, uid_count)],
         &[(0, gid, 1), (1, gid_start, gid_count)],
@@ -192,7 +192,7 @@ pub fn image_holder() -> Result<Holder, String> {
 }
 
 pub fn pick_subordinate(used: &BTreeSet<u32>, released: &Released) -> Result<DynamicId, String> {
-    let uid = unsafe { libc::geteuid() };
+    let uid = job_sys::ids::euid();
     let name = own_name();
     let read = |path: &str| {
         let text = std::fs::read_to_string(path).unwrap_or_default();
@@ -217,11 +217,8 @@ pub struct Holder {
 }
 
 fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
-    let mut fds = [0; 2];
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+    let (reading, writing) = io::pipe()?;
+    Ok((reading.into(), writing.into()))
 }
 
 fn mapped(tool: &str, pid: libc::pid_t, map: &[(u32, u32, u32)]) -> io::Result<()> {
@@ -253,21 +250,23 @@ impl Holder {
     pub fn mapping(uids: &[(u32, u32, u32)], gids: &[(u32, u32, u32)]) -> io::Result<Holder> {
         let (ready_read, ready_write) = pipe()?;
         let (release_read, release_write) = pipe()?;
+        // SAFETY: the child makes only system calls and takes no lock until it exits, so a lock another thread held at the fork does not matter.
         let pid = unsafe { libc::fork() };
         if pid < 0 {
             return Err(io::Error::last_os_error());
         }
         if pid == 0 {
-            unsafe {
-                libc::close(release_write.as_raw_fd());
-                libc::close(ready_read.as_raw_fd());
-                let made = libc::unshare(libc::CLONE_NEWUSER) == 0;
-                let byte = [u8::from(made)];
-                libc::write(ready_write.as_raw_fd(), byte.as_ptr().cast(), 1);
-                let mut wait = [0u8; 1];
-                libc::read(release_read.as_raw_fd(), wait.as_mut_ptr().cast(), 1);
-                libc::_exit(0);
-            }
+            drop(release_write);
+            drop(ready_read);
+            // SAFETY: unshare takes flags only and touches no memory.
+            let made = unsafe { libc::unshare(libc::CLONE_NEWUSER) } == 0;
+            let byte = [u8::from(made)];
+            // SAFETY: byte is a readable buffer of one byte that lives until the call returns.
+            unsafe { libc::write(ready_write.as_raw_fd(), byte.as_ptr().cast(), 1) };
+            let mut wait = [0u8; 1];
+            // SAFETY: wait is a writable buffer of one byte that lives until the call returns.
+            unsafe { libc::read(release_read.as_raw_fd(), wait.as_mut_ptr().cast(), 1) };
+            job_sys::process::exit_now(0);
         }
         drop(ready_write);
         drop(release_read);
@@ -277,6 +276,7 @@ impl Holder {
             namespace: None,
         };
         let mut byte = [0u8; 1];
+        // SAFETY: byte is a writable buffer of one byte that lives until the call returns.
         let read = unsafe { libc::read(ready_read.as_raw_fd(), byte.as_mut_ptr().cast(), 1) };
         if read != 1 || byte[0] != 1 {
             return Err(io::Error::other(
@@ -285,13 +285,7 @@ impl Holder {
         }
         mapped("/usr/bin/newuidmap", pid, uids)?;
         mapped("/usr/bin/newgidmap", pid, gids)?;
-        let path =
-            std::ffi::CString::new(format!("/proc/{pid}/ns/user")).map_err(io::Error::other)?;
-        let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        holder.namespace = Some(unsafe { OwnedFd::from_raw_fd(fd) });
+        holder.namespace = Some(std::fs::File::open(format!("/proc/{pid}/ns/user"))?.into());
         Ok(holder)
     }
 
@@ -303,23 +297,16 @@ impl Holder {
 impl Drop for Holder {
     fn drop(&mut self) {
         self.release.take();
-        let mut status = 0;
-        unsafe { libc::waitpid(self.pid, &mut status, 0) };
+        let _ = job_sys::process::wait(self.pid, 0);
     }
 }
 
 pub fn enter(namespace: RawFd) -> io::Result<()> {
-    let fail = || Err(io::Error::last_os_error());
-    unsafe {
-        if libc::setns(namespace, libc::CLONE_NEWUSER) != 0
-            || libc::setgroups(0, std::ptr::null()) != 0
-            || libc::setresgid(0, 0, 0) != 0
-            || libc::setresuid(0, 0, 0) != 0
-        {
-            return fail();
-        }
+    // SAFETY: setns takes numbers only; a namespace that is not open only makes the call fail.
+    if unsafe { libc::setns(namespace, libc::CLONE_NEWUSER) } != 0 {
+        return Err(io::Error::last_os_error());
     }
-    Ok(())
+    job_sys::process::become_user(0, 0, &[])
 }
 
 #[cfg(test)]
@@ -401,12 +388,14 @@ mod tests {
         cwd: &std::path::Path,
         state: (&std::path::Path, &std::path::Path),
     ) -> i32 {
-        let own = (unsafe { libc::getuid() }, unsafe { libc::getgid() });
+        let own = (job_sys::ids::uid(), job_sys::ids::gid());
         let ipc_before = std::fs::metadata("/proc/self/ns/ipc")
             .map(|found| std::os::unix::fs::MetadataExt::ino(&found));
+        // SAFETY: the test child may take a lock another test thread held at the fork; it then hangs and the test fails, without touching the parent's memory.
         let pid = unsafe { libc::fork() };
         if pid == 0 {
             let write = |path: &str, text: String| std::fs::write(path, text).is_ok();
+            // SAFETY: unshare takes flags only and touches no memory.
             let entered = unsafe { libc::unshare(libc::CLONE_NEWUSER) } == 0
                 && write("/proc/self/setgroups", "deny".to_owned())
                 && write("/proc/self/uid_map", format!("0 {} 1", own.0))
@@ -473,10 +462,15 @@ mod tests {
                         .map(|found| std::os::unix::fs::MetadataExt::ino(&found))
                         .ok()
                         != ipc_before.as_ref().ok().copied()
-                        && refused(unsafe { libc::umount2(c"/tmp".as_ptr(), 0) }, libc::EPERM)
+                        && refused(
+                            // SAFETY: the path is a static NUL-terminated string.
+                            unsafe { libc::umount2(c"/tmp".as_ptr(), 0) },
+                            libc::EPERM,
+                        )
                 },
                 &|| {
                     refused(
+                        // SAFETY: tmp_path is a NUL-terminated CString that lives until the call returns.
                         unsafe { libc::chmod(tmp_path.as_ptr(), 0o4755) },
                         libc::EPERM,
                     )
@@ -484,10 +478,9 @@ mod tests {
                 &|| std::fs::write(state.1.join("kept"), b"state").is_ok(),
             ];
             let failed = steps.iter().position(|step| !step()).map_or(0, |at| at + 1);
-            unsafe { libc::_exit(failed as i32) };
+            job_sys::process::exit_now(failed as i32);
         }
-        let mut status = 0;
-        unsafe { libc::waitpid(pid, &mut status, 0) };
+        let status = job_sys::process::wait(pid, 0).map_or(-1, |(_, status)| status);
         if libc::WIFEXITED(status) {
             libc::WEXITSTATUS(status)
         } else {

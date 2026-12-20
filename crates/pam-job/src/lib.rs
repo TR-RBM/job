@@ -13,18 +13,22 @@ unsafe extern "C" {
 
 fn user(pamh: *const c_void) -> Option<CString> {
     let mut item: *const c_void = std::ptr::null();
+    // SAFETY: pamh is the handle libpam passed to this module, and item is a writable pointer slot.
     if unsafe { pam_get_item(pamh, PAM_USER, &mut item) } != PAM_SUCCESS || item.is_null() {
         return None;
     }
+    // SAFETY: libpam keeps PAM_USER as a NUL-terminated string that lives as long as the handle, and item is not null.
     let name = unsafe { CStr::from_ptr(item.cast::<c_char>()) };
     plain_name(name.to_bytes()).then(|| name.to_owned())
 }
 
 fn peer(pamh: *const c_void) -> Option<CString> {
     let mut item: *const c_void = std::ptr::null();
+    // SAFETY: pamh is the handle libpam passed to this module, and item is a writable pointer slot.
     if unsafe { pam_get_item(pamh, PAM_RHOST, &mut item) } != PAM_SUCCESS || item.is_null() {
         return None;
     }
+    // SAFETY: libpam keeps PAM_RHOST as a NUL-terminated string that lives as long as the handle, and item is not null.
     let address = unsafe { CStr::from_ptr(item.cast::<c_char>()) };
     plain_address(address.to_bytes()).then(|| address.to_owned())
 }
@@ -79,6 +83,7 @@ fn install(program: &[libc::sock_filter]) -> bool {
         len,
         filter: program.as_ptr() as *mut libc::sock_filter,
     };
+    // SAFETY: fprog points at program, which lives until prctl returns, and len is its length.
     unsafe {
         libc::prctl(
             libc::PR_SET_SECCOMP,
@@ -102,29 +107,33 @@ fn helper(user: &CStr, session: libc::pid_t, peer: Option<&CStr>) -> Option<Vec<
     ];
     let environment = [c"PATH=/usr/bin".as_ptr(), std::ptr::null()];
     let mut pipe = [0 as libc::c_int; 2];
+    // SAFETY: pipe points at an array of two integers that pipe2 fills.
     if unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
         return None;
     }
     let [reading, writing] = pipe;
+    // SAFETY: the child only calls dup2, execve and _exit, which are safe after fork in a process with threads.
     let child = unsafe { libc::fork() };
     if child < 0 {
-        unsafe {
-            libc::close(reading);
-            libc::close(writing);
-        }
+        // SAFETY: reading is the read end pipe2 opened above, owned here and closed once.
+        unsafe { libc::close(reading) };
+        // SAFETY: writing is the write end pipe2 opened above, owned here and closed once.
+        unsafe { libc::close(writing) };
         return None;
     }
     if child == 0 {
-        unsafe {
-            libc::dup2(writing, 1);
-            libc::execve(HELPER.as_ptr(), arguments.as_ptr(), environment.as_ptr());
-            libc::_exit(127);
-        }
+        // SAFETY: writing is the open write end of the pipe, and dup2 only takes two numbers.
+        unsafe { libc::dup2(writing, 1) };
+        // SAFETY: HELPER, every argument and every environment entry are NUL-terminated strings that live in this frame, and both arrays end with a null pointer.
+        unsafe { libc::execve(HELPER.as_ptr(), arguments.as_ptr(), environment.as_ptr()) };
+        job_sys::process::exit_now(127);
     }
+    // SAFETY: writing is the write end pipe2 opened above; the child holds its own copy, and the parent closes its end once.
     unsafe { libc::close(writing) };
     let mut output = Vec::new();
     let mut buffer = [0u8; 4096];
     loop {
+        // SAFETY: the pointer and length describe buffer, which read may fill.
         let got = unsafe { libc::read(reading, buffer.as_mut_ptr().cast(), buffer.len()) };
         if got > 0 {
             let got = usize::try_from(got).unwrap_or(0);
@@ -138,9 +147,11 @@ fn helper(user: &CStr, session: libc::pid_t, peer: Option<&CStr>) -> Option<Vec<
             break;
         }
     }
+    // SAFETY: reading is the read end pipe2 opened above, owned here and closed once.
     unsafe { libc::close(reading) };
     let mut status = 0;
     loop {
+        // SAFETY: status is a writable integer, and child is the process forked above.
         if unsafe { libc::waitpid(child, &mut status, 0) } == child {
             break;
         }
@@ -163,11 +174,15 @@ pub unsafe extern "C" fn pam_sm_open_session(
     let Some(name) = user(pamh) else {
         return PAM_SESSION_ERR;
     };
+    // SAFETY: PR_SET_NO_NEW_PRIVS takes only integer arguments.
     if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
         return PAM_SESSION_ERR;
     }
     let address = peer(pamh);
-    let Some(output) = helper(&name, unsafe { libc::getpid() }, address.as_deref()) else {
+    let Ok(session) = libc::pid_t::try_from(std::process::id()) else {
+        return PAM_SESSION_ERR;
+    };
+    let Some(output) = helper(&name, session, address.as_deref()) else {
         return PAM_SESSION_ERR;
     };
     match filter(&output) {

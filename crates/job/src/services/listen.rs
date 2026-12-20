@@ -276,6 +276,7 @@ fn set(fd: RawFd, level: libc::c_int, name: libc::c_int) -> bool {
 }
 
 fn set_to(fd: RawFd, level: libc::c_int, name: libc::c_int, on: libc::c_int) -> bool {
+    // SAFETY: on is a c_int that lives until the call returns, and its size is passed.
     unsafe {
         libc::setsockopt(
             fd,
@@ -368,10 +369,12 @@ fn open_ip(socket: &Socket, address: SocketAddr) -> Result<OwnedFd, String> {
         Transport::Udp => libc::SOCK_DGRAM,
         Transport::Tcp | Transport::Unix => libc::SOCK_STREAM,
     };
+    // SAFETY: socket takes numbers only.
     let raw = unsafe { libc::socket(family, kind | libc::SOCK_CLOEXEC, 0) };
     if raw < 0 {
         return Err(last_error(socket, "socket"));
     }
+    // SAFETY: socket returned raw as a new descriptor that nothing else owns.
     let fd = unsafe { OwnedFd::from_raw_fd(raw) };
     if address.is_ipv6() && !set(raw, libc::IPPROTO_IPV6, libc::IPV6_V6ONLY) {
         return Err(last_error(socket, "IPV6_V6ONLY"));
@@ -395,6 +398,7 @@ fn open_ip(socket: &Socket, address: SocketAddr) -> Result<OwnedFd, String> {
                 },
                 sin_zero: [0; 8],
             };
+            // SAFETY: raw_address is a sockaddr_in that lives until the call returns, and its size is passed.
             unsafe {
                 libc::bind(
                     raw,
@@ -413,6 +417,7 @@ fn open_ip(socket: &Socket, address: SocketAddr) -> Result<OwnedFd, String> {
                 },
                 sin6_scope_id: address.scope_id(),
             };
+            // SAFETY: raw_address is a sockaddr_in6 that lives until the call returns, and its size is passed.
             unsafe {
                 libc::bind(
                     raw,
@@ -425,6 +430,7 @@ fn open_ip(socket: &Socket, address: SocketAddr) -> Result<OwnedFd, String> {
     if bound != 0 {
         return Err(last_error(socket, "bind"));
     }
+    // SAFETY: listen takes numbers only.
     if socket.kind == Transport::Tcp && unsafe { libc::listen(raw, libc::SOMAXCONN) } != 0 {
         return Err(last_error(socket, "listen"));
     }
@@ -432,6 +438,7 @@ fn open_ip(socket: &Socket, address: SocketAddr) -> Result<OwnedFd, String> {
 }
 
 fn moved_above(fd: OwnedFd, floor: RawFd) -> Result<OwnedFd, String> {
+    // SAFETY: F_DUPFD_CLOEXEC takes numbers only and leaves fd as it is.
     let raw = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, floor) };
     if raw < 0 {
         return Err(format!(
@@ -439,6 +446,7 @@ fn moved_above(fd: OwnedFd, floor: RawFd) -> Result<OwnedFd, String> {
             std::io::Error::last_os_error()
         ));
     }
+    // SAFETY: fcntl returned raw as a new descriptor that nothing else owns.
     Ok(unsafe { OwnedFd::from_raw_fd(raw) })
 }
 
@@ -457,16 +465,20 @@ pub fn bind(sockets: &[Socket]) -> Result<Bound, String> {
     let mut placeholders = Vec::new();
     if let Some(first) = sources.first() {
         for target in FIRST..ceiling {
+            // SAFETY: F_GETFD takes numbers only.
             if unsafe { libc::fcntl(target, libc::F_GETFD) } < 0 {
+                // SAFETY: F_DUPFD_CLOEXEC takes numbers only and leaves first as it is.
                 let raw = unsafe { libc::fcntl(first.as_raw_fd(), libc::F_DUPFD_CLOEXEC, target) };
                 if raw != target {
                     if raw >= 0 {
+                        // SAFETY: fcntl returned raw as a new descriptor that nothing else owns.
                         drop(unsafe { OwnedFd::from_raw_fd(raw) });
                     }
                     return Err(format!(
                         "listen: descriptor {target} could not be held for the service"
                     ));
                 }
+                // SAFETY: fcntl returned raw as a new descriptor that nothing else owns.
                 placeholders.push(unsafe { OwnedFd::from_raw_fd(raw) });
             }
         }
@@ -490,6 +502,7 @@ impl Bound {
 
 pub fn place(sources: &[RawFd]) -> std::io::Result<()> {
     for (index, source) in sources.iter().enumerate() {
+        // SAFETY: place runs in the child before exec, which hands the descriptors from FIRST on over to the service.
         if unsafe { libc::dup2(*source, FIRST + index as RawFd) } < 0 {
             return Err(std::io::Error::last_os_error());
         }
@@ -609,8 +622,10 @@ mod tests {
             r#"{"name":"cups","kind":"unix","address":"/run/cups/cups.sock","mode":438}"#,
         )
         .unwrap();
+        // SAFETY: umask takes a number only.
         let before = unsafe { libc::umask(0o027) };
         let opened = open_unix(&socket, &path);
+        // SAFETY: umask takes a number only.
         unsafe { libc::umask(before) };
         assert!(opened.is_ok(), "{opened:?}");
         let mode = std::fs::metadata(base.join("cups"))

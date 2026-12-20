@@ -298,7 +298,7 @@ fn validate_only(
                 let id = graph
                     .create(path, Kind::Queue, BTreeMap::new())
                     .map_err(io::Error::other)?;
-                let node = graph.nodes.get_mut(&id).unwrap();
+                let node = graph.node_mut(id).map_err(io::Error::other)?;
                 node.closed = true;
                 node.created_ms = job.submitted_ms;
                 let view = graph.view(id);
@@ -310,7 +310,9 @@ fn validate_only(
             job.queue_id = Some(queue_id);
             bound.insert(id, queue_id);
         }
-        let id = job.queue_id.unwrap();
+        let id = job
+            .queue_id
+            .expect("the block above gives every Job without a Queue identity one");
         let kind = graph
             .nodes
             .get(&id)
@@ -489,7 +491,7 @@ fn error(message: &str) -> io::Error {
 
 fn source(path: &Path, operation: &str) -> io::Result<(Store, (File, File))> {
     let root = fs::canonicalize(path)?;
-    if fs::metadata(&root)?.uid() != unsafe { libc::geteuid() } {
+    if fs::metadata(&root)?.uid() != job_sys::ids::euid() {
         return Err(error("state must be owned by the current service user"));
     }
     let store = Store { root };
@@ -551,7 +553,10 @@ impl Staging {
         let old = std::ffi::CString::new(self.0.as_os_str().as_encoded_bytes())?;
         let new = std::ffi::CString::new(destination.as_os_str().as_encoded_bytes())?;
         crate::rename::renameat2(&old, &new, libc::RENAME_NOREPLACE)?;
-        File::open(destination.parent().unwrap())?.sync_all()
+        let folder = destination
+            .parent()
+            .ok_or_else(|| io::Error::other("the destination has no parent folder"))?;
+        File::open(folder)?.sync_all()
     }
 }
 
@@ -856,7 +861,7 @@ fn migrate(
             "source": store.root,
             "destination": target,
             "backup": backup_path,
-            "actor_uid": unsafe { libc::geteuid() },
+            "actor_uid": job_sys::ids::euid(),
             "created_ms": crate::shim::now_ms(),
             "inventory": validated.inventory,
         }),

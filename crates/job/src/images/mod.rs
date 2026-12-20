@@ -84,9 +84,7 @@ impl Images {
             .truncate(false)
             .write(true)
             .open(self.root.join("lock"))?;
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
+        job_sys::fs::lock(file.as_raw_fd(), libc::LOCK_EX)?;
         Ok(file)
     }
 
@@ -353,7 +351,7 @@ impl Images {
         if !layer.join("upper").is_dir() {
             return Err(format!("Job {} left no layer of its own", job.id));
         }
-        let lower = if unsafe { libc::geteuid() } == 0 {
+        let lower = if job_sys::ids::euid() == 0 {
             let image = self.resolve(parent)?;
             self.verify(&image)?;
             self.file(bare(parent))
@@ -653,7 +651,7 @@ pub fn command(rest: &[String]) -> Result<ExitCode, String> {
     if let [verb, state, ..] = rest
         && verb == "commit-in"
     {
-        if unsafe { libc::geteuid() } != 0 {
+        if job_sys::ids::euid() != 0 {
             return Err("commit-in is run by the system service as root".to_owned());
         }
         let images = Images::open(Path::new(state)).map_err(|error| error.to_string())?;

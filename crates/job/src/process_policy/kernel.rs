@@ -8,10 +8,7 @@ const BITS: usize = super::MAX_ID as usize + 1;
 const WORD_BITS: usize = libc::c_ulong::BITS as usize;
 const WORDS: usize = BITS / WORD_BITS;
 type Mask = Vec<libc::c_ulong>;
-#[cfg(target_env = "gnu")]
-type Resource = libc::__rlimit_resource_t;
-#[cfg(not(target_env = "gnu"))]
-type Resource = libc::c_int;
+use job_sys::process::Resource;
 
 pub fn resource(name: &str) -> Option<Resource> {
     Some(match name {
@@ -54,11 +51,13 @@ fn check(result: libc::c_long) -> io::Result<()> {
 }
 fn affinity(out: &mut [libc::c_ulong]) -> io::Result<()> {
     check(
+        // SAFETY: out is a writable slice of size_of_val(out) bytes that lives until the call returns.
         unsafe { libc::sched_getaffinity(0, std::mem::size_of_val(out), out.as_mut_ptr().cast()) }
             as _,
     )
 }
 fn memory_nodes(out: &mut [libc::c_ulong]) -> io::Result<()> {
+    // SAFETY: out holds out.len() * WORD_BITS bits, the node count passed, and lives until the call returns; a null mode and zero address ask for the allowed nodes only.
     check(unsafe {
         libc::syscall(
             libc::SYS_get_mempolicy,
@@ -178,11 +177,7 @@ impl Prepared {
                 continue;
             }
             let resource = resource(name).ok_or_else(|| message("unsupported rlimit resource"))?;
-            let mut inherited = libc::rlimit {
-                rlim_cur: 0,
-                rlim_max: 0,
-            };
-            check(unsafe { libc::getrlimit(resource, &mut inherited) } as _).map_err(context)?;
+            let inherited = job_sys::process::limit(resource).map_err(context)?;
             let limit = pair.resolve(inherited)?;
             let bound = |n| {
                 Bound::Limit(if n == libc::RLIM_INFINITY {
@@ -208,6 +203,7 @@ impl Prepared {
 
     pub fn apply(&mut self) -> io::Result<()> {
         if let Some(cpu) = &self.cpu {
+            // SAFETY: cpu is a mask of size_of_val bytes that lives until the call returns.
             check(unsafe {
                 libc::sched_setaffinity(
                     0,
@@ -231,8 +227,10 @@ impl Prepared {
             } else {
                 0
             };
+            // SAFETY: pointer is null with maxnode 0, or mask holding maxnode bits, which lives until the call returns.
             check(unsafe { libc::syscall(libc::SYS_set_mempolicy, *mode, pointer, maxnode) })?;
             let mut observed = 0 as libc::c_int;
+            // SAFETY: observed is an int and numa_readback holds the node count passed in bits; both live until the call returns.
             check(unsafe {
                 libc::syscall(
                     libc::SYS_get_mempolicy,
@@ -248,12 +246,8 @@ impl Prepared {
             }
         }
         for (resource, wanted) in &self.limits {
-            check(unsafe { libc::setrlimit(*resource, wanted) } as _)?;
-            let mut observed = libc::rlimit {
-                rlim_cur: 0,
-                rlim_max: 0,
-            };
-            check(unsafe { libc::getrlimit(*resource, &mut observed) } as _)?;
+            job_sys::process::set_limit(*resource, wanted)?;
+            let observed = job_sys::process::limit(*resource)?;
             if observed.rlim_cur != wanted.rlim_cur || observed.rlim_max != wanted.rlim_max {
                 return Err(io::Error::from_raw_os_error(libc::ERANGE));
             }
@@ -286,11 +280,9 @@ pub fn capabilities() -> Capabilities {
         let Some(name) = key.strip_prefix("rlimit_") else {
             continue;
         };
-        let mut inherited = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        if unsafe { libc::getrlimit(resource(name).unwrap(), &mut inherited) } == 0 {
+        if let Some(inherited) =
+            resource(name).and_then(|number| job_sys::process::limit(number).ok())
+        {
             let bound = |n| {
                 Bound::Limit(if n == libc::RLIM_INFINITY {
                     Limit::Unlimited

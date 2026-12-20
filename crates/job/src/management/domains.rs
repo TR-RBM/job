@@ -388,7 +388,10 @@ pub fn line_with(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is a separate input of the call; no existing type groups them"
+)]
 fn carried_line(
     shared: &Shared,
     known: &Known,
@@ -574,21 +577,11 @@ fn opened_at(
     flags: libc::c_int,
     mode: libc::mode_t,
 ) -> Option<std::os::fd::OwnedFd> {
-    let fd = unsafe {
-        libc::openat(
-            directory,
-            name.as_ptr(),
-            flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            libc::c_uint::from(mode),
-        )
-    };
-    (fd >= 0).then(|| unsafe { std::os::fd::FromRawFd::from_raw_fd(fd) })
+    job_sys::fs::open_at(directory, name, flags | libc::O_NOFOLLOW, mode).ok()
 }
 
 fn status_of(fd: &std::os::fd::OwnedFd) -> Option<libc::stat> {
-    let mut status: libc::stat = unsafe { std::mem::zeroed() };
-    let done = unsafe { libc::fstat(std::os::fd::AsRawFd::as_raw_fd(fd), &mut status) };
-    (done == 0).then_some(status)
+    job_sys::fs::status(std::os::fd::AsRawFd::as_raw_fd(fd)).ok()
 }
 
 fn save_handed(
@@ -610,6 +603,7 @@ fn save_handed(
         0,
     )
     .ok_or_else(|| last_error(&home.display().to_string()))?;
+    // SAFETY: the name is a NUL-terminated string literal.
     let made = unsafe { libc::mkdirat(home_fd.as_raw_fd(), c"captures".as_ptr(), 0o700) } == 0;
     if !made && std::io::Error::last_os_error().raw_os_error() != Some(libc::EEXIST) {
         return Err(last_error(&shown.display().to_string()));
@@ -632,9 +626,10 @@ fn save_handed(
         return Err(format!("{} is not a directory", shown.display()));
     }
     if status.st_uid != uid {
-        if !made || status.st_uid != unsafe { libc::geteuid() } {
+        if !made || status.st_uid != job_sys::ids::euid() {
             return Err(format!("{} is not owned by the person", shown.display()));
         }
+        // SAFETY: fchown takes numbers only and touches no memory.
         if unsafe { libc::fchown(directory.as_raw_fd(), uid, gid) } != 0 {
             return Err(last_error(&shown.display().to_string()));
         }
@@ -649,6 +644,7 @@ fn save_handed(
         0o600,
     )
     .ok_or_else(|| last_error(&path.display().to_string()))?;
+    // SAFETY: fchown takes numbers only and touches no memory.
     let written = if unsafe { libc::fchown(handle.as_raw_fd(), uid, gid) } != 0 {
         Err(last_error(&path.display().to_string()))
     } else {
@@ -656,6 +652,7 @@ fn save_handed(
             .map_err(|error| format!("{}: {error}", path.display()))
     };
     if let Err(error) = written {
+        // SAFETY: file_name is a NUL-terminated string that lives until the call returns.
         unsafe { libc::unlinkat(directory.as_raw_fd(), file_name.as_ptr(), 0) };
         return Err(error);
     }
@@ -1289,7 +1286,10 @@ fn undo_parts(applied: &[(Known, DomainPart)]) -> Vec<String> {
     lines
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is a separate input of the call; no existing type groups them"
+)]
 pub fn commit(
     shared: &Shared,
     label: &str,
@@ -2046,7 +2046,10 @@ impl Shared {
         self.locked().next_change_id()
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is a separate input of the call; no existing type groups them"
+    )]
     pub(crate) fn commit_parts(
         &self,
         label: &str,
@@ -2724,7 +2727,7 @@ mod tests {
     }
 
     fn me() -> (u32, u32) {
-        unsafe { (libc::getuid(), libc::getgid()) }
+        (job_sys::ids::uid(), job_sys::ids::gid())
     }
 
     #[test]
@@ -2777,7 +2780,7 @@ mod tests {
                 text: "never applies".into(),
             }],
         };
-        let text = serde_json::to_value(&answer).unwrap();
+        let text = crate::json::value(&answer);
         assert_eq!(text["checked"]["findings"][0]["severity"], "warn");
         let plain: Answer =
             serde_json::from_value(json!({"checked": {"diff": [], "consequences": []}})).unwrap();

@@ -1,5 +1,9 @@
 const CATALOGUE: &[(&str, &str)] = &[
     (
+        "the recorded resource update has no configuration to apply",
+        "die aufgezeichnete Ressourcenänderung hat keine Konfiguration zum Anwenden",
+    ),
+    (
         "abandon requires an empty resource domain",
         "zum Verwerfen muss der Ressourcenbereich leer sein",
     ),

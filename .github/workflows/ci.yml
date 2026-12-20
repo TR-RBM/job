@@ -18,12 +18,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # The version the workspace declares, so the gate here is the gate everywhere.
+      # The toolchain rust-toolchain.toml pins, so the gate here is the gate everywhere.
       - name: Install the Rust toolchain
         run: |
-          version="$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)"
-          rustup toolchain install "$version" --profile minimal --component rustfmt,clippy
-          rustup default "$version"
+          rustup toolchain install --profile minimal
 
       # Ubuntu keeps unprivileged user namespaces from processes AppArmor does not name;
       # the namespace tests need them.

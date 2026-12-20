@@ -89,16 +89,7 @@ fn directory(owner: Option<u32>, cwd: &Path) -> std::io::Result<OwnedFd> {
         return crate::broker::open_as(uid, None, cwd, libc::O_PATH | libc::O_DIRECTORY);
     }
     let name = CString::new(cwd.as_os_str().as_bytes())?;
-    let fd = unsafe {
-        libc::open(
-            name.as_ptr(),
-            libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    job_sys::fs::open(&name, libc::O_PATH | libc::O_DIRECTORY, 0)
 }
 
 fn beneath_for(
@@ -115,9 +106,11 @@ fn beneath_for(
 
 pub fn open_beneath(base: &OwnedFd, path: &Path, flags: i32) -> std::io::Result<OwnedFd> {
     let name = CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: open_how is plain integers, for which all zero bytes are a valid value.
     let mut how: libc::open_how = unsafe { std::mem::zeroed() };
     how.flags = (flags | libc::O_CLOEXEC | libc::O_NOCTTY) as u64;
     how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_MAGICLINKS;
+    // SAFETY: name is a NUL-terminated string and how an open_how of the size passed; both live until the call returns.
     let fd = unsafe {
         libc::syscall(
             libc::SYS_openat2,
@@ -130,6 +123,7 @@ pub fn open_beneath(base: &OwnedFd, path: &Path, flags: i32) -> std::io::Result<
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
     }
+    // SAFETY: openat2 returned a new descriptor that nothing else owns.
     Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
 }
 
@@ -238,16 +232,8 @@ pub fn open_answer(
             } else {
                 let name = CString::new(found.as_os_str().as_bytes())
                     .map_err(|error| error.to_string())?;
-                let fd = unsafe {
-                    libc::open(
-                        name.as_ptr(),
-                        libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOCTTY | libc::O_NONBLOCK,
-                    )
-                };
-                if fd < 0 {
-                    return Err(std::io::Error::last_os_error().to_string());
-                }
-                unsafe { OwnedFd::from_raw_fd(fd) }
+                job_sys::fs::open(&name, libc::O_RDONLY | libc::O_NOCTTY | libc::O_NONBLOCK, 0)
+                    .map_err(|error| error.to_string())?
             };
             let resolved =
                 std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd())).unwrap_or(found);

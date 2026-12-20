@@ -243,72 +243,76 @@ impl Prepared {
 
     pub fn apply(&self) -> std::io::Result<()> {
         let fail = || Err(std::io::Error::last_os_error());
-        unsafe {
-            for number in bounding_order().filter(|_| self.reduces_bounding()) {
-                if !self.kept(number)
-                    && libc::prctl(libc::PR_CAPBSET_DROP, number as libc::c_ulong, 0, 0, 0) != 0
-                    && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINVAL)
-                {
-                    return fail();
-                }
-            }
-            if libc::setgroups(self.groups.len(), self.groups.as_ptr()) != 0 {
-                return fail();
-            }
-            if libc::setresgid(self.gid, self.gid, self.gid) != 0 {
-                return fail();
-            }
-            if libc::prctl(libc::PR_SET_KEEPCAPS, 1, 0, 0, 0) != 0 {
-                return fail();
-            }
-            if libc::setresuid(self.uid, self.uid, self.uid) != 0 {
-                return fail();
-            }
-            let mut data = [CapData::default(); 2];
-            for number in &self.capabilities {
-                let slot = (*number / 32) as usize;
-                let bit = 1u32 << (*number % 32);
-                if let Some(entry) = data.get_mut(slot) {
-                    entry.effective |= bit;
-                    entry.permitted |= bit;
-                    entry.inheritable |= bit;
-                }
-            }
-            let header = CapHeader {
-                version: CAPABILITY_VERSION_3,
-                pid: 0,
-            };
-            if libc::syscall(libc::SYS_capset, &header, data.as_ptr()) != 0 {
-                return fail();
-            }
-            if libc::prctl(
-                libc::PR_CAP_AMBIENT,
-                libc::PR_CAP_AMBIENT_CLEAR_ALL,
-                0,
-                0,
-                0,
-            ) != 0
+        let control = |option: libc::c_int, second: libc::c_ulong, third: libc::c_ulong| {
+            // SAFETY: every option passed here takes numbers only and touches no memory.
+            if unsafe {
+                libc::prctl(
+                    option,
+                    second,
+                    third,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                )
+            } != 0
             {
                 return fail();
             }
-            for number in &self.capabilities {
-                if libc::prctl(
-                    libc::PR_CAP_AMBIENT,
-                    libc::PR_CAP_AMBIENT_RAISE,
-                    *number as libc::c_ulong,
-                    0,
-                    0,
-                ) != 0
-                {
-                    return fail();
-                }
+            Ok(())
+        };
+        for number in bounding_order().filter(|_| self.reduces_bounding()) {
+            if !self.kept(number)
+                && let Err(error) = control(libc::PR_CAPBSET_DROP, number as libc::c_ulong, 0)
+                && error.raw_os_error() != Some(libc::EINVAL)
+            {
+                return Err(error);
             }
-            if libc::prctl(libc::PR_SET_KEEPCAPS, 0, 0, 0, 0) != 0 {
-                return fail();
+        }
+        // SAFETY: self.groups is a slice of self.groups.len() ids that lives until the call returns.
+        if unsafe { libc::setgroups(self.groups.len(), self.groups.as_ptr()) } != 0 {
+            return fail();
+        }
+        // SAFETY: setresgid takes numbers only.
+        if unsafe { libc::setresgid(self.gid, self.gid, self.gid) } != 0 {
+            return fail();
+        }
+        control(libc::PR_SET_KEEPCAPS, 1, 0)?;
+        // SAFETY: setresuid takes numbers only.
+        if unsafe { libc::setresuid(self.uid, self.uid, self.uid) } != 0 {
+            return fail();
+        }
+        let mut data = [CapData::default(); 2];
+        for number in &self.capabilities {
+            let slot = (*number / 32) as usize;
+            let bit = 1u32 << (*number % 32);
+            if let Some(entry) = data.get_mut(slot) {
+                entry.effective |= bit;
+                entry.permitted |= bit;
+                entry.inheritable |= bit;
             }
-            if self.uid != 0 && libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
-                return fail();
-            }
+        }
+        let header = CapHeader {
+            version: CAPABILITY_VERSION_3,
+            pid: 0,
+        };
+        // SAFETY: header is a version 3 header and data holds the two entries that version reads; both live until the call returns.
+        if unsafe { libc::syscall(libc::SYS_capset, &header, data.as_ptr()) } != 0 {
+            return fail();
+        }
+        control(
+            libc::PR_CAP_AMBIENT,
+            libc::PR_CAP_AMBIENT_CLEAR_ALL as libc::c_ulong,
+            0,
+        )?;
+        for number in &self.capabilities {
+            control(
+                libc::PR_CAP_AMBIENT,
+                libc::PR_CAP_AMBIENT_RAISE as libc::c_ulong,
+                *number as libc::c_ulong,
+            )?;
+        }
+        control(libc::PR_SET_KEEPCAPS, 0, 0)?;
+        if self.uid != 0 {
+            control(libc::PR_SET_NO_NEW_PRIVS, 1, 0)?;
         }
         Ok(())
     }
@@ -370,9 +374,10 @@ mod tests {
 
     #[test]
     fn at_the_system_root_a_user_has_every_group_the_process_holds() {
-        let own = unsafe { libc::geteuid() };
+        let own = job_sys::ids::euid();
         let found = resolve_uid(Path::new("/"), own);
         let mut held = vec![0 as libc::gid_t; 256];
+        // SAFETY: held has room for 256 ids.
         let count = unsafe { libc::getgroups(256, held.as_mut_ptr()) };
         held.truncate(usize::try_from(count).unwrap_or(0));
         let primary = found

@@ -1694,7 +1694,7 @@ mod tests {
         let mut head = [0u8; 32];
         (1..=count)
             .map(|seq| {
-                let line = chained(serde_json::to_vec(&entry(seq)).unwrap(), &head);
+                let line = chained(crate::json::bytes(&entry(seq)), &head);
                 head = head_after(&line);
                 line
             })
@@ -1714,11 +1714,7 @@ mod tests {
                 if change == Some(seq) {
                     written.result = "refused".to_owned();
                 }
-                let line = sealed(
-                    chained(serde_json::to_vec(&written).unwrap(), &head),
-                    &key,
-                    seq == 1,
-                );
+                let line = sealed(chained(crate::json::bytes(&written), &head), &key, seq == 1);
                 head = head_after(&line);
                 key = ratchet(&key);
                 line
@@ -1799,7 +1795,7 @@ mod tests {
                 if seq == 2 {
                     changed.result = "refused".to_owned();
                 }
-                let line = chained(serde_json::to_vec(&changed).unwrap(), &head);
+                let line = chained(crate::json::bytes(&changed), &head);
                 head = head_after(&line);
                 line
             })
@@ -1810,10 +1806,10 @@ mod tests {
 
     #[test]
     fn lines_from_before_the_chain_are_counted_apart() {
-        let mut lines = vec![serde_json::to_vec(&entry(1)).unwrap()];
+        let mut lines = vec![crate::json::bytes(&entry(1))];
         let mut head = head_after(&lines[0]);
         for seq in 2..=3 {
-            let line = chained(serde_json::to_vec(&entry(seq)).unwrap(), &head);
+            let line = chained(crate::json::bytes(&entry(seq)), &head);
             head = head_after(&line);
             lines.push(line);
         }
@@ -1828,7 +1824,7 @@ mod tests {
         let mut end = entry(3);
         end.phase = Some(END.to_owned());
         let head = head_after(lines.last().unwrap());
-        lines.push(chained(serde_json::to_vec(&end).unwrap(), &head));
+        lines.push(chained(crate::json::bytes(&end), &head));
         let later = verify_lines(&file(&lines), &[]).unwrap();
         assert!(later.heads[&3].contains(&kept.head));
         assert_ne!(later.head, kept.head);

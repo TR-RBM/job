@@ -45,7 +45,7 @@ pub enum Definition {
 impl Definition {
     fn validate(&self) -> Result<(), String> {
         let key = self.key();
-        reference(key.split_once(':').unwrap().1)?;
+        reference(key.split_once(':').map_or(key.as_str(), |(_, name)| name))?;
         match self {
             Self::Class(v) => {
                 crate::admission::priority(&v.priority.to_string())?;
@@ -77,7 +77,7 @@ impl Definition {
     }
 
     pub fn digest(&self) -> String {
-        format!("{:x}", Sha256::digest(serde_json::to_vec(self).unwrap()))
+        format!("{:x}", Sha256::digest(crate::json::bytes(&self)))
     }
 }
 
@@ -134,7 +134,7 @@ fn validate_values(values: &BTreeMap<String, Value>) -> Result<(), String> {
             ));
         }
     }
-    let mut declared = serde_json::to_value(Declared::default()).unwrap();
+    let mut declared = crate::json::value(&Declared::default());
     for (key, value) in values {
         declared[key] = crate::netpolicy::preset_value(key, value);
     }
@@ -379,7 +379,7 @@ pub fn resolve(
                 .insert(key, Definition::Class(definition.clone()));
         }
     }
-    let mut values = serde_json::to_value(&*declared).unwrap();
+    let mut values = crate::json::value(&*declared);
     let mut controls = Controls::default().fields();
     controls.extend(crate::process_policy::Controls::default().fields());
     controls.extend(crate::security::Controls::default().fields());
@@ -388,9 +388,12 @@ pub fn resolve(
     let mut applied = BTreeMap::new();
     for (field, value) in &out.values {
         let selection = if field == "priority" {
-            class.as_ref().unwrap()
+            class.as_ref()
         } else {
-            profile.as_ref().unwrap()
+            profile.as_ref()
+        };
+        let Some(selection) = selection else {
+            continue;
         };
         let key = if controls.contains_key(field) {
             format!("job_{field}")

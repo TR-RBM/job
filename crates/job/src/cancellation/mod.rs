@@ -51,7 +51,7 @@ impl Selection {
         let identities: Vec<_> = self.members.iter().map(|m| (m.id, m.attempt)).collect();
         format!(
             "{:x}",
-            Sha256::digest(serde_json::to_vec(&(self.scope_id, identities)).unwrap())
+            Sha256::digest(crate::json::bytes(&(self.scope_id, identities)))
         )
     }
 

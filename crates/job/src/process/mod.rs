@@ -2,7 +2,7 @@ mod messages;
 pub use messages::message;
 
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd};
 
 pub struct Handle {
     fd: OwnedFd,
@@ -12,11 +12,7 @@ pub struct Handle {
 
 impl Handle {
     pub fn open(pid: i32, expected_ticks: Option<u64>) -> io::Result<Self> {
-        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
-        if raw < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let fd = unsafe { OwnedFd::from_raw_fd(raw as i32) };
+        let fd = job_sys::process::pidfd(pid)?;
         let stat =
             crate::procs::stat_of(pid).ok_or_else(|| io::Error::from_raw_os_error(libc::ESRCH))?;
         if expected_ticks.is_some_and(|expected| expected != stat.start_ticks) {
@@ -40,23 +36,11 @@ impl Handle {
     }
 
     pub fn signal(&self, signal: i32) -> io::Result<()> {
-        let result = unsafe {
-            libc::syscall(
-                libc::SYS_pidfd_send_signal,
-                self.fd.as_raw_fd(),
-                signal,
-                std::ptr::null::<libc::siginfo_t>(),
-                0u32,
-            )
-        };
-        if result < 0 {
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() == Some(libc::EPERM) && crate::broker::active() {
-                return crate::broker::signal(self.pid, self.start_ticks, signal);
+        match job_sys::process::signal_pidfd(self.fd.as_raw_fd(), signal) {
+            Err(error) if error.raw_os_error() == Some(libc::EPERM) && crate::broker::active() => {
+                crate::broker::signal(self.pid, self.start_ticks, signal)
             }
-            Err(error)
-        } else {
-            Ok(())
+            other => other,
         }
     }
 
@@ -65,19 +49,16 @@ impl Handle {
     }
 
     pub fn alive(&self) -> io::Result<bool> {
-        let mut poll = libc::pollfd {
+        let mut poll = [libc::pollfd {
             fd: self.fd.as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
-        };
+        }];
         loop {
-            let result = unsafe { libc::poll(&mut poll, 1, 0) };
-            if result >= 0 {
-                return Ok(result == 0);
-            }
-            let error = io::Error::last_os_error();
-            if error.kind() != io::ErrorKind::Interrupted {
-                return Err(error);
+            match job_sys::process::poll(&mut poll, 0) {
+                Ok(ready) => return Ok(ready == 0),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
             }
         }
     }

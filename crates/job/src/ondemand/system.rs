@@ -56,7 +56,7 @@ pub fn command(rest: &[String]) -> Result<ExitCode, String> {
             ending.name()
         ));
     }
-    if unsafe { libc::geteuid() } != 0 {
+    if job_sys::ids::euid() != 0 {
         return Err(format!(
             "only root may ask job-init for a {}",
             ending.name()
@@ -70,7 +70,7 @@ pub fn command(rest: &[String]) -> Result<ExitCode, String> {
         );
         return Ok(ExitCode::SUCCESS);
     }
-    if unsafe { libc::kill(1, ending.signal()) } != 0 {
+    if job_sys::process::kill(1, ending.signal()).is_err() {
         return Err(format!(
             "job-init did not take the request: {}",
             std::io::Error::last_os_error()

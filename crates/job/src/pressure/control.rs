@@ -593,8 +593,9 @@ impl Controller {
             .map(|(s, r)| scope_key(*s, &r.id))
             .collect();
         for key in self.ledger.views.keys().filter(|k| !keep.contains(*k)) {
-            let old = next.views.remove(key).unwrap();
-            next.event(Some(&old), old.clone(), true, wall)?;
+            if let Some(old) = next.views.remove(key) {
+                next.event(Some(&old), old.clone(), true, wall)?;
+            }
         }
         for (scope, rule) in configured {
             let key = scope_key(scope, &rule.id);
@@ -622,17 +623,19 @@ impl Controller {
                 .filter(|j| j.state.active() || j.state == JobState::Queued)
                 .count() as u64;
             let signal = if scope.is_none() {
-                observed(host.as_ref().unwrap(), &rule).map_or_else(
-                    || Signal::Unavailable {
-                        reason: message("host pressure measurement unavailable"),
-                    },
-                    |value_bp| Signal::Available {
-                        value_bp,
-                        job_id: None,
-                        attempt: None,
-                        missing: 0,
-                    },
-                )
+                host.as_ref()
+                    .and_then(|host| observed(host, &rule))
+                    .map_or_else(
+                        || Signal::Unavailable {
+                            reason: message("host pressure measurement unavailable"),
+                        },
+                        |value_bp| Signal::Available {
+                            value_bp,
+                            job_id: None,
+                            attempt: None,
+                            missing: 0,
+                        },
+                    )
             } else if active.is_empty() {
                 let probe = cgroup.and_then(|path| {
                     super::parse_file(

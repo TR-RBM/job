@@ -62,7 +62,9 @@ fn options() -> Options {
 }
 
 fn now_ms() -> u64 {
+    // SAFETY: timespec holds only numbers, for which all zero bytes are a valid value.
     let mut time: libc::timespec = unsafe { core::mem::zeroed() };
+    // SAFETY: time is a timespec the call fills.
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) };
     let seconds = u64::try_from(time.tv_sec).unwrap_or(0);
     let nanos = u64::try_from(time.tv_nsec).unwrap_or(0);
@@ -72,14 +74,26 @@ fn now_ms() -> u64 {
 }
 
 fn signal_fd() -> libc::c_int {
-    unsafe {
-        let mut set: libc::sigset_t = core::mem::zeroed();
-        libc::sigfillset(&mut set);
-        for fault in [libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, libc::SIGFPE] {
-            libc::sigdelset(&mut set, fault);
-        }
-        libc::sigprocmask(libc::SIG_SETMASK, &set, core::ptr::null_mut());
-        libc::signalfd(-1, &set, libc::SFD_CLOEXEC | libc::SFD_NONBLOCK)
+    // SAFETY: sigset_t holds only numbers, for which all zero bytes are a valid value.
+    let mut set: libc::sigset_t = unsafe { core::mem::zeroed() };
+    // SAFETY: set is a signal set that sigfillset fills.
+    unsafe { libc::sigfillset(&mut set) };
+    for fault in [libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, libc::SIGFPE] {
+        // SAFETY: set is a filled signal set, and fault is a valid signal number.
+        unsafe { libc::sigdelset(&mut set, fault) };
+    }
+    // SAFETY: set is a filled signal set, and a null old set asks for nothing back.
+    unsafe { libc::sigprocmask(libc::SIG_SETMASK, &set, core::ptr::null_mut()) };
+    // SAFETY: set is a filled signal set that lives until the call returns.
+    unsafe { libc::signalfd(-1, &set, libc::SFD_CLOEXEC | libc::SFD_NONBLOCK) }
+}
+
+fn nonblocking(fd: libc::c_int) {
+    // SAFETY: F_GETFL takes numbers only.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags >= 0 {
+        // SAFETY: F_SETFL takes numbers only.
+        unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
     }
 }
 
@@ -91,8 +105,10 @@ enum Event {
 
 fn read_signals(fd: libc::c_int, mut each: impl FnMut(Event)) {
     loop {
+        // SAFETY: signalfd_siginfo holds only numbers, for which all zero bytes are a valid value.
         let mut info: libc::signalfd_siginfo = unsafe { core::mem::zeroed() };
         let size = core::mem::size_of::<libc::signalfd_siginfo>();
+        // SAFETY: info is a writable signalfd_siginfo of size bytes that lives until the call returns.
         let got = unsafe { libc::read(fd, (&raw mut info).cast(), size) };
         if usize::try_from(got).ok() != Some(size) {
             return;
@@ -112,13 +128,11 @@ const JOBD_SHUTDOWN_MS: u64 = 30_000;
 
 fn reap(mut each: impl FnMut(libc::pid_t, libc::c_int)) -> bool {
     loop {
-        let mut status = 0;
-        let pid = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
-        if pid > 0 {
-            each(pid, status);
-            continue;
+        match job_sys::process::wait(-1, libc::WNOHANG) {
+            Ok((0, _)) => return false,
+            Ok((pid, status)) => each(pid, status),
+            Err(_) => return true,
         }
-        return pid < 0;
     }
 }
 
@@ -128,14 +142,7 @@ fn poll_ready<const N: usize>(fds: [libc::c_int; N], timeout_ms: i32) -> [bool; 
         events: libc::POLLIN,
         revents: 0,
     });
-    let count = unsafe {
-        libc::poll(
-            polled.as_mut_ptr(),
-            libc::nfds_t::try_from(N).unwrap_or(0),
-            timeout_ms,
-        )
-    };
-    if count <= 0 {
+    if !job_sys::process::poll(&mut polled, timeout_ms).is_ok_and(|count| count > 0) {
         return [false; N];
     }
     polled.map(|entry| entry.revents != 0)
@@ -148,6 +155,7 @@ fn relay_some(read: libc::c_int, relay: &mut relay::Relay, most_reads: usize) {
     let mut block = say::Block::new();
     let mut buffer = [0u8; OUTPUT_READ];
     for _ in 0..most_reads {
+        // SAFETY: buffer is a writable buffer of buffer.len() bytes that lives until the call returns.
         let got = unsafe { libc::read(read, buffer.as_mut_ptr().cast(), buffer.len()) };
         let count = usize::try_from(got).unwrap_or(0);
         let bytes = buffer.get(..count).unwrap_or(&[]);
@@ -175,7 +183,9 @@ fn say_jobd_ended(read: libc::c_int, relay: &mut relay::Relay, status: libc::c_i
 fn hold_standard_fds() -> [bool; 3] {
     let mut held = [false; 3];
     for (fd, slot) in (0..3).zip(held.iter_mut()) {
+        // SAFETY: F_GETFD takes numbers only.
         if unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
+            // SAFETY: the path is a static NUL-terminated string.
             *slot = unsafe { libc::open(c"/".as_ptr(), libc::O_PATH) } == fd;
         }
     }
@@ -186,29 +196,31 @@ fn standard_fds_to_null(held: [bool; 3]) {
     if !held.contains(&true) {
         return;
     }
+    // SAFETY: the path is a static NUL-terminated string.
     let null = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
     if null < 0 {
         return;
     }
     for (fd, _) in (0..3).zip(held).filter(|(_, held)| *held) {
+        // SAFETY: fd is a standard descriptor hold_standard_fds filled with a placeholder, which dup2 replaces.
         unsafe { libc::dup2(null, fd) };
     }
     if null > 2 {
+        // SAFETY: null was opened above, is owned here, and is not used after this.
         unsafe { libc::close(null) };
     }
 }
 
 fn output_pipe() -> Option<(libc::c_int, libc::c_int)> {
     let mut pipe = [0; 2];
+    // SAFETY: pipe is room for the two descriptors pipe2 writes.
     if unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
         return None;
     }
     let [read, write] = pipe;
-    unsafe {
-        let flags = libc::fcntl(read, libc::F_GETFL);
-        libc::fcntl(read, libc::F_SETFL, flags | libc::O_NONBLOCK);
-        libc::fcntl(write, libc::F_SETPIPE_SZ, OUTPUT_PIPE_BYTES);
-    }
+    nonblocking(read);
+    // SAFETY: F_SETPIPE_SZ takes numbers only.
+    unsafe { libc::fcntl(write, libc::F_SETPIPE_SZ, OUTPUT_PIPE_BYTES) };
     Some((read, write))
 }
 
@@ -313,7 +325,10 @@ enum Failpoint {
     Allocate,
 }
 
-#[allow(clippy::panic)]
+#[expect(
+    clippy::panic,
+    reason = "the failpoint exists to make job-init panic in tests"
+)]
 fn fail() -> ! {
     panic!("the failpoint JOB_INIT_FAILPOINT=panic")
 }
@@ -471,6 +486,7 @@ impl Init {
         if self.enter_path.first() == Some(&0) {
             return;
         }
+        // SAFETY: path is a NUL-terminated string that lives until the call returns.
         let fd = unsafe {
             libc::open(
                 path.as_ptr(),
@@ -485,17 +501,20 @@ impl Init {
             self.on_enter_done();
             return;
         }
+        // SAFETY: tcflush takes numbers only.
         unsafe { libc::tcflush(fd, libc::TCIFLUSH) };
         self.enter_fd = fd;
     }
 
     fn on_enter(&mut self) {
         let mut buffer = [0u8; 256];
+        // SAFETY: buffer is a writable buffer of buffer.len() bytes that lives until the call returns.
         let got = unsafe { libc::read(self.enter_fd, buffer.as_mut_ptr().cast(), buffer.len()) };
         let bytes = buffer
             .get(..usize::try_from(got).unwrap_or(0))
             .unwrap_or(&[]);
         if got == 0 || bytes.iter().any(|byte| *byte == b'\n' || *byte == b'\r') {
+            // SAFETY: enter_fd was opened by wait_for_enter, is owned here, and is set to -1 right after.
             unsafe { libc::close(self.enter_fd) };
             self.enter_fd = -1;
             self.on_enter_done();
@@ -507,6 +526,7 @@ impl Init {
             return;
         };
         if let Some(terminal) = self.screen.path_c() {
+            // SAFETY: terminal is a NUL-terminated string that lives until the call returns.
             let fd = unsafe {
                 libc::open(
                     terminal.as_ptr(),
@@ -515,10 +535,10 @@ impl Init {
             };
             if fd >= 0 {
                 let back = b"\x1b[2A\r\x1b[J";
-                unsafe {
-                    libc::write(fd, back.as_ptr().cast(), back.len());
-                    libc::close(fd);
-                }
+                // SAFETY: back is a static buffer of back.len() bytes.
+                unsafe { libc::write(fd, back.as_ptr().cast(), back.len()) };
+                // SAFETY: fd was opened above, is owned here, and is not used after this.
+                unsafe { libc::close(fd) };
             }
         }
         if system::write_fresh(path, b"", 0o644, system::Keep::Volatile).is_ok() {
@@ -660,6 +680,7 @@ impl Init {
 
     fn on_ready(&mut self) {
         let mut buffer = [0u8; 64];
+        // SAFETY: buffer is a writable buffer of buffer.len() bytes that lives until the call returns.
         let got = unsafe { libc::read(self.ready_read, buffer.as_mut_ptr().cast(), buffer.len()) };
         let bytes = buffer
             .get(..usize::try_from(got).unwrap_or(0))
@@ -905,10 +926,11 @@ fn load_steps(directory: &str) -> Result<Vec<conf::Step>, String> {
 fn main() {
     let held = hold_standard_fds();
     let init_ms = now_ms();
+    // SAFETY: the name is a static NUL-terminated string shorter than 16 bytes.
     unsafe { libc::prctl(libc::PR_SET_NAME, c"job-init".as_ptr(), 0, 0, 0) };
     crash::install();
     let options = options();
-    if options.system && unsafe { libc::getpid() } != 1 {
+    if options.system && std::process::id() != 1 {
         eprintln!(
             "job-init: runs as process 1, or with --no-system for a test inside a PID namespace"
         );
@@ -928,15 +950,11 @@ fn main() {
     reap(|_, _| {});
     let mut console_shared = false;
     if options.system {
+        // SAFETY: reboot takes a number only.
         unsafe { libc::reboot(libc::RB_DISABLE_CAD) };
         if !say::open_console() {
             console_shared = true;
-            unsafe {
-                let flags = libc::fcntl(2, libc::F_GETFL);
-                if flags >= 0 {
-                    libc::fcntl(2, libc::F_SETFL, flags | libc::O_NONBLOCK);
-                }
-            }
+            nonblocking(2);
         }
     }
     let mounted_ms = now_ms();
@@ -1174,6 +1192,7 @@ fn main() {
     screen.open();
     say::mute_console(screen.active() && console_on_screen);
     let mut pipe = [0; 2];
+    // SAFETY: pipe is room for the two descriptors pipe2 writes.
     if unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
         crash::act("no readiness pipe for jobd");
     }
@@ -1249,7 +1268,7 @@ fn main() {
             break;
         }
         if let Some(path) = skip
-            && unsafe { libc::access(path.as_ptr(), libc::F_OK) } == 0
+            && system::exists(path)
         {
             say!(
                 "boot step {name} skipped: {} exists",
@@ -1259,7 +1278,7 @@ fn main() {
             continue;
         }
         if let Some(path) = need
-            && unsafe { libc::access(path.as_ptr(), libc::F_OK) } != 0
+            && !system::exists(path)
         {
             say!(
                 "boot step {name} skipped: {} does not exist",
@@ -1321,6 +1340,7 @@ fn main() {
         init.screen.end(stage, Outcome::Done, now_ms());
     }
     for capability in &drop_after_boot {
+        // SAFETY: PR_CAPBSET_DROP takes numbers only.
         let dropped = unsafe {
             libc::prctl(
                 libc::PR_CAPBSET_DROP,
@@ -1376,24 +1396,24 @@ mod tests {
         let Some((read, write)) = pipe else {
             return;
         };
+        // SAFETY: F_GETPIPE_SZ takes numbers only.
         let capacity = unsafe { libc::fcntl(write, libc::F_GETPIPE_SZ) };
         let filled = usize::try_from(capacity).unwrap_or(0);
         let mut written = vec![b'x'; filled];
         if let Some(last) = written.last_mut() {
             *last = b'\n';
         }
-        let sent = unsafe {
-            let flags = libc::fcntl(write, libc::F_GETFL);
-            libc::fcntl(write, libc::F_SETFL, flags | libc::O_NONBLOCK);
-            libc::write(write, written.as_ptr().cast(), written.len())
-        };
+        nonblocking(write);
+        // SAFETY: written is a readable buffer of written.len() bytes that lives until the call returns.
+        let sent = unsafe { libc::write(write, written.as_ptr().cast(), written.len()) };
         relay_to_end(read, &mut relay::Relay::new());
         let mut left = [0u8; 1];
+        // SAFETY: left is a writable buffer of one byte that lives until the call returns.
         let got = unsafe { libc::read(read, left.as_mut_ptr().cast(), left.len()) };
-        unsafe {
-            libc::close(read);
-            libc::close(write);
-        }
+        // SAFETY: read came from output_pipe, is owned here, and is not used after this.
+        unsafe { libc::close(read) };
+        // SAFETY: write came from output_pipe, is owned here, and is not used after this.
+        unsafe { libc::close(write) };
         assert_eq!(usize::try_from(sent).ok(), Some(filled));
         assert!(filled >= usize::try_from(OUTPUT_PIPE_BYTES).unwrap_or(usize::MAX));
         assert!(got <= 0);
@@ -1422,15 +1442,16 @@ mod tests {
             return;
         };
         let written = b"its last whole line\nthread 'main' panicked at";
+        // SAFETY: written is a static buffer of written.len() bytes.
         unsafe { libc::write(write, written.as_ptr().cast(), written.len()) };
         say::open_log(&log);
         let mut relay = relay::Relay::new();
         say_jobd_ended(read, &mut relay, 70 << 8, 1000);
         say::close_log();
-        unsafe {
-            libc::close(read);
-            libc::close(write);
-        }
+        // SAFETY: read came from output_pipe, is owned here, and is not used after this.
+        unsafe { libc::close(read) };
+        // SAFETY: write came from output_pipe, is owned here, and is not used after this.
+        unsafe { libc::close(write) };
         let text = std::fs::read_to_string(&place).unwrap_or_default();
         let _ = std::fs::remove_file(&place);
         let ours: Vec<&str> = text

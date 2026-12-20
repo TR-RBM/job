@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
@@ -355,7 +355,9 @@ pub fn preview(
                 .last()
                 .filter(|d| d.object_id == id)
                 .ok_or_else(|| error("live updates require an existing resource domain"))?;
-            let path = crate::aggregate::paths(tree, &domains).pop().unwrap();
+            let path = crate::aggregate::paths(tree, &domains)
+                .pop()
+                .ok_or_else(|| error("live updates require an existing resource domain"))?;
             let before_config = graph.nodes[&id].config.clone();
             let mut after_config = before_config.clone();
             after_config.extend(patch.clone());
@@ -417,7 +419,7 @@ pub fn preview(
             && desired != "max"
             && !allow_oom
             && (current == "max"
-                || desired.parse::<u64>().unwrap()
+                || desired.parse::<u64>().map_err(io::Error::other)?
                     < current.parse::<u64>().map_err(io::Error::other)?)
         {
             return Err(error(
@@ -456,17 +458,7 @@ fn open_control(dir: &File, name: &str, write: bool) -> io::Result<File> {
     } else {
         libc::O_RDONLY
     };
-    let fd = unsafe {
-        libc::openat(
-            dir.as_raw_fd(),
-            name.as_ptr(),
-            flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(unsafe { File::from_raw_fd(fd) })
+    job_sys::fs::open_at(dir.as_raw_fd(), &name, flags | libc::O_NOFOLLOW, 0).map(File::from)
 }
 
 fn read_control(dir: &File, name: &str) -> io::Result<String> {
@@ -504,7 +496,9 @@ pub fn execute(store: &Store, operation: &mut Operation) -> io::Result<()> {
         operation.error = Some(message("resource update target ended"));
         return save(store, operation);
     }
-    let dir = dir.unwrap();
+    let Some(dir) = dir else {
+        return Err(error("resource update target ended"));
+    };
     while operation.completed_steps < operation.plan.steps.len() {
         let step = &operation.plan.steps[operation.completed_steps];
         let actual = read_control(&dir, &step.file)?;
@@ -548,7 +542,10 @@ pub fn publish(store: &Store, operation: &mut Operation) -> io::Result<()> {
         {
             return Err(error("resource update target changed"));
         }
-        node.config = plan.config_after.clone().unwrap();
+        node.config = plan
+            .config_after
+            .clone()
+            .ok_or_else(|| error("the recorded resource update has no configuration to apply"))?;
         graph.save(store)?;
     }
     for member in &plan.members {

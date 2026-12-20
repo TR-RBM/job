@@ -51,7 +51,9 @@ impl Size {
     }
 
     pub fn current() -> Self {
+        // SAFETY: winsize holds only numbers, for which all zero bytes are a valid value.
         let mut size: libc::winsize = unsafe { std::mem::zeroed() };
+        // SAFETY: size is a winsize that TIOCGWINSZ fills.
         if unsafe { libc::ioctl(0, libc::TIOCGWINSZ, &mut size) } == 0
             && size.ws_row > 0
             && size.ws_col > 0
@@ -72,6 +74,7 @@ impl Size {
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
+        // SAFETY: size is a winsize that lives until the call returns.
         if unsafe { libc::ioctl(fd, libc::TIOCSWINSZ, &size) } < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -80,7 +83,9 @@ impl Size {
 }
 
 fn nonblocking(fd: i32) -> io::Result<()> {
+    // SAFETY: F_GETFL takes numbers only.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    // SAFETY: F_SETFL takes numbers only.
     if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -107,6 +112,7 @@ impl Pty {
             return Err(io::Error::other(message("invalid terminal size", &[])));
         }
         let (mut master, mut slave) = (-1, -1);
+        // SAFETY: the call fills both ints, and the null name, settings and size ask for nothing.
         if unsafe {
             libc::openpty(
                 &mut master,
@@ -119,9 +125,12 @@ impl Pty {
         {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: openpty returned master as a new descriptor that nothing else owns.
         let master = unsafe { File::from_raw_fd(master) };
+        // SAFETY: openpty returned slave as a new descriptor that nothing else owns.
         let slave = unsafe { File::from_raw_fd(slave) };
         for fd in [master.as_raw_fd(), slave.as_raw_fd()] {
+            // SAFETY: F_SETFD takes numbers only.
             if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -238,8 +247,8 @@ impl Pty {
             let sizes: Vec<_> = clients.iter().filter_map(|peer| peer.size).collect();
             if !sizes.is_empty() {
                 let size = Size {
-                    rows: sizes.iter().map(|s| s.rows).min().unwrap(),
-                    cols: sizes.iter().map(|s| s.cols).min().unwrap(),
+                    rows: sizes.iter().map(|s| s.rows).min().unwrap_or_default(),
+                    cols: sizes.iter().map(|s| s.cols).min().unwrap_or_default(),
                 };
                 if size != self.size && size.apply(self.master.as_raw_fd()).is_ok() {
                     lift(&mut screens, self.size, size, &mut clients);
@@ -332,7 +341,7 @@ impl Pty {
                 events: libc::POLLIN | if p.tx.is_empty() { 0 } else { libc::POLLOUT },
                 revents: 0,
             }));
-            unsafe { libc::poll(polls.as_mut_ptr(), polls.len() as _, 20) };
+            let _ = job_sys::process::poll(&mut polls, 20);
         }
         let mut outcome = log.finish();
         outcome.held_open = !closed;
@@ -686,7 +695,13 @@ fn take_frame(bytes: &mut Vec<u8>) -> io::Result<Option<(u8, Vec<u8>)>> {
     if bytes.len() < 5 {
         return Ok(None);
     }
-    let len = u32::from_be_bytes(bytes[1..5].try_into().unwrap()) as usize;
+    let Some(field) = bytes
+        .get(1..5)
+        .and_then(|field| <[u8; 4]>::try_from(field).ok())
+    else {
+        return Ok(None);
+    };
+    let len = u32::from_be_bytes(field) as usize;
     if len > MAX_FRAME {
         return Err(io::Error::other(message("terminal frame too large", &[])));
     }

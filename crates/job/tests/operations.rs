@@ -1,3 +1,8 @@
+#![expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "a test or a benchmark ends at the first result it does not expect"
+)]
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -6,6 +11,9 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
+
+mod pty;
+use pty::{controlling_terminal, readable, terminal_pair};
 
 struct Daemon {
     child: Child,
@@ -520,13 +528,13 @@ fn ops_events_follower_left_behind_by_rotation_says_how_many_records_it_missed()
         .contains("\"to\":\"succeeded\"")
     {}
     let pid = follower.id() as libc::pid_t;
-    assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+    assert!(job_sys::process::kill(pid, libc::SIGSTOP).is_ok());
     let mut last = String::new();
     for _ in 0..8 {
         last = daemon.ok(&["submit", "--", "true"]);
         daemon.until(&last, &["Succeeded"]);
     }
-    assert_eq!(unsafe { libc::kill(pid, libc::SIGCONT) }, 0);
+    assert!(job_sys::process::kill(pid, libc::SIGCONT).is_ok());
     let ending = format!("\"job\":{last},");
     loop {
         let line = lines.next().unwrap().unwrap();
@@ -1075,29 +1083,32 @@ fn ops_host_and_doctor_report_the_limits_around_the_service() {
         .stderr(Stdio::from(
             std::fs::File::create(base.join("daemon.err")).unwrap(),
         ));
-    unsafe {
-        command.pre_exec(|| {
-            let mut limit = libc::rlimit {
-                rlim_cur: 0,
-                rlim_max: 0,
-            };
-            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            limit.rlim_cur = 777;
-            if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            let core = libc::rlimit {
-                rlim_cur: 0,
-                rlim_max: 0,
-            };
-            if libc::setrlimit(libc::RLIMIT_CORE, &core) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
+    let limits = || {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: limit is an rlimit the call fills.
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        limit.rlim_cur = 777;
+        // SAFETY: limit is an rlimit that lives until the call returns.
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let core = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: core is an rlimit that lives until the call returns.
+        if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &core) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    };
+    // SAFETY: limits makes three rlimit calls, which allocate nothing and take no lock.
+    unsafe { command.pre_exec(limits) };
     let child = command.spawn().unwrap();
     let mut daemon = Daemon {
         child,
@@ -1281,7 +1292,7 @@ impl Shared {
         std::fs::copy(env!("CARGO_BIN_EXE_job"), base.join("bin/job")).unwrap();
         std::fs::set_permissions(base.join("bin/job"), std::fs::Permissions::from_mode(0o755))
             .unwrap();
-        let primary = unsafe { libc::getegid() };
+        let primary = job_sys::ids::egid();
         std::fs::write(
             base.join("config.toml"),
             format!("schema_version = 1\nprofile = 'ordinary'\n[socket]\ngroup = \"{primary}\"\n"),
@@ -1489,7 +1500,7 @@ fn ops_a_group_member_gets_output_from_the_service_and_the_state_stays_private()
 #[test]
 fn ops_a_group_member_attaches_to_a_terminal_in_the_runtime_directory() {
     use std::fs::File;
-    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::fd::AsRawFd;
     use std::os::unix::fs::MetadataExt;
     use std::os::unix::process::CommandExt;
     let Some(shared) = Shared::start("member-terminal") else {
@@ -1515,7 +1526,7 @@ fn ops_a_group_member_attaches_to_a_terminal_in_the_runtime_directory() {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
-    let primary = unsafe { libc::getegid() };
+    let primary = job_sys::ids::egid();
     let directory = std::fs::metadata(shared.base.join("run/terminals")).unwrap();
     assert_eq!(directory.mode() & 0o7777, 0o750);
     assert_eq!(directory.gid(), primary);
@@ -1534,44 +1545,24 @@ fn ops_a_group_member_attaches_to_a_terminal_in_the_runtime_directory() {
             .exists()
     );
 
-    let (mut master_fd, mut slave_fd) = (-1, -1);
-    assert_eq!(
-        unsafe {
-            libc::openpty(
-                &mut master_fd,
-                &mut slave_fd,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                std::ptr::null(),
-            )
-        },
-        0
-    );
-    let mut master = unsafe { File::from_raw_fd(master_fd) };
-    let slave = unsafe { File::from_raw_fd(slave_fd) };
-    for fd in [master_fd, slave_fd] {
-        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
-    }
+    let (mut master, slave) = terminal_pair();
+
+    let slave_fd = std::os::fd::AsRawFd::as_raw_fd(&slave);
     let size = libc::winsize {
         ws_row: 24,
         ws_col: 80,
         ws_xpixel: 0,
         ws_ypixel: 0,
     };
+    // SAFETY: size is a winsize that lives until the call returns.
     assert_eq!(unsafe { libc::ioctl(slave_fd, libc::TIOCSWINSZ, &size) }, 0);
     let mut command = shared.foreign(0, &["attach", &id]);
     command
         .stdin(slave.try_clone().unwrap())
         .stdout(slave.try_clone().unwrap())
         .stderr(slave.try_clone().unwrap());
-    unsafe {
-        command.pre_exec(|| {
-            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
+    // SAFETY: controlling_terminal makes two system calls, which allocate nothing and take no lock.
+    unsafe { command.pre_exec(controlling_terminal) };
     let mut child = command.spawn().unwrap();
     drop(command);
     drop(slave);
@@ -1584,12 +1575,7 @@ fn ops_a_group_member_attaches_to_a_terminal_in_the_runtime_directory() {
                 "no {text} in {}",
                 String::from_utf8_lossy(seen)
             );
-            let mut poll = libc::pollfd {
-                fd: master.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            if unsafe { libc::poll(&mut poll, 1, 100) } > 0 {
+            if readable(master.as_raw_fd(), 100) {
                 let mut bytes = [0; 8192];
                 match master.read(&mut bytes) {
                     Ok(count) if count > 0 => seen.extend_from_slice(&bytes[..count]),
@@ -1610,12 +1596,7 @@ fn ops_a_group_member_attaches_to_a_terminal_in_the_runtime_directory() {
             let _ = child.kill();
             panic!("the member's attach did not end with the Job");
         }
-        let mut poll = libc::pollfd {
-            fd: master.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        if unsafe { libc::poll(&mut poll, 1, 50) } > 0 {
+        if readable(master.as_raw_fd(), 50) {
             let mut bytes = [0; 8192];
             let _ = master.read(&mut bytes);
         }

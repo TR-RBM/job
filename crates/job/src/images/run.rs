@@ -80,19 +80,6 @@ fn c(path: &Path) -> Result<CString, String> {
         .map_err(|_| format!("{}: a NUL byte in the path", path.display()))
 }
 
-pub(crate) fn enter_namespace(namespace: RawFd) -> io::Result<()> {
-    unsafe {
-        if libc::setns(namespace, libc::CLONE_NEWUSER) != 0
-            || libc::setgroups(0, std::ptr::null()) != 0
-            || libc::setresgid(0, 0, 0) != 0
-            || libc::setresuid(0, 0, 0) != 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-    }
-    Ok(())
-}
-
 pub fn tree(images: &super::Images, hex: &str) -> Result<PathBuf, String> {
     let tree = images.root.join(format!("{hex}.tree"));
     if tree.is_dir() {
@@ -119,9 +106,10 @@ pub fn tree(images: &super::Images, hex: &str) -> Result<PathBuf, String> {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
+    // SAFETY: enter makes system calls only, which allocate nothing and take no lock.
     unsafe {
         std::os::unix::process::CommandExt::pre_exec(&mut command, move || {
-            enter_namespace(namespace)
+            crate::isolation::subordinate::enter(namespace)
         });
     }
     let output = command
@@ -141,7 +129,7 @@ pub fn tree(images: &super::Images, hex: &str) -> Result<PathBuf, String> {
 pub fn merged(lower: &Path, layer: &Path, into: &Path) -> Result<(), String> {
     let root = layer.join("commit");
     std::fs::create_dir_all(&root).map_err(|error| format!("{}: {error}", root.display()))?;
-    let kernel = unsafe { libc::geteuid() } == 0;
+    let kernel = job_sys::ids::euid() == 0;
     let mounted = layer.join("commit-lower");
     if kernel {
         std::fs::create_dir_all(&mounted)
@@ -176,46 +164,31 @@ pub fn merged(lower: &Path, layer: &Path, into: &Path) -> Result<(), String> {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
-    unsafe {
-        std::os::unix::process::CommandExt::pre_exec(&mut command, move || {
-            if let Some(namespace) = namespace {
-                enter_namespace(namespace)?;
-            }
-            if libc::unshare(libc::CLONE_NEWNS) != 0
-                || libc::mount(
-                    std::ptr::null(),
-                    c"/".as_ptr(),
-                    std::ptr::null(),
-                    libc::MS_REC | libc::MS_PRIVATE,
-                    std::ptr::null(),
-                ) != 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            if let Some((file, lower)) = &erofs
-                && libc::mount(
-                    file.as_ptr(),
-                    lower.as_ptr(),
-                    c"erofs".as_ptr(),
-                    libc::MS_RDONLY | libc::MS_NODEV | libc::MS_NOSUID,
-                    std::ptr::null(),
-                ) != 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            if libc::mount(
-                c"overlay".as_ptr(),
-                target.as_ptr(),
-                c"overlay".as_ptr(),
-                libc::MS_RDONLY,
-                options.as_ptr().cast(),
-            ) != 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
+    let layered = move || {
+        use job_sys::fs::mount;
+        if let Some(namespace) = namespace {
+            crate::isolation::subordinate::enter(namespace)?;
+        }
+        private_mounts()?;
+        if let Some((file, lower)) = &erofs {
+            mount(
+                Some(file),
+                lower,
+                Some(c"erofs"),
+                libc::MS_RDONLY | libc::MS_NODEV | libc::MS_NOSUID,
+                None,
+            )?;
+        }
+        mount(
+            Some(c"overlay"),
+            &target,
+            Some(c"overlay"),
+            libc::MS_RDONLY,
+            Some(&options),
+        )
+    };
+    // SAFETY: the closure runs in the child between fork and exec; it makes system calls on values moved into it and takes no lock another thread could hold at the fork.
+    unsafe { std::os::unix::process::CommandExt::pre_exec(&mut command, layered) };
     let output = command
         .output()
         .map_err(|error| format!("mkfs.erofs: {error}; erofs-utils must be installed"))?;
@@ -231,25 +204,17 @@ pub fn merged(lower: &Path, layer: &Path, into: &Path) -> Result<(), String> {
 
 fn reachable(host: &Path, owner: (u32, u32)) -> Result<(), String> {
     let path = c(host)?;
+    // SAFETY: the child makes only system calls and takes no lock until it exits, so a lock another thread held at the fork does not matter.
     let pid = unsafe { libc::fork() };
     if pid < 0 {
         return Err(io::Error::last_os_error().to_string());
     }
     if pid == 0 {
-        unsafe {
-            let ok = libc::setgroups(0, std::ptr::null()) == 0
-                && libc::setresgid(owner.1, owner.1, owner.1) == 0
-                && libc::setresuid(owner.0, owner.0, owner.0) == 0;
-            let fd = if ok {
-                libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC)
-            } else {
-                -1
-            };
-            libc::_exit(i32::from(fd < 0));
-        }
+        let ok = job_sys::process::become_user(owner.0, owner.1, &[]).is_ok();
+        let opened = ok && job_sys::fs::open(&path, libc::O_RDONLY, 0).is_ok();
+        job_sys::process::exit_now(i32::from(!opened));
     }
-    let mut status = 0;
-    unsafe { libc::waitpid(pid, &mut status, 0) };
+    let status = job_sys::process::wait(pid, 0).map_or(-1, |(_, status)| status);
     if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 {
         Ok(())
     } else {
@@ -272,7 +237,7 @@ impl Prepared {
     ) -> Result<Prepared, String> {
         let images = super::Images::open(state).map_err(|error| error.to_string())?;
         let hex = digest.strip_prefix("sha256:").unwrap_or(digest);
-        let kernel = unsafe { libc::geteuid() } == 0;
+        let kernel = job_sys::ids::euid() == 0;
         let base = job_dir.join("image");
         let (upper, work, root) = (base.join("upper"), base.join("work"), base.join("root"));
         let mounted_lower = base.join("lower");
@@ -358,132 +323,89 @@ impl Prepared {
 
 impl Entry {
     pub fn enter(&self) -> io::Result<()> {
-        let fail = || Err(io::Error::last_os_error());
+        use job_sys::fs::{change_directory, create, make_directory, mount, pivot_root, unmount};
         if let Some(namespace) = self.namespace {
-            enter_namespace(namespace)?;
+            crate::isolation::subordinate::enter(namespace)?;
         }
-        unsafe {
-            if libc::unshare(libc::CLONE_NEWNS) != 0
-                || libc::mount(
-                    std::ptr::null(),
-                    c"/".as_ptr(),
-                    std::ptr::null(),
-                    libc::MS_REC | libc::MS_PRIVATE,
-                    std::ptr::null(),
-                ) != 0
-            {
-                return fail();
+        private_mounts()?;
+        if let Some((file, lower)) = &self.erofs {
+            mount(
+                Some(file),
+                lower,
+                Some(c"erofs"),
+                libc::MS_RDONLY | libc::MS_NODEV | libc::MS_NOSUID,
+                None,
+            )?;
+        }
+        mount(
+            Some(c"overlay"),
+            &self.root,
+            Some(c"overlay"),
+            0,
+            Some(&self.overlay_options),
+        )?;
+        for (_, target) in &self.places {
+            let _ = make_directory(target, 0o755);
+        }
+        let _ = make_directory(&self.tmp, 0o1777);
+        for (source, target) in &self.places {
+            mount(
+                Some(source),
+                target,
+                None,
+                libc::MS_BIND | libc::MS_REC,
+                None,
+            )?;
+        }
+        mount(
+            Some(c"tmpfs"),
+            &self.tmp,
+            Some(c"tmpfs"),
+            libc::MS_NOSUID | libc::MS_NODEV,
+            Some(c"mode=1777"),
+        )?;
+        for view in &self.views {
+            for parent in &view.parents {
+                let _ = make_directory(parent, 0o755);
             }
-            if let Some((file, lower)) = &self.erofs
-                && libc::mount(
-                    file.as_ptr(),
-                    lower.as_ptr(),
-                    c"erofs".as_ptr(),
-                    libc::MS_RDONLY | libc::MS_NODEV | libc::MS_NOSUID,
-                    std::ptr::null(),
-                ) != 0
-            {
-                return fail();
+            if view.file {
+                let _ = create(&view.target, 0o644);
+            } else {
+                let _ = make_directory(&view.target, 0o755);
             }
-            if libc::mount(
-                c"overlay".as_ptr(),
-                self.root.as_ptr(),
-                c"overlay".as_ptr(),
-                0,
-                self.overlay_options.as_ptr().cast(),
-            ) != 0
-            {
-                return fail();
-            }
-            for (_, target) in &self.places {
-                libc::mkdir(target.as_ptr(), 0o755);
-            }
-            libc::mkdir(self.tmp.as_ptr(), 0o1777);
-            for (source, target) in &self.places {
-                if libc::mount(
-                    source.as_ptr(),
-                    target.as_ptr(),
-                    std::ptr::null(),
-                    libc::MS_BIND | libc::MS_REC,
-                    std::ptr::null(),
-                ) != 0
-                {
-                    return fail();
-                }
-            }
-            if libc::mount(
-                c"tmpfs".as_ptr(),
-                self.tmp.as_ptr(),
-                c"tmpfs".as_ptr(),
-                libc::MS_NOSUID | libc::MS_NODEV,
-                c"mode=1777".as_ptr().cast(),
-            ) != 0
-            {
-                return fail();
-            }
-            for view in &self.views {
-                for parent in &view.parents {
-                    libc::mkdir(parent.as_ptr(), 0o755);
-                }
-                if view.file {
-                    let fd = libc::open(
-                        view.target.as_ptr(),
-                        libc::O_WRONLY | libc::O_CREAT | libc::O_CLOEXEC,
-                        0o644,
-                    );
-                    if fd >= 0 {
-                        libc::close(fd);
-                    }
-                } else {
-                    libc::mkdir(view.target.as_ptr(), 0o755);
-                }
-                if libc::mount(
-                    view.source.as_ptr(),
-                    view.target.as_ptr(),
-                    std::ptr::null(),
-                    libc::MS_BIND | libc::MS_REC,
-                    std::ptr::null(),
-                ) != 0
-                {
-                    return fail();
-                }
-                if !view.writable
-                    && libc::mount(
-                        std::ptr::null(),
-                        view.target.as_ptr(),
-                        std::ptr::null(),
-                        libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY,
-                        std::ptr::null(),
-                    ) != 0
-                {
-                    return fail();
-                }
-            }
-            if let Some((source, target)) = &self.resolv {
-                let fd = libc::open(
-                    target.as_ptr(),
-                    libc::O_WRONLY | libc::O_CREAT | libc::O_CLOEXEC,
-                    0o644,
-                );
-                if fd >= 0 {
-                    libc::close(fd);
-                    libc::mount(
-                        source.as_ptr(),
-                        target.as_ptr(),
-                        std::ptr::null(),
-                        libc::MS_BIND,
-                        std::ptr::null(),
-                    );
-                }
-            }
-            if libc::chdir(self.root.as_ptr()) != 0
-                || libc::syscall(libc::SYS_pivot_root, c".".as_ptr(), c".".as_ptr()) != 0
-                || libc::umount2(c".".as_ptr(), libc::MNT_DETACH) != 0
-                || libc::chdir(self.inside.as_ptr()) != 0
-            {
-                return fail();
+            mount(
+                Some(&view.source),
+                &view.target,
+                None,
+                libc::MS_BIND | libc::MS_REC,
+                None,
+            )?;
+            if !view.writable {
+                mount(
+                    None,
+                    &view.target,
+                    None,
+                    libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY,
+                    None,
+                )?;
             }
         }
-        Ok(())
+        if let Some((source, target)) = &self.resolv
+            && create(target, 0o644).is_ok()
+        {
+            let _ = mount(Some(source), target, None, libc::MS_BIND, None);
+        }
+        change_directory(&self.root)?;
+        pivot_root(c".", c".")?;
+        unmount(c".", libc::MNT_DETACH)?;
+        change_directory(&self.inside)
     }
+}
+
+fn private_mounts() -> io::Result<()> {
+    // SAFETY: unshare takes flags only and touches no memory.
+    if unsafe { libc::unshare(libc::CLONE_NEWNS) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    job_sys::fs::mount(None, c"/", None, libc::MS_REC | libc::MS_PRIVATE, None)
 }

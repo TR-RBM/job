@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Read};
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
@@ -149,23 +149,18 @@ fn read_file(file: File) -> io::Result<String> {
 
 fn open_relative(directory: &File, name: &str, writable: bool) -> io::Result<File> {
     let name = std::ffi::CString::new(name).map_err(io::Error::other)?;
-    let fd = unsafe {
-        libc::openat(
-            directory.as_raw_fd(),
-            name.as_ptr(),
-            (if writable {
-                libc::O_RDWR
-            } else {
-                libc::O_RDONLY
-            }) | libc::O_CLOEXEC
-                | libc::O_NOFOLLOW
-                | libc::O_NONBLOCK,
-        )
+    let access = if writable {
+        libc::O_RDWR
+    } else {
+        libc::O_RDONLY
     };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(unsafe { File::from_raw_fd(fd) })
+    job_sys::fs::open_at(
+        directory.as_raw_fd(),
+        &name,
+        access | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+        0,
+    )
+    .map(File::from)
 }
 
 fn accounting_enabled(directory: &File) -> io::Result<()> {
@@ -271,7 +266,11 @@ impl Snapshot {
             message("PSI scope"),
             self.job_id.map_or_else(
                 || message("host"),
-                |id| format!("Job {id}, {} {}", message("attempt"), self.attempt.unwrap())
+                |id| format!(
+                    "Job {id}, {} {}",
+                    message("attempt"),
+                    self.attempt.unwrap_or_default()
+                )
             ),
             message("sample time (Unix milliseconds)"),
             self.sampled_at_ms.to_string()

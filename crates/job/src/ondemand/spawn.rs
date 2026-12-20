@@ -48,12 +48,7 @@ fn c_string(bytes: &[u8]) -> io::Result<CString> {
 }
 
 fn open(path: &Path, flags: libc::c_int) -> io::Result<OwnedFd> {
-    let name = c_string(path.as_os_str().as_bytes())?;
-    let fd = unsafe { libc::open(name.as_ptr(), flags | libc::O_CLOEXEC, 0o600) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) })
+    job_sys::fs::open(&c_string(path.as_os_str().as_bytes())?, flags, 0o600)
 }
 
 impl Prepared {
@@ -117,49 +112,48 @@ impl Prepared {
         })
     }
 
-    unsafe fn become_service(&self) -> ! {
+    fn become_service(&self) -> ! {
+        use job_sys::fs::{change_directory, duplicate_onto, inherit};
+        let _ = job_sys::process::new_session();
+        let _ = change_directory(c"/");
+        let _ = duplicate_onto(self.null.as_raw_fd(), 0);
+        let _ = duplicate_onto(self.log.as_raw_fd(), 1);
+        let _ = duplicate_onto(self.log.as_raw_fd(), 2);
+        for fd in &self.kept {
+            let _ = inherit(*fd);
+        }
+        // SAFETY: program is a NUL-terminated string, and argv and envp are null-terminated arrays of pointers into strings self keeps alive.
         unsafe {
-            libc::setsid();
-            libc::chdir(c"/".as_ptr());
-            libc::dup2(self.null.as_raw_fd(), 0);
-            libc::dup2(self.log.as_raw_fd(), 1);
-            libc::dup2(self.log.as_raw_fd(), 2);
-            for fd in &self.kept {
-                libc::fcntl(*fd, libc::F_SETFD, 0);
-            }
             libc::execve(
                 self.program.as_ptr(),
                 self.argv.as_ptr(),
                 self.envp.as_ptr(),
-            );
-            libc::_exit(127)
-        }
+            )
+        };
+        job_sys::process::exit_now(127)
     }
 
     pub fn detached(&self) -> io::Result<()> {
+        // SAFETY: the child forks once more and exits; the grandchild makes only system calls until execve, so a lock another thread held at the fork does not matter.
         let child = unsafe { libc::fork() };
         if child < 0 {
             return Err(io::Error::last_os_error());
         }
         if child == 0 {
-            unsafe {
-                let grandchild = libc::fork();
-                if grandchild == 0 {
-                    self.become_service();
-                }
-                libc::_exit(if grandchild < 0 { 1 } else { 0 });
+            // SAFETY: the child runs one thread, the one that called fork.
+            let grandchild = unsafe { libc::fork() };
+            if grandchild == 0 {
+                self.become_service();
             }
+            job_sys::process::exit_now(i32::from(grandchild < 0));
         }
-        let mut status = 0;
-        loop {
-            if unsafe { libc::waitpid(child, &mut status, 0) } >= 0 {
-                break;
+        let status = loop {
+            match job_sys::process::wait(child, 0) {
+                Ok((_, status)) => break status,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
             }
-            let error = io::Error::last_os_error();
-            if error.kind() != io::ErrorKind::Interrupted {
-                return Err(error);
-            }
-        }
+        };
         if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 {
             Ok(())
         } else {
@@ -168,12 +162,13 @@ impl Prepared {
     }
 
     pub fn beside_parent(&self) -> io::Result<i32> {
+        // SAFETY: the child makes only system calls until execve, so a lock another thread held at the clone does not matter.
         let pid = unsafe { clone_parent() };
         if pid < 0 {
             return Err(io::Error::last_os_error());
         }
         if pid == 0 {
-            unsafe { self.become_service() }
+            self.become_service();
         }
         Ok(pid as i32)
     }
@@ -184,11 +179,13 @@ const FLAGS: libc::c_ulong = (libc::CLONE_PARENT | libc::SIGCHLD) as libc::c_ulo
 #[cfg(target_arch = "x86_64")]
 unsafe fn clone_parent() -> libc::c_long {
     let (stack, parent_tid, child_tid, tls) = (0usize, 0usize, 0usize, 0usize);
+    // SAFETY: a null stack makes clone behave like fork, so the child copies the address space; with no tid or tls flags those pointers are unused.
     unsafe { libc::syscall(libc::SYS_clone, FLAGS, stack, parent_tid, child_tid, tls) }
 }
 
 #[cfg(target_arch = "aarch64")]
 unsafe fn clone_parent() -> libc::c_long {
     let (stack, parent_tid, tls, child_tid) = (0usize, 0usize, 0usize, 0usize);
+    // SAFETY: a null stack makes clone behave like fork, so the child copies the address space; with no tid or tls flags those pointers are unused.
     unsafe { libc::syscall(libc::SYS_clone, FLAGS, stack, parent_tid, tls, child_tid) }
 }

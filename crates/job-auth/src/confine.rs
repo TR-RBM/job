@@ -42,6 +42,7 @@ pub fn handled(abi: i64) -> u64 {
 }
 
 fn abi_version() -> i64 {
+    // SAFETY: a null attribute pointer with size 0 and the version flag only asks for the Landlock version.
     unsafe {
         libc::syscall(
             libc::SYS_landlock_create_ruleset,
@@ -56,6 +57,7 @@ fn add(ruleset: i64, place: &Path, allowed: u64) -> Result<(), String> {
     let Ok(path) = CString::new(place.as_os_str().as_encoded_bytes()) else {
         return Err(format!("a NUL byte in {}", place.display()));
     };
+    // SAFETY: path is a NUL-terminated CString that lives until the call returns.
     let parent = unsafe { libc::open(path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
     if parent < 0 {
         return Ok(());
@@ -69,6 +71,7 @@ fn add(ruleset: i64, place: &Path, allowed: u64) -> Result<(), String> {
         },
         parent_fd: parent,
     };
+    // SAFETY: rule is a path_beneath attribute that lives until the call returns, and parent is an open descriptor.
     let added = unsafe {
         libc::syscall(
             libc::SYS_landlock_add_rule,
@@ -79,6 +82,7 @@ fn add(ruleset: i64, place: &Path, allowed: u64) -> Result<(), String> {
         )
     };
     let error = std::io::Error::last_os_error();
+    // SAFETY: parent was opened above, is owned here, and is not used after this.
     unsafe { libc::close(parent) };
     if added < 0 {
         return Err(format!("{}: {error}", place.display()));
@@ -95,6 +99,7 @@ fn landlock(scratch: Option<&Path>) -> Result<(), String> {
     let attr = RulesetAttr {
         handled_access_fs: handled,
     };
+    // SAFETY: attr is a ruleset attribute of the size passed, and it lives until the call returns.
     let ruleset = unsafe {
         libc::syscall(
             libc::SYS_landlock_create_ruleset,
@@ -134,12 +139,14 @@ fn landlock(scratch: Option<&Path>) -> Result<(), String> {
         result = result.and_then(|()| add(ruleset, place, allowed));
     }
     result = result.and_then(|()| {
+        // SAFETY: ruleset is the descriptor made above, and the call takes no address.
         if unsafe { libc::syscall(libc::SYS_landlock_restrict_self, ruleset, 0u32) } == 0 {
             Ok(())
         } else {
             Err(format!("landlock: {}", std::io::Error::last_os_error()))
         }
     });
+    // SAFETY: ruleset was made above, is owned here, and is not used after this.
     unsafe { libc::close(ruleset as i32) };
     result
 }
@@ -259,6 +266,7 @@ fn seccomp() -> Result<(), String> {
         len: program.len() as u16,
         filter: program.as_ptr() as *mut libc::sock_filter,
     };
+    // SAFETY: fprog points at program, which lives until the call returns, and len is its length.
     let loaded = unsafe {
         libc::prctl(
             libc::PR_SET_SECCOMP,
@@ -280,11 +288,14 @@ pub fn confine(scratch: Option<&Path>) -> Result<(), String> {
         rlim_cur: 0,
         rlim_max: 0,
     };
-    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0
-        || unsafe { libc::setrlimit(libc::RLIMIT_CORE, &none) } != 0
-    {
+    // SAFETY: PR_SET_DUMPABLE takes numbers only.
+    let undumpable = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
+    // SAFETY: none is an rlimit that lives until the call returns.
+    let no_core = unsafe { libc::setrlimit(libc::RLIMIT_CORE, &none) };
+    if undumpable != 0 || no_core != 0 {
         return Err(format!("no core: {}", std::io::Error::last_os_error()));
     }
+    // SAFETY: PR_SET_NO_NEW_PRIVS takes numbers only.
     if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
         return Err(format!("no_new_privs: {}", std::io::Error::last_os_error()));
     }
@@ -295,33 +306,32 @@ pub fn confine(scratch: Option<&Path>) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::OpenOptionsExt;
 
     fn in_child(check: impl FnOnce() -> bool) -> bool {
+        // SAFETY: glibc keeps its allocator usable in the child, and the child only runs check and then _exit.
         let pid = unsafe { libc::fork() };
         if pid == 0 {
             let passed = check();
+            // SAFETY: _exit ends the child without running the parent's destructors or exit handlers twice.
             unsafe { libc::_exit(if passed { 0 } else { 1 }) };
         }
         let mut status = 0;
+        // SAFETY: status is an int the call fills.
         unsafe { libc::waitpid(pid, &mut status, 0) };
         libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0
     }
 
-    fn opens(path: &CString) -> bool {
-        let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
-        if fd >= 0 {
-            unsafe { libc::close(fd) };
-        }
-        fd >= 0
+    fn opens(path: &Path) -> bool {
+        std::fs::File::open(path).is_ok()
     }
 
     #[test]
     fn a_confined_verifier_reads_etc_and_nothing_outside_its_places() {
         let outside = std::env::temp_dir().join(format!("job-auth-outside-{}", std::process::id()));
         std::fs::write(&outside, b"secret").unwrap_or_default();
-        let outside_c = CString::new(outside.as_os_str().as_encoded_bytes()).unwrap_or_default();
-        let passwd = c"/etc/passwd".to_owned();
-        let confined = in_child(|| confine(None).is_ok() && opens(&passwd) && !opens(&outside_c));
+        let passwd = Path::new("/etc/passwd");
+        let confined = in_child(|| confine(None).is_ok() && opens(passwd) && !opens(&outside));
         let _ = std::fs::remove_file(&outside);
         assert!(confined);
     }
@@ -329,21 +339,32 @@ mod tests {
     #[test]
     fn a_confined_verifier_is_not_dumpable_and_writes_no_core() {
         assert!(in_child(|| {
-            let mut core: libc::rlimit = unsafe { std::mem::zeroed() };
-            confine(None).is_ok()
-                && unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) } == 0
-                && unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut core) } == 0
-                && core.rlim_cur == 0
-                && core.rlim_max == 0
+            let mut core = libc::rlimit {
+                rlim_cur: libc::RLIM_INFINITY,
+                rlim_max: libc::RLIM_INFINITY,
+            };
+            if confine(None).is_err() {
+                return false;
+            }
+            // SAFETY: PR_GET_DUMPABLE takes numbers only.
+            let dumpable = unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) };
+            // SAFETY: core is an rlimit the call fills.
+            let read = unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut core) };
+            dumpable == 0 && read == 0 && core.rlim_cur == 0 && core.rlim_max == 0
         }));
     }
 
     #[test]
     fn a_confined_verifier_cannot_make_namespaces_or_trace() {
         assert!(in_child(|| {
-            confine(None).is_ok()
-                && unsafe { libc::unshare(libc::CLONE_NEWUSER) } != 0
-                && unsafe { libc::ptrace(libc::PTRACE_TRACEME, 0, 0, 0) } != 0
+            if confine(None).is_err() {
+                return false;
+            }
+            // SAFETY: unshare takes flags only, and the child ends right after.
+            let unshared = unsafe { libc::unshare(libc::CLONE_NEWUSER) };
+            // SAFETY: PTRACE_TRACEME uses no address.
+            let traced = unsafe { libc::ptrace(libc::PTRACE_TRACEME, 0, 0, 0) };
+            unshared != 0 && traced != 0
         }));
     }
 
@@ -353,24 +374,17 @@ mod tests {
         std::fs::create_dir_all(&scratch).unwrap_or_default();
         let inside = scratch.join("file");
         let beside = scratch.with_extension("beside");
-        let inside_c = CString::new(inside.as_os_str().as_encoded_bytes()).unwrap_or_default();
-        let beside_c = CString::new(beside.as_os_str().as_encoded_bytes()).unwrap_or_default();
-        let creates = |path: &CString| {
-            let fd = unsafe {
-                libc::open(
-                    path.as_ptr(),
-                    libc::O_WRONLY | libc::O_CREAT | libc::O_CLOEXEC,
-                    0o600,
-                )
-            };
-            if fd >= 0 {
-                unsafe { libc::close(fd) };
-            }
-            fd >= 0
+        let creates = |path: &Path| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(path)
+                .is_ok()
         };
-        let confined = in_child(|| {
-            confine(Some(&scratch)).is_ok() && creates(&inside_c) && !creates(&beside_c)
-        });
+        let confined =
+            in_child(|| confine(Some(&scratch)).is_ok() && creates(&inside) && !creates(&beside));
         let _ = std::fs::remove_file(&inside);
         let _ = std::fs::remove_file(&beside);
         let _ = std::fs::remove_dir(&scratch);

@@ -1,3 +1,8 @@
+#![expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "a test or a benchmark ends at the first result it does not expect"
+)]
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -421,7 +426,7 @@ fn network_namespace_jobs_join_the_namespace_the_configuration_names_and_share_i
         "{answer}"
     );
     assert!(
-        answer.contains(&format!("uid={}\n", unsafe { libc::getuid() })),
+        answer.contains(&format!("uid={}\n", job_sys::ids::uid())),
         "{answer}"
     );
     assert!(answer.contains("nameserver 192.0.2.53\n"), "{answer}");

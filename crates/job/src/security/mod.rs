@@ -97,7 +97,8 @@ impl CapDrop {
             let bit = CAPABILITIES
                 .iter()
                 .position(|known| *known == name)
-                .unwrap() as u32;
+                .and_then(|bit| u32::try_from(bit).ok())
+                .ok_or_else(|| message("requested capability is unavailable"))?;
             if bit > last {
                 return Err(message("requested capability is unavailable"));
             }
@@ -139,7 +140,7 @@ pub struct Controls {
 }
 impl Controls {
     pub fn fields(&self) -> BTreeMap<String, Value> {
-        serde_json::from_value(serde_json::to_value(self).unwrap()).unwrap()
+        crate::json::fields(self)
     }
     pub fn from_settings(settings: &crate::model::Settings) -> Self {
         Self {
@@ -183,8 +184,7 @@ pub fn resolve(
             );
         }
     }
-    declared.security =
-        serde_json::from_value(serde_json::to_value(fields).unwrap()).map_err(|e| e.to_string())?;
+    declared.security = crate::json::from_fields(fields)?;
     declared.security.validate()?;
     Ok(sources)
 }
@@ -203,8 +203,8 @@ pub fn parse_option(option: &str, value: &str) -> Option<Result<(String, Value),
                 "inherit" => Value::Bool(false),
                 _ => return Err(message("no-new-privs requires yes or inherit")),
             },
-            "cap_drop" => serde_json::to_value(CapDrop::try_from(value.to_owned())?).unwrap(),
-            _ => serde_json::to_value(Deny::try_from(value.to_owned())?).unwrap(),
+            "cap_drop" => crate::json::value(&CapDrop::try_from(value.to_owned())?),
+            _ => crate::json::value(&Deny::try_from(value.to_owned())?),
         };
         Ok((key.to_owned(), value))
     })())

@@ -150,8 +150,7 @@ pub fn parse_max(value: &str) -> Result<Value, String> {
     if fields.is_empty() {
         return Err(message("io-max needs at least one rate"));
     }
-    let rates: Rates =
-        serde_json::from_value(serde_json::to_value(fields).unwrap()).map_err(|e| e.to_string())?;
+    let rates: Rates = crate::json::from_fields(fields)?;
     rates.validate()?;
     Ok(serde_json::json!({id: rates}))
 }
@@ -169,7 +168,7 @@ pub fn parse_weight(value: &str, bfq: bool) -> Result<Value, String> {
         .map_err(|_| message("io-weight requires DEVICE=WEIGHT"))?;
     let weights = BTreeMap::from([(id, weight)]);
     validate(None, (!bfq).then_some(&weights), bfq.then_some(&weights))?;
-    Ok(serde_json::to_value(weights).unwrap())
+    Ok(crate::json::value(&weights))
 }
 
 pub fn insert(
@@ -181,8 +180,9 @@ pub fn insert(
         key.strip_prefix("job_").unwrap_or(&key),
         "io_max" | "io_weight" | "io_bfq_weight"
     ) && let Some(existing) = fields.get_mut(&key).and_then(Value::as_object_mut)
+        && let Some(devices) = value.as_object()
     {
-        for (device, value) in value.as_object().unwrap() {
+        for (device, value) in devices {
             if existing.contains_key(device) {
                 return Err(message("each device may appear only once per I/O option"));
             }

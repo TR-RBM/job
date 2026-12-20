@@ -206,6 +206,7 @@ fn absence(
 }
 
 fn c_chars(field: &[libc::c_char]) -> &[u8] {
+    // SAFETY: c_char and u8 have the same size and alignment, and field is a valid slice of field.len() of them.
     let bytes: &[u8] = unsafe { core::slice::from_raw_parts(field.as_ptr().cast(), field.len()) };
     bytes.split(|byte| *byte == 0).next().unwrap_or(&[])
 }
@@ -307,7 +308,9 @@ impl Facts {
     }
 
     fn gather_identity(&mut self) {
+        // SAFETY: utsname holds only byte arrays, for which all zero bytes are a valid value.
         let mut names: libc::utsname = unsafe { core::mem::zeroed() };
+        // SAFETY: names is a utsname the call fills.
         if unsafe { libc::uname(&mut names) } == 0 {
             self.host.set(c_chars(&names.nodename));
             self.release.set(c_chars(&names.release));
@@ -318,7 +321,9 @@ impl Facts {
     }
 
     fn gather_clock(&mut self) {
+        // SAFETY: timespec holds only numbers, for which all zero bytes are a valid value.
         let mut time: libc::timespec = unsafe { core::mem::zeroed() };
+        // SAFETY: time is a timespec the call fills.
         unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &mut time) };
         self.clock.clear();
         text::civil_date(&mut self.clock, time.tv_sec);
@@ -343,7 +348,9 @@ impl Facts {
             found.push_bytes(b" ");
             found.push_bytes(options);
         }
+        // SAFETY: statfs holds only numbers, for which all zero bytes are a valid value.
         let mut sizes: libc::statfs = unsafe { core::mem::zeroed() };
+        // SAFETY: the path is a static NUL-terminated string, and sizes is a statfs the call fills.
         if unsafe { libc::statfs(c"/".as_ptr(), &mut sizes) } == 0 {
             let fragment = u64::try_from(sizes.f_frsize).unwrap_or(0);
             let block = if fragment > 0 {
@@ -438,6 +445,7 @@ impl Facts {
             return;
         }
         let mut byte = [0u8; 1];
+        // SAFETY: byte is a writable buffer of one byte that lives until the call returns.
         let got = unsafe { libc::getrandom(byte.as_mut_ptr().cast(), 1, libc::GRND_NONBLOCK) };
         self.crng
             .set(if got == 1 { b"ready" } else { b"not ready" });
@@ -450,6 +458,7 @@ impl Facts {
                 listed.take(name);
             }
         });
+        // SAFETY: socket takes numbers only.
         let socket =
             unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
         let mut filled = 0usize;
@@ -465,6 +474,7 @@ impl Facts {
             }
         }
         if socket >= 0 {
+            // SAFETY: socket was opened above, is owned here, and is not used after this.
             unsafe { libc::close(socket) };
         }
         self.interface_count = filled;
@@ -702,6 +712,7 @@ impl Listed {
 }
 
 fn ipv4_of(socket: libc::c_int, name: &[u8]) -> Option<([u8; 4], u32)> {
+    // SAFETY: ifreq holds a name and a union of numbers, for which all zero bytes are a valid value.
     let mut request: libc::ifreq = unsafe { core::mem::zeroed() };
     if name.len() >= request.ifr_name.len() {
         return None;
@@ -710,24 +721,28 @@ fn ipv4_of(socket: libc::c_int, name: &[u8]) -> Option<([u8; 4], u32)> {
         *slot = *byte as libc::c_char;
     }
     let mut mask = request;
-    let address = unsafe {
-        if libc::ioctl(socket, libc::SIOCGIFADDR, &mut request) != 0 {
-            return None;
-        }
-        let inet: libc::sockaddr_in = core::ptr::read_unaligned(
+    // SAFETY: request is an ifreq with a NUL-terminated name, which SIOCGIFADDR fills.
+    if unsafe { libc::ioctl(socket, libc::SIOCGIFADDR, &mut request) } != 0 {
+        return None;
+    }
+    // SAFETY: SIOCGIFADDR filled the address member with a sockaddr_in, which fits in it, read without alignment.
+    let inet: libc::sockaddr_in = unsafe {
+        core::ptr::read_unaligned(
             (&raw const request.ifr_ifru.ifru_addr).cast::<libc::sockaddr_in>(),
-        );
-        inet.sin_addr.s_addr.to_ne_bytes()
+        )
     };
-    let prefix = unsafe {
-        if libc::ioctl(socket, libc::SIOCGIFNETMASK, &mut mask) != 0 {
-            0
-        } else {
-            let inet: libc::sockaddr_in = core::ptr::read_unaligned(
+    let address = inet.sin_addr.s_addr.to_ne_bytes();
+    // SAFETY: mask is an ifreq with a NUL-terminated name, which SIOCGIFNETMASK fills.
+    let prefix = if unsafe { libc::ioctl(socket, libc::SIOCGIFNETMASK, &mut mask) } != 0 {
+        0
+    } else {
+        // SAFETY: SIOCGIFNETMASK filled the netmask member with a sockaddr_in, which fits in it, read without alignment.
+        let inet: libc::sockaddr_in = unsafe {
+            core::ptr::read_unaligned(
                 (&raw const mask.ifr_ifru.ifru_netmask).cast::<libc::sockaddr_in>(),
-            );
-            inet.sin_addr.s_addr.count_ones()
-        }
+            )
+        };
+        inet.sin_addr.s_addr.count_ones()
     };
     Some((address, prefix))
 }

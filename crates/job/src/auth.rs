@@ -140,7 +140,7 @@ fn verifier(
     mode: &str,
     user: &str,
     values: &[String],
-    socket: &impl std::os::fd::AsRawFd,
+    socket: &impl std::os::fd::AsFd,
 ) -> Result<String, String> {
     let (reading, writing) = std::io::pipe().map_err(|error| error.to_string())?;
     crate::broker::authenticate(mode, user, values, socket, &writing)
@@ -169,7 +169,7 @@ fn verifier(
         .ok_or_else(|| "the verifier gave no answer".to_owned())
 }
 
-fn verdict(user: &str, socket: &impl std::os::fd::AsRawFd) -> Result<(), String> {
+fn verdict(user: &str, socket: &impl std::os::fd::AsFd) -> Result<(), String> {
     verifier("user", user, &[], socket).map(|_| ())
 }
 
@@ -178,7 +178,7 @@ pub fn checked_for_service(
     peer: Option<crate::durability::peer::Peer>,
     user: &str,
     service: &str,
-    secret: &impl std::os::fd::AsRawFd,
+    secret: &impl std::os::fd::AsFd,
 ) -> bool {
     let what = format!("password, asked by the service {service}");
     match verdict(user, secret) {
@@ -286,7 +286,10 @@ fn enroll(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is a separate input of the call; no existing type groups them"
+)]
 fn elevate(
     sessions: &impl Sessions,
     store: &Store,
@@ -550,7 +553,9 @@ pub fn serve(
 }
 
 fn echo(fd: i32, on: bool) -> Option<libc::termios> {
+    // SAFETY: termios is plain integers and arrays, for which all zero bytes are a valid value.
     let mut settings: libc::termios = unsafe { std::mem::zeroed() };
+    // SAFETY: settings is a termios that lives until the call returns, which the call fills.
     if unsafe { libc::tcgetattr(fd, &mut settings) } != 0 {
         return None;
     }
@@ -560,12 +565,13 @@ fn echo(fd: i32, on: bool) -> Option<libc::termios> {
     } else {
         settings.c_lflag &= !libc::ECHO;
     }
+    // SAFETY: settings is a termios read by tcgetattr that lives until the call returns.
     unsafe { libc::tcsetattr(fd, libc::TCSANOW, &settings) };
     Some(before)
 }
 
 pub(crate) fn read_secret(prompt: &str) -> Result<Vec<u8>, String> {
-    let terminal = unsafe { libc::isatty(0) } == 1;
+    let terminal = std::io::IsTerminal::is_terminal(&std::io::stdin());
     let before = if terminal {
         eprint!("{prompt}");
         echo(0, false)
@@ -578,6 +584,7 @@ pub(crate) fn read_secret(prompt: &str) -> Result<Vec<u8>, String> {
         .take(SECRET_LIMIT as u64 + 1)
         .read_until(b'\n', &mut secret);
     if let Some(settings) = before {
+        // SAFETY: settings is a termios read by tcgetattr that lives until the call returns.
         unsafe { libc::tcsetattr(0, libc::TCSANOW, &settings) };
         eprintln!();
     }
@@ -592,9 +599,7 @@ pub(crate) fn read_secret(prompt: &str) -> Result<Vec<u8>, String> {
 }
 
 fn wipe(bytes: &mut [u8]) {
-    for byte in bytes.iter_mut() {
-        unsafe { std::ptr::write_volatile(byte, 0) };
-    }
+    job_sys::memory::wipe(bytes);
 }
 
 fn answer(stream: &mut BufReader<UnixStream>) -> Result<Response, String> {
@@ -679,7 +684,7 @@ pub fn converse(request: &Request) -> Result<Response, String> {
 
 pub fn passwd_command(rest: &[String]) -> Result<ExitCode, String> {
     let user = match rest {
-        [] => crate::users::describe(unsafe { libc::getuid() }),
+        [] => crate::users::describe(job_sys::ids::uid()),
         [user] => user.clone(),
         _ => return Err("usage: job passwd [USER]".to_owned()),
     };
@@ -752,6 +757,7 @@ fn session(user: &str) -> Result<(), String> {
         Response::Error { message } => return Err(message),
         other => return Err(format!("unexpected answer {other:?}")),
     }
+    // SAFETY: SIG_IGN installs no handler, so no code runs on the signal.
     unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
     let _ = answer(&mut reader);
     Ok(())
@@ -801,19 +807,17 @@ pub fn hold(rest: &[String]) -> Result<ExitCode, String> {
     let pid: i32 = pid
         .parse()
         .map_err(|_| format!("hold: {pid} is not a pid"))?;
-    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) } as libc::c_int;
-    if fd < 0 {
+    let Ok(fd) = job_sys::process::pidfd(pid) else {
         return Ok(ExitCode::SUCCESS);
-    }
-    let mut poll = libc::pollfd {
-        fd,
+    };
+    let mut poll = [libc::pollfd {
+        fd: std::os::fd::AsRawFd::as_raw_fd(&fd),
         events: libc::POLLIN,
         revents: 0,
-    };
-    while unsafe { libc::poll(&mut poll, 1, -1) } < 0
-        && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+    }];
+    while job_sys::process::poll(&mut poll, -1)
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::Interrupted)
     {}
-    unsafe { libc::close(fd) };
     Ok(ExitCode::SUCCESS)
 }
 
@@ -928,7 +932,7 @@ mod tests {
 
     #[test]
     fn only_root_opens_a_session_for_an_ssh_login() -> io::Result<()> {
-        if unsafe { libc::geteuid() } == 0 {
+        if job_sys::ids::euid() == 0 {
             return Ok(());
         }
         let (server, mut client) = UnixStream::pair()?;

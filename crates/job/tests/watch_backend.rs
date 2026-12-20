@@ -1,3 +1,8 @@
+#![expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "a test or a benchmark ends at the first result it does not expect"
+)]
 use std::io::{Read, Write};
 mod records;
 
@@ -3519,9 +3524,10 @@ fn admission_defaults_are_snapshots_and_ancestor_bounds_remain_binding() {
         serde_json::from_str(&ordering_ok(&daemon, &["status", &id, "--json"])).unwrap();
     assert_eq!(record["priority_changes"][0]["before"], 20);
     assert_eq!(record["priority_changes"][0]["after"], 30);
-    assert_eq!(record["priority_changes"][0]["actor_uid"], unsafe {
-        libc::geteuid()
-    });
+    assert_eq!(
+        record["priority_changes"][0]["actor_uid"],
+        job_sys::ids::euid()
+    );
     assert!(record["submitted_spec"]["declared"]["priority"].is_null());
     ordering_ok(&daemon, &["cancel", &id]);
 }
@@ -4884,6 +4890,7 @@ fn process_policy_probe() {
             rlim_cur: 0,
             rlim_max: 0,
         };
+        // SAFETY: limit is an rlimit that lives until the call returns, which the call fills.
         assert_eq!(unsafe { libc::getrlimit(resource, &mut limit) }, 0);
         (limit.rlim_cur, limit.rlim_max)
     };
@@ -4896,9 +4903,10 @@ fn process_policy_probe() {
     let mut numa = 0 as libc::c_int;
     let mut nodes = vec![
         0 as libc::c_ulong;
-        unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize
+        job_sys::process::page_size().unwrap() as usize
             / std::mem::size_of::<libc::c_ulong>()
     ];
+    // SAFETY: numa is an int and nodes holds the node count passed in bits; both live until the call returns.
     let numa_result = unsafe {
         libc::syscall(
             libc::SYS_get_mempolicy,
@@ -4925,9 +4933,8 @@ fn process_policy_probe() {
     let mut file_error = None;
     let mut written = 0;
     if mode == "fsize" {
-        unsafe {
-            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
-        }
+        // SAFETY: SIG_IGN installs no handler, so no code runs on the signal.
+        unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) };
         let mut file = std::fs::File::create("bounded-fsize-probe").unwrap();
         for _ in 0..16 {
             match file.write(&[0; 1024]) {
@@ -5227,14 +5234,16 @@ fn security_policy_probe() {
             .to_owned()
     };
     let errno = |number: libc::c_long| {
+        // SAFETY: callers pass getppid and getuid, which take no argument and touch no memory.
         if unsafe { libc::syscall(number) } < 0 {
             std::io::Error::last_os_error().raw_os_error()
         } else {
             None
         }
     };
-    let bounding = |capability: libc::c_ulong| unsafe {
-        libc::prctl(libc::PR_CAPBSET_READ, capability, 0, 0, 0)
+    let bounding = |capability: libc::c_ulong| {
+        // SAFETY: PR_CAPBSET_READ takes numbers only and touches no memory.
+        unsafe { libc::prctl(libc::PR_CAPBSET_READ, capability, 0, 0, 0) }
     };
     let child = if mode == "child" {
         let output = Command::new(std::env::current_exe().unwrap())
@@ -5628,7 +5637,7 @@ fn isolation_policy_enters_only_the_requested_namespaces() {
         assert_ne!(entered[index], service[index], "{index}");
     }
     assert_eq!(entered[3..5], service[3..5]);
-    assert_eq!(entered[5], unsafe { libc::getuid() }.to_string());
+    assert_eq!(entered[5], job_sys::ids::uid().to_string());
     let saved = preset_record(&daemon, &id);
     assert_eq!(
         saved["result"]["isolation_controls"],
@@ -5834,7 +5843,7 @@ fn isolation_policy_refuses_unavailable_and_incomplete_requests_before_payload()
             "hides /tmp",
         ),
     ];
-    if unsafe { libc::geteuid() } != 0 {
+    if job_sys::ids::euid() != 0 {
         cases.push((vec!["--namespaces", "uts"], "add user"));
     }
     for (options, expected) in cases {
@@ -9407,7 +9416,7 @@ fn pidns_combines_with_security_process_and_network_controls() {
 #[test]
 fn pidns_refuses_requests_without_mount_or_user_and_says_what_to_add() {
     let daemon = Daemon::with_profile("pidns-refusals", "ordinary");
-    assert_ne!(unsafe { libc::geteuid() }, 0);
+    assert_ne!(job_sys::ids::euid(), 0);
     for (list, expected) in [
         (
             "pid",

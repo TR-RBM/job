@@ -261,8 +261,7 @@ pub fn is_daemon_cgroup(own: &Path, root: &Path) -> bool {
 }
 
 pub fn page_size() -> u64 {
-    let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    if size > 0 { size as u64 } else { 4096 }
+    job_sys::process::page_size().unwrap_or(4096)
 }
 
 pub fn keyed_value(text: &str, key: &str) -> u64 {
@@ -303,12 +302,9 @@ impl Tree {
 
     pub fn detect(root: &Path) -> Option<Tree> {
         let inside = is_daemon_cgroup(&Tree::own()?, root);
-        let writable = unsafe {
-            let path =
-                std::ffi::CString::new(root.join("cgroup.procs").as_os_str().as_encoded_bytes())
-                    .ok()?;
-            libc::access(path.as_ptr(), libc::W_OK) == 0
-        };
+        let path = std::ffi::CString::new(root.join("cgroup.procs").as_os_str().as_encoded_bytes())
+            .ok()?;
+        let writable = job_sys::fs::accessible(&path, libc::W_OK);
         (inside && writable).then(|| Tree {
             root: root.to_path_buf(),
         })
@@ -359,7 +355,7 @@ impl Tree {
             .split_whitespace()
             .any(|name| name == controller)
             && std::ffi::CString::new(self.jobs().join(file).as_os_str().as_encoded_bytes())
-                .is_ok_and(|path| unsafe { libc::access(path.as_ptr(), libc::W_OK) == 0 })
+                .is_ok_and(|path| job_sys::fs::accessible(&path, libc::W_OK))
     }
 
     pub fn prepare(&self) -> io::Result<()> {
@@ -388,7 +384,7 @@ impl Tree {
         };
         let writable = |file: &str| {
             std::ffi::CString::new(root.join(file).as_os_str().as_encoded_bytes())
-                .is_ok_and(|p| unsafe { libc::access(p.as_ptr(), libc::W_OK) } == 0)
+                .is_ok_and(|p| job_sys::fs::accessible(&p, libc::W_OK))
         };
         (root != Path::new("/sys/fs/cgroup")
             && writable("cgroup.procs")

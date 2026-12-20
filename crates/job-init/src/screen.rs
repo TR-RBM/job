@@ -131,6 +131,7 @@ impl Kernel {
     }
 
     fn open(&mut self) {
+        // SAFETY: the path is a static NUL-terminated string.
         self.fd = unsafe {
             libc::open(
                 c"/dev/kmsg".as_ptr(),
@@ -144,6 +145,7 @@ impl Kernel {
             return;
         }
         for _ in 0..1024 {
+            // SAFETY: record is a writable buffer of record.len() bytes that lives until the call returns.
             let got =
                 unsafe { libc::read(self.fd, self.record.as_mut_ptr().cast(), self.record.len()) };
             if got < 0 {
@@ -1062,7 +1064,9 @@ impl Services {
     }
 
     fn read_from(&mut self, path: &CStr, now_ms: u64) {
+        // SAFETY: timespec holds only numbers, for which all zero bytes are a valid value.
         let mut clock: libc::timespec = unsafe { core::mem::zeroed() };
+        // SAFETY: clock is a timespec the call fills.
         unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &mut clock) };
         let wall_ms = u64::try_from(clock.tv_sec)
             .unwrap_or(0)
@@ -1181,10 +1185,12 @@ impl Screen {
             paused: false,
             finished: true,
         });
+        // SAFETY: stat holds only numbers, for which all zero bytes are a valid value.
         let mut status: libc::stat = unsafe { core::mem::zeroed() };
-        screen.services.expected = !services.is_empty()
-            && unsafe { libc::stat(services.as_ptr(), &mut status) } == 0
-            && status.st_mode & libc::S_IFMT == libc::S_IFDIR;
+        // SAFETY: services a NUL-terminated string that lives until the call returns. and status is a stat the call fills.
+        let found =
+            !services.is_empty() && unsafe { libc::stat(services.as_ptr(), &mut status) } == 0;
+        screen.services.expected = found && status.st_mode & libc::S_IFMT == libc::S_IFDIR;
         let bytes = path.to_bytes();
         if !bytes.is_empty()
             && bytes.len() < screen.path.len()
@@ -1219,16 +1225,20 @@ impl Screen {
             return;
         };
         if self.fd >= 0 {
+            // SAFETY: self.fd is the screen's own descriptor, replaced right below.
             unsafe { libc::close(self.fd) };
         }
+        // SAFETY: path is a NUL-terminated string that lives until the call returns.
         let fd = unsafe {
             libc::open(
                 path.as_ptr(),
                 libc::O_WRONLY | libc::O_NOCTTY | libc::O_CLOEXEC | libc::O_NONBLOCK,
             )
         };
+        // SAFETY: isatty takes a number only.
         let terminal = fd >= 0 && unsafe { libc::isatty(fd) } == 1;
         if fd >= 0 && !terminal {
+            // SAFETY: fd was opened above, is owned here, and is not used after this.
             unsafe { libc::close(fd) };
             crate::say::say!(
                 "the screen {} is not a terminal; no boot screen is drawn on it",
@@ -1359,7 +1369,9 @@ impl Screen {
     }
 
     fn size(&self) -> (usize, usize) {
+        // SAFETY: winsize holds only numbers, for which all zero bytes are a valid value.
         let mut size: libc::winsize = unsafe { core::mem::zeroed() };
+        // SAFETY: size is a winsize that TIOCGWINSZ fills.
         if unsafe { libc::ioctl(self.fd, libc::TIOCGWINSZ, &mut size) } == 0 {
             bounded(usize::from(size.ws_col), usize::from(size.ws_row))
         } else {
@@ -1445,6 +1457,7 @@ impl Screen {
         self.mirror(now_ms);
         self.write(b"\x1b[?25h");
         if self.fd >= 0 {
+            // SAFETY: self.fd is the screen's own descriptor, set to -1 right below.
             unsafe { libc::close(self.fd) };
         }
         self.fd = -1;
@@ -1475,6 +1488,7 @@ fn bounded(columns: usize, rows: usize) -> (usize, usize) {
 fn offer(fd: libc::c_int, bytes: &[u8]) -> bool {
     let mut rest = bytes;
     while !rest.is_empty() {
+        // SAFETY: rest is a readable buffer of rest.len() bytes that lives until the call returns.
         let written = unsafe { libc::write(fd, rest.as_ptr().cast(), rest.len()) };
         match usize::try_from(written) {
             Ok(count) if count > 0 => rest = rest.get(count..).unwrap_or(&[]),
@@ -1491,11 +1505,13 @@ fn write_all(fd: libc::c_int, bytes: &[u8]) {
     let mut rest = bytes;
     let mut stalls = 0u32;
     while !rest.is_empty() {
+        // SAFETY: rest is a readable buffer of rest.len() bytes that lives until the call returns.
         let written = unsafe { libc::write(fd, rest.as_ptr().cast(), rest.len()) };
         if written < 0 {
             let error = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
             if error == libc::EAGAIN && stalls < 50 {
                 stalls = stalls.saturating_add(1);
+                // SAFETY: usleep takes a number only.
                 unsafe { libc::usleep(2000) };
                 continue;
             }
@@ -1899,24 +1915,24 @@ mod tests {
     #[test]
     fn a_terminal_that_takes_nothing_is_not_waited_for() {
         let mut ends = [0 as libc::c_int; 2];
-        assert_eq!(
-            unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) },
-            0
-        );
+        // SAFETY: ends is room for the two descriptors pipe2 writes.
+        let made = unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) };
+        assert_eq!(made, 0);
         let (reading, writing) = (
             ends.first().copied().unwrap_or(-1),
             ends.get(1).copied().unwrap_or(-1),
         );
         assert!(offer(writing, b"a frame"));
         let block = [0u8; 4096];
+        // SAFETY: block is a readable buffer of block.len() bytes that lives until the call returns.
         while unsafe { libc::write(writing, block.as_ptr().cast(), block.len()) } > 0 {}
         let started = std::time::Instant::now();
         assert!(!offer(writing, b"a frame"));
         assert!(started.elapsed().as_millis() < 50);
-        unsafe {
-            libc::close(reading);
-            libc::close(writing);
-        }
+        // SAFETY: reading came from pipe2 above, is owned here, and is not used after this.
+        unsafe { libc::close(reading) };
+        // SAFETY: writing came from pipe2 above, is owned here, and is not used after this.
+        unsafe { libc::close(writing) };
     }
     #[test]
     fn what_was_said_while_the_console_is_muted_is_on_the_screen() {
@@ -1953,6 +1969,7 @@ mod tests {
         let mut all = Vec::new();
         let mut block = [0u8; 4096];
         loop {
+            // SAFETY: block is a writable buffer of block.len() bytes that lives until the call returns.
             let got = unsafe { libc::read(reading, block.as_mut_ptr().cast(), block.len()) };
             match usize::try_from(got) {
                 Ok(count) if count > 0 => all.extend_from_slice(block.get(..count).unwrap_or(&[])),
@@ -1964,10 +1981,9 @@ mod tests {
     #[test]
     fn a_whole_frame_follows_what_others_may_have_written() {
         let mut ends = [0 as libc::c_int; 2];
-        assert_eq!(
-            unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) },
-            0
-        );
+        // SAFETY: ends is room for the two descriptors pipe2 writes.
+        let made = unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) };
+        assert_eq!(made, 0);
         let (reading, writing) = (
             ends.first().copied().unwrap_or(-1),
             ends.get(1).copied().unwrap_or(-1),
@@ -1990,10 +2006,10 @@ mod tests {
         screen.draw(5000, true);
         assert!(taken_from(reading).starts_with(b"\x18"));
         screen.fd = -1;
-        unsafe {
-            libc::close(reading);
-            libc::close(writing);
-        }
+        // SAFETY: reading came from pipe2 above, is owned here, and is not used after this.
+        unsafe { libc::close(reading) };
+        // SAFETY: writing came from pipe2 above, is owned here, and is not used after this.
+        unsafe { libc::close(writing) };
     }
 
     #[test]

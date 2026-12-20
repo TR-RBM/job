@@ -1,6 +1,6 @@
 use std::fs::File;
 use std::io::{self, Read, Seek, Write};
-use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::process::ExitCode;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -135,38 +135,22 @@ pub fn compact(text: &str) -> Option<String> {
 }
 
 struct Capture {
-    saved: RawFd,
+    saved: OwnedFd,
     file: File,
 }
 
 impl Capture {
     fn start() -> io::Result<Self> {
         io::stdout().flush()?;
-        let descriptor = unsafe { libc::memfd_create(c"job-output".as_ptr(), libc::MFD_CLOEXEC) };
-        if descriptor < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let file = unsafe { File::from_raw_fd(descriptor) };
-        let saved = unsafe { libc::fcntl(libc::STDOUT_FILENO, libc::F_DUPFD_CLOEXEC, 3) };
-        if saved < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if unsafe { libc::dup2(file.as_raw_fd(), libc::STDOUT_FILENO) } < 0 {
-            let error = io::Error::last_os_error();
-            unsafe { libc::close(saved) };
-            return Err(error);
-        }
+        let file = File::from(job_sys::fs::memory_file(c"job-output", 0)?);
+        let saved = job_sys::fs::duplicate_above(libc::STDOUT_FILENO, 3)?;
+        job_sys::fs::duplicate_onto(file.as_raw_fd(), libc::STDOUT_FILENO)?;
         Ok(Self { saved, file })
     }
 
     fn finish(mut self) -> io::Result<String> {
         let flushed = io::stdout().flush();
-        let restored = unsafe { libc::dup2(self.saved, libc::STDOUT_FILENO) };
-        let error = io::Error::last_os_error();
-        unsafe { libc::close(self.saved) };
-        if restored < 0 {
-            return Err(error);
-        }
+        job_sys::fs::duplicate_onto(self.saved.as_raw_fd(), libc::STDOUT_FILENO)?;
         flushed?;
         self.file.rewind()?;
         let mut bytes = Vec::new();

@@ -1,8 +1,16 @@
+#![expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "a test or a benchmark ends at the first result it does not expect"
+)]
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
+
+mod pty;
+use pty::{controlling_terminal, readable, terminal_pair};
 
 struct Service {
     root: PathBuf,
@@ -325,36 +333,23 @@ fn any_client_of_the_service_can_cancel_a_terminal_job() {
 #[test]
 fn cli_detach_restores_local_terminal_and_keeps_job_running() {
     use std::fs::File;
-    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::fd::AsRawFd;
     use std::os::unix::process::CommandExt;
 
     let mut service = Service::start("cli");
-    let (mut master_fd, mut slave_fd) = (-1, -1);
-    assert_eq!(
-        unsafe {
-            libc::openpty(
-                &mut master_fd,
-                &mut slave_fd,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                std::ptr::null(),
-            )
-        },
-        0
-    );
-    let mut master = unsafe { File::from_raw_fd(master_fd) };
-    let slave = unsafe { File::from_raw_fd(slave_fd) };
-    for fd in [master_fd, slave_fd] {
-        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
-    }
+    let (mut master, slave): (File, File) = terminal_pair();
+    let slave_fd = slave.as_raw_fd();
     let size = libc::winsize {
         ws_row: 24,
         ws_col: 80,
         ws_xpixel: 0,
         ws_ypixel: 0,
     };
+    // SAFETY: size is a winsize that lives until the call returns.
     assert_eq!(unsafe { libc::ioctl(slave_fd, libc::TIOCSWINSZ, &size) }, 0);
+    // SAFETY: termios holds only numbers, for which all zero bytes are a valid value.
     let mut before: libc::termios = unsafe { std::mem::zeroed() };
+    // SAFETY: before is a termios the call fills.
     assert_eq!(unsafe { libc::tcgetattr(slave_fd, &mut before) }, 0);
     let mut command = Command::new(env!("CARGO_BIN_EXE_job"));
     command
@@ -365,25 +360,14 @@ fn cli_detach_restores_local_terminal_and_keeps_job_running() {
         .stdin(slave.try_clone().unwrap())
         .stdout(slave.try_clone().unwrap())
         .stderr(slave.try_clone().unwrap());
-    unsafe {
-        command.pre_exec(|| {
-            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
+    // SAFETY: controlling_terminal makes two system calls, which allocate nothing and take no lock.
+    unsafe { command.pre_exec(controlling_terminal) };
     let mut child = command.spawn().unwrap();
     drop(command);
     let mut output = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(120);
     while !String::from_utf8_lossy(&output).contains("READY") && Instant::now() < deadline {
-        let mut poll = libc::pollfd {
-            fd: master.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        if unsafe { libc::poll(&mut poll, 1, 100) } > 0 {
+        if readable(master.as_raw_fd(), 100) {
             let mut bytes = [0; 8192];
             let n = master.read(&mut bytes).unwrap();
             output.extend_from_slice(&bytes[..n]);
@@ -412,7 +396,9 @@ fn cli_detach_restores_local_terminal_and_keeps_job_running() {
         std::thread::sleep(Duration::from_millis(10));
     };
     assert!(status.success());
+    // SAFETY: termios holds only numbers, for which all zero bytes are a valid value.
     let mut after: libc::termios = unsafe { std::mem::zeroed() };
+    // SAFETY: after is a termios the call fills.
     assert_eq!(unsafe { libc::tcgetattr(slave_fd, &mut after) }, 0);
     assert_eq!(after.c_lflag, before.c_lflag);
     assert_eq!(after.c_iflag, before.c_iflag);
@@ -549,46 +535,25 @@ impl Client {
     }
 
     fn spawn(mut command: Command) -> Self {
-        use std::os::fd::FromRawFd;
+        use std::os::fd::AsRawFd;
         use std::os::unix::process::CommandExt;
 
-        let (mut master_fd, mut slave_fd) = (-1, -1);
-        assert_eq!(
-            unsafe {
-                libc::openpty(
-                    &mut master_fd,
-                    &mut slave_fd,
-                    std::ptr::null_mut(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                )
-            },
-            0
-        );
-        let master = unsafe { std::fs::File::from_raw_fd(master_fd) };
-        let slave = unsafe { std::fs::File::from_raw_fd(slave_fd) };
-        for fd in [master_fd, slave_fd] {
-            unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
-        }
+        let (master, slave) = terminal_pair();
+        let slave_fd = slave.as_raw_fd();
         let size = libc::winsize {
             ws_row: 24,
             ws_col: 80,
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
+        // SAFETY: size is a winsize that lives until the call returns.
         assert_eq!(unsafe { libc::ioctl(slave_fd, libc::TIOCSWINSZ, &size) }, 0);
         command
             .stdin(slave.try_clone().unwrap())
             .stdout(slave.try_clone().unwrap())
             .stderr(slave.try_clone().unwrap());
-        unsafe {
-            command.pre_exec(|| {
-                if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        // SAFETY: controlling_terminal makes two system calls, which allocate nothing and take no lock.
+        unsafe { command.pre_exec(controlling_terminal) };
         let child = command.spawn().unwrap();
         Self {
             child,
@@ -601,12 +566,7 @@ impl Client {
         use std::os::fd::AsRawFd;
         let deadline = Instant::now() + Duration::from_secs(120);
         while !String::from_utf8_lossy(&self.seen).contains(text) && Instant::now() < deadline {
-            let mut poll = libc::pollfd {
-                fd: self.master.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            if unsafe { libc::poll(&mut poll, 1, 100) } > 0 {
+            if readable(self.master.as_raw_fd(), 100) {
                 let mut bytes = [0; 8192];
                 match self.master.read(&mut bytes) {
                     Ok(n) => self.seen.extend_from_slice(&bytes[..n]),

@@ -33,7 +33,9 @@ impl Copy {
         }
         self.framed.extend_from_slice(bytes);
         while self.framed.len() >= HEADER {
-            let header: &[u8; HEADER] = self.framed[..HEADER].try_into().unwrap();
+            let Some(header) = self.framed.first_chunk::<HEADER>() else {
+                break;
+            };
             let decoded = Record::length(header).and_then(|length| {
                 if self.framed.len() < HEADER + length {
                     return Ok(None);
@@ -95,8 +97,7 @@ enum Taken {
 }
 
 fn pipe_size(pipe: &PipeReader) -> usize {
-    let size = unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_GETPIPE_SZ) };
-    usize::try_from(size).unwrap_or(UNKNOWN_PIPE_SIZE)
+    job_sys::fs::pipe_size(pipe.as_raw_fd()).unwrap_or(UNKNOWN_PIPE_SIZE)
 }
 
 fn drained(
@@ -137,8 +138,8 @@ pub fn pipes(
     let mut open = [true, true];
     for pipe in &pipes {
         let fd = pipe.as_raw_fd();
-        if unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
-            copy.log.error(std::io::Error::last_os_error().to_string());
+        if let Err(error) = job_sys::fs::nonblocking(fd) {
+            copy.log.error(error.to_string());
             return copy.log.finish();
         }
     }
@@ -165,8 +166,7 @@ pub fn pipes(
             events: libc::POLLIN,
             revents: 0,
         });
-        if unsafe { libc::poll(fds.as_mut_ptr(), 2, 50) } < 0 {
-            let error = std::io::Error::last_os_error();
+        if let Err(error) = job_sys::process::poll(&mut fds, 50) {
             if error.kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }

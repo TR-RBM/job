@@ -25,18 +25,16 @@ pub struct Watch {
 }
 
 fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
-    let mut ends = [0 as libc::c_int; 2];
-    if unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) })
+    job_sys::fs::pipe(libc::O_NONBLOCK)
 }
 
 fn changes(state: &Path) -> Option<OwnedFd> {
+    // SAFETY: inotify_init1 takes flags only and touches no memory.
     let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
     if fd < 0 {
         return None;
     }
+    // SAFETY: inotify_init1 returned a new descriptor that nothing else owns.
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
     let path = std::ffi::CString::new(state.as_os_str().as_encoded_bytes()).ok()?;
     let mask = libc::IN_CREATE
@@ -44,6 +42,7 @@ fn changes(state: &Path) -> Option<OwnedFd> {
         | libc::IN_MOVED_TO
         | libc::IN_MOVED_FROM
         | libc::IN_CLOSE_WRITE;
+    // SAFETY: path is a NUL-terminated string that lives until the call returns.
     (unsafe { libc::inotify_add_watch(fd.as_raw_fd(), path.as_ptr(), mask) } >= 0).then_some(fd)
 }
 
@@ -51,12 +50,12 @@ fn relevant(fd: RawFd) -> bool {
     let mut bytes = [0u8; 4096];
     let mut found = false;
     loop {
-        let read = unsafe { libc::read(fd, bytes.as_mut_ptr().cast(), bytes.len()) };
-        if read <= 0 {
+        let read = job_sys::fs::read_from(fd, &mut bytes).unwrap_or(0);
+        if read == 0 {
             return found;
         }
         let mut at = 0usize;
-        let end = read as usize;
+        let end = read;
         let header = std::mem::size_of::<libc::inotify_event>();
         while at + header <= end {
             let length = u32::from_ne_bytes([
@@ -113,8 +112,7 @@ fn wait(fds: &[RawFd], timeout: Option<Duration>) -> Vec<bool> {
         })
         .collect();
     let millis = timeout.map_or(-1, |t| t.as_millis().min(i32::MAX as u128) as i32);
-    let result = unsafe { libc::poll(polled.as_mut_ptr(), polled.len() as libc::nfds_t, millis) };
-    if result <= 0 {
+    if !job_sys::process::poll(&mut polled, millis).is_ok_and(|ready| ready > 0) {
         return vec![false; fds.len()];
     }
     polled.iter().map(|p| p.revents != 0).collect()
@@ -136,8 +134,7 @@ pub fn watch(state: &Path, id: u64) -> io::Result<Watch> {
 
 impl Watch {
     pub fn end(self) -> Vec<String> {
-        let byte = 1u8;
-        unsafe { libc::write(self.stop.as_raw_fd(), (&byte as *const u8).cast(), 1) };
+        let _ = job_sys::fs::write_to(self.stop.as_raw_fd(), &[1]);
         self.notes.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 }

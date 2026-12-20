@@ -1,4 +1,7 @@
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "the module is shared by several test targets, each uses a different part"
+)]
 
 use std::fmt::Display;
 use std::path::{Path, PathBuf};

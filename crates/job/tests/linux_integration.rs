@@ -1,3 +1,8 @@
+#![expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "a test or a benchmark ends at the first result it does not expect"
+)]
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
@@ -6,7 +11,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "the support module is shared by several test and bench targets, each uses a different part"
+)]
 mod support;
 
 const JOB: &str = env!("CARGO_BIN_EXE_job");
@@ -524,8 +532,9 @@ fn jobd_is_the_daemon_and_everyday_help_omits_internal_commands() {
 }
 
 fn groups() -> (u32, Vec<u32>) {
-    let primary = unsafe { libc::getegid() };
+    let primary = job_sys::ids::egid();
     let mut all = vec![0 as libc::gid_t; 256];
+    // SAFETY: all has room for all.len() ids.
     let count = unsafe { libc::getgroups(all.len() as i32, all.as_mut_ptr()) };
     all.truncate(count.max(0) as usize);
     (primary, all)
@@ -605,7 +614,7 @@ fn a_group_shared_socket_gets_group_modes_and_needs_its_own_directory() {
         .unwrap();
     let host = report(&output);
     assert_eq!(host["service"]["socket_group"], group.to_string());
-    assert_eq!(host["service"]["uid"], unsafe { libc::getuid() });
+    assert_eq!(host["service"]["uid"], job_sys::ids::uid());
 }
 
 #[test]
@@ -678,7 +687,7 @@ fn another_user_is_admitted_only_through_the_socket_group_and_recorded_as_actor(
         );
         return;
     }
-    let primary = unsafe { libc::getegid() };
+    let primary = job_sys::ids::egid();
     group_config(&bench, &primary.to_string());
     let mut daemon = bench.explicit(Path::new(JOB));
     daemon
@@ -773,9 +782,10 @@ fn another_user_is_admitted_only_through_the_socket_group_and_recorded_as_actor(
     assert_eq!(mode(&bench.path("state")), 0o700);
     own(&["reprioritize", &id, "--priority", "8"]);
     let record: serde_json::Value = serde_json::from_str(&own(&["status", &id, "--json"])).unwrap();
-    assert_eq!(record["priority_changes"][1]["actor_uid"], unsafe {
-        libc::getuid()
-    });
+    assert_eq!(
+        record["priority_changes"][1]["actor_uid"],
+        job_sys::ids::uid()
+    );
     own(&["cancel", &id]);
 }
 
@@ -832,21 +842,9 @@ fn a_private_socket_refuses_another_user_even_when_the_files_are_opened_up() {
 fn enter(command: &mut Command, cgroup: &Path) {
     let procs =
         std::ffi::CString::new(cgroup.join("cgroup.procs").as_os_str().as_encoded_bytes()).unwrap();
-    unsafe {
-        command.pre_exec(move || {
-            let fd = libc::open(procs.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
-            if fd < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            let result = libc::write(fd, b"0".as_ptr().cast(), 1);
-            let error = std::io::Error::last_os_error();
-            libc::close(fd);
-            if result != 1 {
-                return Err(error);
-            }
-            Ok(())
-        });
-    }
+    let joined = move || job_sys::fs::write(&procs, b"0");
+    // SAFETY: the closure opens, writes and closes one file, which allocates nothing and takes no lock.
+    unsafe { command.pre_exec(joined) };
 }
 
 #[test]

@@ -1,3 +1,8 @@
+#![expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "a test or a benchmark ends at the first result it does not expect"
+)]
 use std::fs;
 mod records;
 
@@ -140,7 +145,7 @@ impl Bench {
 
     fn stop(&self) {
         if let Some(pid) = self.service().filter(|pid| alive(*pid)) {
-            unsafe { libc::kill(pid, libc::SIGTERM) };
+            let _ = job_sys::process::kill(pid, libc::SIGTERM);
             until("the service ends after SIGTERM", || !alive(pid));
         }
     }
@@ -514,7 +519,7 @@ fn kill_9_with_jobs_running_is_repaired_by_a_supervisor_outside_its_tree() {
     let id = bench.submit(HELD);
     let watcher = supervisor(&bench, id);
     let first = bench.service().unwrap();
-    unsafe { libc::kill(first, libc::SIGKILL) };
+    let _ = job_sys::process::kill(first, libc::SIGKILL);
     let mut second = 0;
     until("a supervisor starts the service again", || {
         second = bench.service().unwrap_or(first);
@@ -668,7 +673,7 @@ fn clients_with_and_without_xdg_runtime_dir_meet_one_service() {
         bench.path("xdg-run/job/job.sock").display().to_string()
     );
     let pid = record["pid"].as_i64().unwrap() as i32;
-    unsafe { libc::kill(pid, libc::SIGTERM) };
+    let _ = job_sys::process::kill(pid, libc::SIGTERM);
     until("the first service ends", || !alive(pid));
     let first = client(false);
     assert!(first.status.success(), "{}", both(&first));
@@ -689,7 +694,7 @@ fn clients_with_and_without_xdg_runtime_dir_meet_one_service() {
         state.join("daemon.sock").display().to_string()
     );
     let pid = record["pid"].as_i64().unwrap() as i32;
-    unsafe { libc::kill(pid, libc::SIGTERM) };
+    let _ = job_sys::process::kill(pid, libc::SIGTERM);
     until("the second service ends", || !alive(pid));
 }
 
@@ -772,9 +777,9 @@ fn a_crash_after_a_supervisor_started_and_before_listening_leaves_the_start_lock
         .unwrap();
     use std::os::fd::AsRawFd;
     until("nobody keeps the start lock", || {
-        let taken = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
+        let taken = job_sys::fs::lock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB).is_ok();
         if taken {
-            unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) };
+            let _ = job_sys::fs::lock(lock.as_raw_fd(), libc::LOCK_UN);
         }
         taken
     });
@@ -838,7 +843,7 @@ fn a_restart_runs_the_binary_recorded_in_service_json_as_it_is_now() {
     );
     fs::remove_file(&installed).unwrap();
     let first = bench.service().unwrap();
-    unsafe { libc::kill(first, libc::SIGKILL) };
+    let _ = job_sys::process::kill(first, libc::SIGKILL);
     let errors_file = bench.state().join(format!("jobs/{id}/shim.err"));
     until("the supervisor names the missing program", || {
         fs::read_to_string(&errors_file)
@@ -1104,7 +1109,7 @@ fn a_managed_jobd_never_ends_when_idle_and_doctor_names_the_missing_level() {
         "{}",
         both(&refused)
     );
-    unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+    let _ = job_sys::process::kill(child.id() as i32, libc::SIGTERM);
     assert!(child.wait().unwrap().success());
     assert!(bench.record().is_none());
 }

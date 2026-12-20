@@ -1,5 +1,5 @@
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,71 +18,16 @@ fn error(id: &serde_json::Number, text: String) -> String {
 
 pub(super) fn received(stream: &UnixStream) -> io::Result<Option<OwnedFd>> {
     let mut byte = [0u8; 1];
-    let mut iov = libc::iovec {
-        iov_base: byte.as_mut_ptr().cast(),
-        iov_len: 1,
-    };
-    let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::c_int>() as u32) } as usize;
-    let mut control = vec![0u8; space];
-    let mut header: libc::msghdr = unsafe { std::mem::zeroed() };
-    header.msg_iov = &mut iov;
-    header.msg_iovlen = 1;
-    header.msg_control = control.as_mut_ptr().cast();
-    header.msg_controllen = space as _;
-    let got = unsafe { libc::recvmsg(stream.as_raw_fd(), &mut header, libc::MSG_CMSG_CLOEXEC) };
-    if got < 0 {
-        return Err(io::Error::last_os_error());
-    }
+    let (got, descriptors) = job_sys::socket::receive(stream.as_fd(), &mut byte, 1)?;
     if got == 0 {
         return Ok(None);
     }
-    let mut descriptor = None;
-    unsafe {
-        let mut entry = libc::CMSG_FIRSTHDR(&header);
-        while !entry.is_null() {
-            if (*entry).cmsg_level == libc::SOL_SOCKET && (*entry).cmsg_type == libc::SCM_RIGHTS {
-                let data = libc::CMSG_DATA(entry).cast::<libc::c_int>();
-                let count = ((*entry).cmsg_len as usize - libc::CMSG_LEN(0) as usize)
-                    / std::mem::size_of::<libc::c_int>();
-                for index in 0..count {
-                    let fd = OwnedFd::from_raw_fd(std::ptr::read_unaligned(data.add(index)));
-                    if descriptor.is_none() {
-                        descriptor = Some(fd);
-                    }
-                }
-            }
-            entry = libc::CMSG_NXTHDR(&header, entry);
-        }
-    }
-    Ok(descriptor)
+    Ok(descriptors.into_iter().next())
 }
 
 fn unix_stream(fd: &OwnedFd) -> bool {
-    let mut value: libc::c_int = 0;
-    let mut length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-    let domain = unsafe {
-        libc::getsockopt(
-            fd.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_DOMAIN,
-            (&mut value as *mut libc::c_int).cast(),
-            &mut length,
-        )
-    } == 0
-        && value == libc::AF_UNIX;
-    let mut kind: libc::c_int = 0;
-    let mut length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-    let stream = unsafe {
-        libc::getsockopt(
-            fd.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_TYPE,
-            (&mut kind as *mut libc::c_int).cast(),
-            &mut length,
-        )
-    } == 0
-        && kind == libc::SOCK_STREAM;
-    domain && stream
+    job_sys::socket::option_int(fd.as_fd(), libc::SO_DOMAIN).ok() == Some(libc::AF_UNIX)
+        && job_sys::socket::option_int(fd.as_fd(), libc::SO_TYPE).ok() == Some(libc::SOCK_STREAM)
 }
 
 pub(super) fn caller_service(shared: &Shared) -> Option<crate::daemon::JobFacts> {

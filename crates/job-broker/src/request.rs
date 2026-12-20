@@ -297,6 +297,7 @@ pub fn cgroup_of(pid: i32) -> Option<PathBuf> {
 
 pub fn drop_bounding_set() -> bool {
     (0..64).all(|capability| {
+        // SAFETY: PR_CAPBSET_DROP takes numbers only.
         let result = unsafe { libc::prctl(libc::PR_CAPBSET_DROP, capability, 0, 0, 0) };
         result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL)
     })
@@ -315,12 +316,14 @@ pub struct Pidfd {
 
 impl Pidfd {
     pub fn open(pid: i32) -> Result<Pidfd, String> {
+        // SAFETY: pidfd_open takes numbers only.
         let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
         let fd = libc::c_int::try_from(raw)
             .ok()
             .filter(|fd| *fd >= 0)
             .ok_or_else(|| format!("pid {pid}: {}", std::io::Error::last_os_error()))?;
         Ok(Pidfd {
+            // SAFETY: pidfd_open returned fd as a new descriptor of this process that nothing else owns.
             fd: unsafe { OwnedFd::from_raw_fd(fd) },
             pid,
         })
@@ -331,6 +334,7 @@ impl Pidfd {
     }
 
     pub fn send(&self, signal: i32) -> Result<(), String> {
+        // SAFETY: a null siginfo asks the kernel to fill one in, and the rest are numbers and an open descriptor.
         let sent = unsafe {
             libc::syscall(
                 libc::SYS_pidfd_send_signal,
@@ -714,15 +718,8 @@ mod tests {
         let mut command = std::process::Command::new("sleep");
         command.arg("30");
         if no_new_privs {
-            unsafe {
-                command.pre_exec(|| {
-                    if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 {
-                        Ok(())
-                    } else {
-                        Err(std::io::Error::last_os_error())
-                    }
-                });
-            }
+            // SAFETY: no_new_privileges makes one prctl call, which allocates nothing and takes no lock.
+            unsafe { command.pre_exec(job_sys::process::no_new_privileges) };
         }
         match command.spawn() {
             Ok(child) => child,

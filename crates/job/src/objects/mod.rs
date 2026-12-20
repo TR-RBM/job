@@ -118,7 +118,7 @@ impl Graph {
                     parent,
                     name: name.to_owned(),
                     kind,
-                    owner_uid: unsafe { libc::getuid() },
+                    owner_uid: job_sys::ids::uid(),
                     created_ms: crate::shim::now_ms(),
                     paused: false,
                     closed: false,
@@ -144,7 +144,7 @@ impl Graph {
                             .create(&queue.name, Kind::Queue, BTreeMap::new())
                             .map_err(io::Error::other)?
                     };
-                    graph.update_queue(id, &queue);
+                    graph.update_queue(id, &queue).map_err(io::Error::other)?;
                 }
                 graph
             }
@@ -160,6 +160,12 @@ impl Graph {
         crate::operations::journal::observe_objects(self);
         crate::clientif::changes::objects(self);
         Ok(())
+    }
+
+    pub fn node_mut(&mut self, id: u64) -> Result<&mut Node, String> {
+        self.nodes
+            .get_mut(&id)
+            .ok_or_else(|| format!("no object has the id {id}"))
     }
 
     pub fn resolve(&self, path: &str) -> Result<u64, String> {
@@ -276,7 +282,7 @@ impl Graph {
                 parent: Some(parent),
                 name: name.to_owned(),
                 kind,
-                owner_uid: unsafe { libc::getuid() },
+                owner_uid: job_sys::ids::uid(),
                 created_ms: crate::shim::now_ms(),
                 paused: false,
                 closed: false,
@@ -341,12 +347,12 @@ impl Graph {
             Operation::Set { config, .. } => {
                 validate_config(config)?;
                 let mut config = config.clone();
-                let node = self.nodes.get_mut(&id).unwrap();
+                let node = self.node_mut(id)?;
                 crate::cli2::labels::merge(&mut node.config, &mut config)?;
                 node.config.extend(config);
             }
             Operation::Unset { keys, .. } => {
-                let node = self.nodes.get_mut(&id).unwrap();
+                let node = self.node_mut(id)?;
                 for key in keys {
                     if !crate::cli2::labels::unset(&mut node.config, key) {
                         node.config.remove(key);
@@ -354,16 +360,20 @@ impl Graph {
                 }
             }
             Operation::Rename { name, .. } => {
-                self.destination(Some(id), self.nodes[&id].parent.unwrap(), name)?;
-                self.nodes.get_mut(&id).unwrap().name = name.clone();
+                let parent = self
+                    .node_mut(id)?
+                    .parent
+                    .ok_or("the root Group cannot be renamed")?;
+                self.destination(Some(id), parent, name)?;
+                self.node_mut(id)?.name = name.clone();
             }
             Operation::Move { parent, .. } => {
                 let parent = self.resolve(parent)?;
                 self.destination(Some(id), parent, &self.nodes[&id].name)?;
-                self.nodes.get_mut(&id).unwrap().parent = Some(parent);
+                self.node_mut(id)?.parent = Some(parent);
             }
-            Operation::Pause { paused, .. } => self.nodes.get_mut(&id).unwrap().paused = *paused,
-            Operation::Close { closed, .. } => self.nodes.get_mut(&id).unwrap().closed = *closed,
+            Operation::Pause { paused, .. } => self.node_mut(id)?.paused = *paused,
+            Operation::Close { closed, .. } => self.node_mut(id)?.closed = *closed,
             Operation::Remove { .. } => {
                 if self.nodes.values().any(|n| n.parent == Some(id)) {
                     return Err("object is not empty".to_owned());
@@ -411,8 +421,8 @@ impl Graph {
             .collect()
     }
 
-    pub fn update_queue(&mut self, id: u64, queue: &Queue) {
-        let node = self.nodes.get_mut(&id).unwrap();
+    pub fn update_queue(&mut self, id: u64, queue: &Queue) -> Result<(), String> {
+        let node = self.node_mut(id)?;
         let aggregate: BTreeMap<_, _> = node
             .config
             .iter()
@@ -424,13 +434,9 @@ impl Graph {
             })
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect();
-        let fields = serde_json::to_value(&queue.settings).unwrap();
-        node.config = fields
-            .as_object()
-            .unwrap()
-            .iter()
+        node.config = crate::json::fields(&queue.settings)
+            .into_iter()
             .filter(|(_, value)| !value.is_null())
-            .map(|(key, value)| (key.clone(), value.clone()))
             .collect();
         node.config.extend(aggregate);
         if let Some(parallel) = queue.parallel {
@@ -440,6 +446,7 @@ impl Graph {
         node.paused = queue.paused;
         node.draining = queue.draining;
         node.created_ms = queue.created_ms;
+        Ok(())
     }
 
     pub(crate) fn validate(&self) -> Result<(), String> {
@@ -519,7 +526,7 @@ fn validate_config(config: &BTreeMap<String, Value>) -> Result<(), String> {
         crate::pressure::control::validate_local(value)?;
     }
     crate::cli2::labels::validate_config(config)?;
-    let settings = serde_json::to_value(Settings::default()).unwrap();
+    let settings = crate::json::fields(&Settings::default());
     let mut resource_fields = crate::resource_policy::Controls::default().fields();
     resource_fields.extend(crate::process_policy::Controls::default().fields());
     resource_fields.extend(crate::security::Controls::default().fields());
@@ -546,7 +553,7 @@ fn validate_config(config: &BTreeMap<String, Value>) -> Result<(), String> {
             && !crate::admission::key(key)
             && key != "pressure"
             && key != crate::cli2::labels::CONFIG_KEY
-            && !settings.as_object().unwrap().contains_key(key)
+            && !settings.contains_key(key)
         {
             return Err(format!("unknown setting {key}"));
         }

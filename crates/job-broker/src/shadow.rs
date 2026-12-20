@@ -40,6 +40,7 @@ unsafe extern "C" {
 }
 
 pub fn write(path: &Path, user: &str, hash: &str) -> Result<(), String> {
+    // SAFETY: lckpwdf takes nothing and touches no memory of the caller.
     if unsafe { lckpwdf() } != 0 {
         return Err(format!(
             "the lock of the password files could not be taken: {}",
@@ -47,6 +48,7 @@ pub fn write(path: &Path, user: &str, hash: &str) -> Result<(), String> {
         ));
     }
     let written = write_unlocked(path, user, hash);
+    // SAFETY: ulckpwdf takes nothing, and the lock was taken above.
     unsafe { ulckpwdf() };
     written
 }

@@ -19,10 +19,11 @@ pub(crate) struct Entry {
     shell: String,
 }
 
-fn text_at(pointer: *const libc::c_char) -> &'static [u8] {
+unsafe fn text_at<'a>(pointer: *const libc::c_char) -> &'a [u8] {
     if pointer.is_null() {
         return &[];
     }
+    // SAFETY: the caller passes null or a NUL-terminated string that outlives 'a.
     unsafe { CStr::from_ptr(pointer) }.to_bytes()
 }
 
@@ -32,6 +33,7 @@ fn looked_up(
     use std::os::unix::ffi::OsStrExt;
     let mut buffer = vec![0u8; 1024];
     loop {
+        // SAFETY: passwd holds numbers and pointers, for which all zero bytes are a valid value.
         let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
         let mut found: *mut libc::passwd = std::ptr::null_mut();
         let result = find(&mut entry, &mut buffer, &mut found);
@@ -42,32 +44,96 @@ fn looked_up(
         if result != 0 || found.is_null() {
             return None;
         }
+        // SAFETY: the entry was filled by the call above, and its strings point into buffer, which still lives.
+        let name = unsafe { text_at(entry.pw_name) };
+        // SAFETY: the entry was filled by the call above, and its strings point into buffer, which still lives.
+        let home = unsafe { text_at(entry.pw_dir) };
+        // SAFETY: the entry was filled by the call above, and its strings point into buffer, which still lives.
+        let shell = unsafe { text_at(entry.pw_shell) };
         return Some(Entry {
-            name: CString::new(text_at(entry.pw_name)).ok()?,
+            name: CString::new(name).ok()?,
             uid: entry.pw_uid,
             gid: entry.pw_gid,
-            home: std::path::PathBuf::from(std::ffi::OsStr::from_bytes(text_at(entry.pw_dir))),
-            shell: String::from_utf8_lossy(text_at(entry.pw_shell)).into_owned(),
+            home: std::path::PathBuf::from(std::ffi::OsStr::from_bytes(home)),
+            shell: String::from_utf8_lossy(shell).into_owned(),
         });
     }
 }
 
+fn group_looked_up(
+    find: impl Fn(&mut libc::group, &mut [u8], &mut *mut libc::group) -> libc::c_int,
+) -> std::io::Result<Option<(String, u32)>> {
+    let mut buffer = vec![0u8; 4096];
+    loop {
+        // SAFETY: group holds numbers and pointers, for which all zero bytes are a valid value.
+        let mut group: libc::group = unsafe { std::mem::zeroed() };
+        let mut found: *mut libc::group = std::ptr::null_mut();
+        let result = find(&mut group, &mut buffer, &mut found);
+        if result == libc::ERANGE && buffer.len() < (1 << 24) {
+            buffer.resize(buffer.len() * 4, 0);
+            continue;
+        }
+        if result != 0 {
+            return Err(std::io::Error::from_raw_os_error(result));
+        }
+        if found.is_null() {
+            return Ok(None);
+        }
+        // SAFETY: the group was filled by the call above, and its name points into buffer, which still lives.
+        let name = String::from_utf8_lossy(unsafe { text_at(group.gr_name) }).into_owned();
+        return Ok(Some((name, group.gr_gid)));
+    }
+}
+
+pub(crate) fn group_named(name: &str) -> std::io::Result<Option<u32>> {
+    let Ok(name) = CString::new(name) else {
+        return Ok(None);
+    };
+    group_looked_up(|group, buffer, found| {
+        // SAFETY: name is a NUL-terminated CString, group and found are valid for writing, and buffer is a writable buffer of buffer.len() bytes.
+        unsafe {
+            libc::getgrnam_r(
+                name.as_ptr(),
+                group,
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                found,
+            )
+        }
+    })
+    .map(|group| group.map(|(_, gid)| gid))
+}
+
+pub(crate) fn group_name(gid: u32) -> Option<String> {
+    group_looked_up(|group, buffer, found| {
+        // SAFETY: group and found are valid for writing, and buffer is a writable buffer of buffer.len() bytes.
+        unsafe { libc::getgrgid_r(gid, group, buffer.as_mut_ptr().cast(), buffer.len(), found) }
+    })
+    .ok()
+    .flatten()
+    .map(|(name, _)| name)
+}
+
 pub(crate) fn by_uid(uid: u32) -> Option<Entry> {
-    looked_up(|entry, buffer, found| unsafe {
-        libc::getpwuid_r(uid, entry, buffer.as_mut_ptr().cast(), buffer.len(), found)
+    looked_up(|entry, buffer, found| {
+        // SAFETY: entry and found are valid for writing, and buffer is a writable buffer of buffer.len() bytes.
+        unsafe { libc::getpwuid_r(uid, entry, buffer.as_mut_ptr().cast(), buffer.len(), found) }
     })
 }
 
 pub(crate) fn by_name(name: &str) -> Option<Entry> {
     let name = CString::new(name).ok()?;
-    looked_up(|entry, buffer, found| unsafe {
-        libc::getpwnam_r(
-            name.as_ptr(),
-            entry,
-            buffer.as_mut_ptr().cast(),
-            buffer.len(),
-            found,
-        )
+    looked_up(|entry, buffer, found| {
+        // SAFETY: name is a NUL-terminated CString, entry and found are valid for writing, and buffer is a writable buffer of buffer.len() bytes.
+        unsafe {
+            libc::getpwnam_r(
+                name.as_ptr(),
+                entry,
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                found,
+            )
+        }
     })
 }
 
@@ -75,6 +141,7 @@ pub(crate) fn groups_of(entry: &Entry) -> Vec<u32> {
     let mut groups = vec![0 as libc::gid_t; 64];
     loop {
         let mut count = libc::c_int::try_from(groups.len()).unwrap_or(libc::c_int::MAX);
+        // SAFETY: the name is a NUL-terminated CString, and groups has room for count ids.
         let result = unsafe {
             libc::getgrouplist(
                 entry.name.as_ptr(),
@@ -107,11 +174,11 @@ pub fn in_group(uid: u32, group: &str) -> bool {
 }
 
 pub fn group_id(name: &str) -> Option<u32> {
-    crate::service::access::named_group(name).ok().flatten()
+    group_named(name).ok().flatten()
 }
 
 pub fn role(uid: u32) -> Role {
-    let own = unsafe { libc::geteuid() };
+    let own = job_sys::ids::euid();
     if uid == 0 || uid == own || !crate::broker::active() {
         return Role::System;
     }
@@ -156,22 +223,25 @@ pub fn people() -> Vec<String> {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut found = Vec::new();
+    // SAFETY: setpwent takes nothing; ENUMERATION keeps other threads of job out of the enumeration.
     unsafe { libc::setpwent() };
     loop {
+        // SAFETY: setpwent ran above, and ENUMERATION is held.
         let entry = unsafe { libc::getpwent() };
         if entry.is_null() {
             break;
         }
-        let (name, shell) = unsafe {
-            (
-                String::from_utf8_lossy(text_at((*entry).pw_name)).into_owned(),
-                String::from_utf8_lossy(text_at((*entry).pw_shell)).into_owned(),
-            )
-        };
+        // SAFETY: getpwent returned a pointer to its own entry, not null, valid until the next call, which comes after it is read here.
+        let entry = unsafe { &*entry };
+        // SAFETY: the name is a NUL-terminated string inside the entry, copied before the next call.
+        let name = String::from_utf8_lossy(unsafe { text_at(entry.pw_name) }).into_owned();
+        // SAFETY: the shell is a NUL-terminated string inside the entry, copied before the next call.
+        let shell = String::from_utf8_lossy(unsafe { text_at(entry.pw_shell) }).into_owned();
         if !name.is_empty() && may_be_named(&shell) && !found.contains(&name) {
             found.push(name);
         }
     }
+    // SAFETY: endpwent takes nothing, and ENUMERATION is still held.
     unsafe { libc::endpwent() };
     found.sort();
     found
@@ -321,26 +391,12 @@ mod tests {
     }
 
     fn own_primary_group() -> Option<String> {
-        let entry = by_uid(unsafe { libc::geteuid() })?;
-        let mut buffer = vec![0u8; 1 << 16];
-        let mut group: libc::group = unsafe { std::mem::zeroed() };
-        let mut found: *mut libc::group = std::ptr::null_mut();
-        let result = unsafe {
-            libc::getgrgid_r(
-                entry.gid,
-                &mut group,
-                buffer.as_mut_ptr().cast(),
-                buffer.len(),
-                &mut found,
-            )
-        };
-        (result == 0 && !found.is_null())
-            .then(|| String::from_utf8_lossy(text_at(group.gr_name)).into_owned())
+        group_name(by_uid(job_sys::ids::euid())?.gid)
     }
 
     #[test]
     fn group_membership_comes_from_the_name_service() {
-        let own = unsafe { libc::geteuid() };
+        let own = job_sys::ids::euid();
         let primary = own_primary_group().unwrap_or_default();
         assert!(in_group(own, &primary), "{primary}");
         assert!(!in_group(own, "no-such-group-of-job"));
@@ -349,34 +405,22 @@ mod tests {
 
     #[test]
     fn every_group_the_process_holds_counts_by_name() {
-        let own = unsafe { libc::geteuid() };
+        let own = job_sys::ids::euid();
         let mut held = vec![0 as libc::gid_t; 256];
+        // SAFETY: held has room for 256 ids.
         let count = unsafe { libc::getgroups(256, held.as_mut_ptr()) };
         held.truncate(usize::try_from(count).unwrap_or(0));
         for gid in held {
-            let mut buffer = vec![0u8; 1 << 16];
-            let mut group: libc::group = unsafe { std::mem::zeroed() };
-            let mut found: *mut libc::group = std::ptr::null_mut();
-            let result = unsafe {
-                libc::getgrgid_r(
-                    gid,
-                    &mut group,
-                    buffer.as_mut_ptr().cast(),
-                    buffer.len(),
-                    &mut found,
-                )
-            };
-            if result != 0 || found.is_null() {
+            let Some(name) = group_name(gid) else {
                 continue;
-            }
-            let name = String::from_utf8_lossy(text_at(group.gr_name)).into_owned();
+            };
             assert!(in_group(own, &name), "{name} ({gid})");
         }
     }
 
     #[test]
     fn an_account_names_its_uid_home_and_shell() {
-        let own = unsafe { libc::geteuid() };
+        let own = job_sys::ids::euid();
         let name = name_of(own).unwrap_or_default();
         assert!(account(&name).is_some_and(|found| found.uid == own));
         assert!(account("root").is_some_and(|found| found.uid == 0));
@@ -411,8 +455,8 @@ mod tests {
     #[test]
     fn a_runtime_directory_is_made_private_and_a_foreign_one_is_refused() {
         let base = std::env::temp_dir().join(format!("job-runtime-{}", std::process::id()));
-        let uid = unsafe { libc::geteuid() };
-        let gid = unsafe { libc::getegid() };
+        let uid = job_sys::ids::euid();
+        let gid = job_sys::ids::egid();
         let made = made_runtime_dir(&base, uid, gid).unwrap();
         assert!(made_runtime_dir(&base, uid, gid).is_ok());
         std::fs::set_permissions(&made, std::os::unix::fs::PermissionsExt::from_mode(0o755))

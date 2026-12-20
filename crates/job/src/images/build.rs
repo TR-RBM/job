@@ -74,9 +74,10 @@ fn in_namespace(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
+    // SAFETY: enter makes system calls only, which allocate nothing and take no lock.
     unsafe {
         std::os::unix::process::CommandExt::pre_exec(&mut command, move || {
-            super::run::enter_namespace(namespace)
+            crate::isolation::subordinate::enter(namespace)
         });
     }
     let output = command
@@ -148,15 +149,15 @@ pub fn removed(work: &Path) {
         return;
     };
     let namespace = holder.namespace();
+    // SAFETY: glibc keeps its allocator usable in a forked child, and remove_dir_all takes no lock of its own that another thread could hold at the fork.
     let pid = unsafe { libc::fork() };
     if pid == 0 {
-        let gone =
-            super::run::enter_namespace(namespace).is_ok() && std::fs::remove_dir_all(work).is_ok();
-        unsafe { libc::_exit(i32::from(!gone)) };
+        let gone = crate::isolation::subordinate::enter(namespace).is_ok()
+            && std::fs::remove_dir_all(work).is_ok();
+        job_sys::process::exit_now(i32::from(!gone));
     }
     if pid > 0 {
-        let mut status = 0;
-        unsafe { libc::waitpid(pid, &mut status, 0) };
+        let _ = job_sys::process::wait(pid, 0);
     }
 }
 

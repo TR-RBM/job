@@ -24,10 +24,9 @@ pub fn open(state: &Path) -> io::Result<fs::File> {
 
 fn flock(file: &fs::File, operation: libc::c_int) -> io::Result<bool> {
     loop {
-        if unsafe { libc::flock(file.as_raw_fd(), operation) } == 0 {
+        let Err(error) = job_sys::fs::lock(file.as_raw_fd(), operation) else {
             return Ok(true);
-        }
-        let error = io::Error::last_os_error();
+        };
         match error.raw_os_error() {
             Some(libc::EINTR) => continue,
             Some(libc::EWOULDBLOCK) => return Ok(false),

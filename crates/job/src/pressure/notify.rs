@@ -46,6 +46,7 @@ impl Key {
             )));
         }
         let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+        // SAFETY: stat is room for one statfs, which the call fills.
         if unsafe { libc::fstatfs(directory.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
             return Err(io::Error::last_os_error());
         }
@@ -54,6 +55,7 @@ impl Key {
         } else {
             libc::PROC_SUPER_MAGIC
         };
+        // SAFETY: fstatfs returned 0, so it filled stat.
         if i128::from(unsafe { stat.assume_init() }.f_type) != i128::from(expected) {
             return Err(io::Error::other(message(
                 "invalid pressure monitor filesystem",
@@ -113,22 +115,23 @@ pub fn wait(sources: Vec<Source>, timeout: Duration) -> Vec<Notice> {
             revents: 0,
         })
         .collect();
-    let ready = unsafe {
-        libc::poll(
-            polls.as_mut_ptr(),
-            polls.len() as libc::nfds_t,
-            timeout.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32,
-        )
-    };
-    if ready < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+    let polled = job_sys::process::poll(
+        &mut polls,
+        timeout.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32,
+    );
+    if polled
+        .as_ref()
+        .is_err_and(|error| error.kind() == io::ErrorKind::Interrupted)
+    {
         return Vec::new();
     }
+    let broken = polled.is_err();
     sources
         .into_iter()
         .zip(polls)
         .filter_map(|(source, poll)| {
             let failed =
-                ready < 0 || poll.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0;
+                broken || poll.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0;
             (failed || poll.revents & libc::POLLPRI != 0).then_some(Notice { source, failed })
         })
         .collect()

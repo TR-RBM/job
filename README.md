@@ -118,7 +118,7 @@ On a fresh installation the first `job` command starts the service when none run
 
 ## Install
 
-Every [release](https://github.com/TR-RBM/job/releases/latest) has packages for Debian and Ubuntu, Fedora, Arch Linux and an archive for any Linux on x86-64 and ARM64. From source, with Rust 1.98 or later:
+Every [release](https://github.com/TR-RBM/job/releases/latest) has packages for Debian and Ubuntu, Fedora, Arch Linux and an archive for any Linux on x86-64 and ARM64. From source, with Rust 1.100 or later:
 
 ```sh
 make build

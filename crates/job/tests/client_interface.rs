@@ -1,3 +1,8 @@
+#![expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "a test or a benchmark ends at the first result it does not expect"
+)]
 use std::io::{BufRead, BufReader, Read, Write};
 mod records;
 
@@ -260,13 +265,13 @@ fn client_interface_greeting_names_version_capabilities_peer_and_limits() {
     assert_eq!(hello["backend"], "watch");
     assert_eq!(hello["enforcement"], "monitoring_only");
     assert_eq!(hello["service"]["mode"], "user");
-    assert_eq!(hello["service"]["uid"], unsafe { libc::geteuid() });
+    assert_eq!(hello["service"]["uid"], job_sys::ids::euid());
     assert_eq!(hello["service"]["socket_group"], Value::Null);
     assert!(hello["service"]["socket_rule"].as_str().is_some());
     assert_eq!(
         hello["peer"],
         json!({
-            "uid": unsafe { libc::geteuid() },
+            "uid": job_sys::ids::euid(),
             "pid": std::process::id(),
             "via": "owner",
             "may": {"read": true, "change": true, "events": false, "audit": false},
@@ -790,7 +795,7 @@ fn client_interface_command_submits_and_cancels_as_the_job_command_does() {
     assert_eq!(job["spec"]["cwd"], daemon.work());
     assert_eq!(job["spec"]["session"], "ci");
     assert_eq!(job["spec"]["declared"]["labels"], json!({"branch": "main"}));
-    assert_eq!(job["actor_uid"], unsafe { libc::geteuid() });
+    assert_eq!(job["actor_uid"], job_sys::ids::euid());
     assert_eq!(job["actor_pid"], std::process::id());
     let saved: Value = records::env(&daemon.state, id);
     assert_eq!(saved, json!({"vars": [["ONLY", "this one"]]}));

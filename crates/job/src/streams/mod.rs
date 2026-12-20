@@ -132,8 +132,8 @@ impl Record {
             return Err(invalid());
         }
         Ok(Self {
-            sequence: u64::from_le_bytes(header[8..16].try_into().unwrap()),
-            at_ms: u64::from_le_bytes(header[16..24].try_into().unwrap()),
+            sequence: u64::from_le_bytes(field(header, 8)?),
+            at_ms: u64::from_le_bytes(field(header, 16)?),
             source,
             bytes,
             gap_stream: None,
@@ -141,7 +141,7 @@ impl Record {
     }
 
     pub fn length(header: &[u8; HEADER]) -> io::Result<usize> {
-        let length = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
+        let length = u32::from_le_bytes(field(header, 4)?) as usize;
         if header[..4] != *b"JOL1" || length == 0 || length > CHUNK {
             return Err(invalid());
         }
@@ -160,8 +160,8 @@ impl Record {
 
     pub fn gap_counts(&self) -> (u64, u64) {
         (
-            u64::from_le_bytes(self.bytes[..8].try_into().unwrap()),
-            u64::from_le_bytes(self.bytes[8..].try_into().unwrap()),
+            field(&self.bytes, 0).map_or(0, u64::from_le_bytes),
+            field(&self.bytes, 8).map_or(0, u64::from_le_bytes),
         )
     }
 }
@@ -256,7 +256,7 @@ impl Metadata {
             return Err(invalid());
         }
         let first = &self.segments[0];
-        let last = self.segments.last().unwrap();
+        let last = self.segments.last().ok_or_else(invalid)?;
         let records = self
             .segments
             .iter()
@@ -286,6 +286,13 @@ impl Metadata {
         }
         Ok(())
     }
+}
+
+fn field<const N: usize>(bytes: &[u8], at: usize) -> io::Result<[u8; N]> {
+    bytes
+        .get(at..at.saturating_add(N))
+        .and_then(|field| <[u8; N]>::try_from(field).ok())
+        .ok_or_else(invalid)
 }
 
 pub fn invalid() -> io::Error {
@@ -497,7 +504,7 @@ impl Writer {
         for bytes in bytes.chunks(CHUNK) {
             let at_ms = self.stamp(timestamp);
             let length = (HEADER + bytes.len()) as u64;
-            if self.meta.segments.last().unwrap().bytes + length > SEGMENT_BYTES {
+            if self.meta.segments.last().ok_or_else(invalid)?.bytes + length > SEGMENT_BYTES {
                 self.flush()?;
                 self.rotate()?;
             }
@@ -508,11 +515,11 @@ impl Writer {
                 source,
                 bytes,
             )?;
-            let last = self.meta.segments.last_mut().unwrap();
+            let last = self.meta.segments.last_mut().ok_or_else(invalid)?;
             last.bytes += length;
             last.records += 1;
             self.tally.written[index] += bytes.len() as u64;
-            self.tally.segments.last_mut().unwrap()[index] += bytes.len() as u64;
+            self.tally.segments.last_mut().ok_or_else(invalid)?[index] += bytes.len() as u64;
             self.meta.next_sequence = self.meta.next_sequence.checked_add(1).ok_or_else(invalid)?;
         }
         self.flush()
@@ -523,7 +530,7 @@ impl Writer {
             .meta
             .segments
             .last()
-            .unwrap()
+            .ok_or_else(invalid)?
             .number
             .checked_add(1)
             .ok_or_else(invalid)?;
@@ -559,9 +566,7 @@ impl Writer {
     fn settle(&self) -> io::Result<()> {
         if self.meta.segments.len() > SYNC_EACH {
             let directory = File::open(&self.root)?;
-            if unsafe { libc::syncfs(std::os::fd::AsRawFd::as_raw_fd(&directory)) } < 0 {
-                return Err(io::Error::last_os_error());
-            }
+            job_sys::fs::sync_filesystem(std::os::fd::AsRawFd::as_raw_fd(&directory))?;
             return Ok(());
         }
         for segment in &self.meta.segments {

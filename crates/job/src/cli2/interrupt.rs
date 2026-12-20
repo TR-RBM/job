@@ -47,8 +47,10 @@ pub fn install(policy: Policy, session: &str) -> Result<(), String> {
         return Ok(());
     }
     for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        // SAFETY: sigaction is integers, a signal set and a handler address, for which all zero bytes are a valid value.
         let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
         action.sa_sigaction = caught as *const () as usize;
+        // SAFETY: action lives until the call returns, and caught only stores into atomics, which is safe in a signal handler.
         if unsafe { libc::sigaction(signal, &action, std::ptr::null_mut()) } < 0 {
             return Err(std::io::Error::last_os_error().to_string());
         }

@@ -204,8 +204,7 @@ fn restart_preserves_same_boot_credit_and_reboot_preserves_only_confirmed_credit
     let jobs = BTreeMap::from([(1, job(1, None, 1000))]);
     ledger.advance(&graph, &jobs, "boot", 0).unwrap();
     ledger.advance(&graph, &jobs, "boot", 100).unwrap();
-    let mut restored: Ledger =
-        serde_json::from_slice(&serde_json::to_vec(&ledger).unwrap()).unwrap();
+    let mut restored: Ledger = serde_json::from_slice(&crate::json::bytes(&ledger)).unwrap();
     restored.advance(&graph, &jobs, "boot", 200).unwrap();
     assert_eq!(restored.credit(&jobs[&1]), 200);
     restored.advance(&graph, &jobs, "next-boot", 1000).unwrap();

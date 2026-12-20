@@ -12,11 +12,11 @@ pub struct NoNetwork {
 
 impl NoNetwork {
     pub fn prepare() -> NoNetwork {
-        let uid = unsafe { libc::getuid() };
-        let gid = unsafe { libc::getgid() };
+        let uid = job_sys::ids::uid();
+        let gid = job_sys::ids::gid();
         let path = |name: &str| CString::new(format!("/proc/self/{name}")).unwrap_or_default();
         NoNetwork {
-            user_namespace: unsafe { libc::geteuid() } != 0,
+            user_namespace: job_sys::ids::euid() != 0,
             uid_map: format!("{uid} {uid} 1").into_bytes(),
             gid_map: format!("{gid} {gid} 1").into_bytes(),
             setgroups: path("setgroups"),
@@ -31,54 +31,46 @@ impl NoNetwork {
 
     pub fn enter(&self) -> io::Result<()> {
         if !self.user_namespace {
+            // SAFETY: unshare takes flags only and touches no memory.
             if unsafe { libc::unshare(libc::CLONE_NEWNET) } != 0 {
                 return Err(io::Error::last_os_error());
             }
             return loopback_up();
         }
+        // SAFETY: unshare takes flags only and touches no memory.
         if unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNET) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        write_file(&self.setgroups, b"deny")?;
-        write_file(&self.uid_path, &self.uid_map)?;
-        write_file(&self.gid_path, &self.gid_map)?;
+        job_sys::fs::write(&self.setgroups, b"deny")?;
+        job_sys::fs::write(&self.uid_path, &self.uid_map)?;
+        job_sys::fs::write(&self.gid_path, &self.gid_map)?;
         loopback_up()
     }
 }
 
-fn write_file(path: &CString, bytes: &[u8]) -> io::Result<()> {
-    let fd = unsafe { libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let written = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
-    let error = io::Error::last_os_error();
-    unsafe { libc::close(fd) };
-    if written == bytes.len() as isize {
-        Ok(())
-    } else {
-        Err(error)
-    }
-}
-
 fn loopback_up() -> io::Result<()> {
+    // SAFETY: socket takes numbers only.
     let socket = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
     if socket < 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: ifreq holds a name and a union of numbers, for which all zero bytes are a valid value.
     let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
     for (slot, byte) in request.ifr_name.iter_mut().zip(b"lo\0") {
         *slot = *byte as libc::c_char;
     }
-    let result = unsafe {
-        if libc::ioctl(socket, libc::SIOCGIFFLAGS as _, &mut request) != 0 {
-            -1
-        } else {
-            request.ifr_ifru.ifru_flags |= libc::IFF_UP as libc::c_short;
-            libc::ioctl(socket, libc::SIOCSIFFLAGS as _, &request)
-        }
+    // SAFETY: request is an ifreq with a NUL-terminated name, which SIOCGIFFLAGS fills.
+    let result = if unsafe { libc::ioctl(socket, libc::SIOCGIFFLAGS as _, &mut request) } != 0 {
+        -1
+    } else {
+        // SAFETY: SIOCGIFFLAGS filled the flags member of the union.
+        let flags = unsafe { request.ifr_ifru.ifru_flags };
+        request.ifr_ifru.ifru_flags = flags | libc::IFF_UP as libc::c_short;
+        // SAFETY: request is the ifreq read above with the flags set, and the call only reads it.
+        unsafe { libc::ioctl(socket, libc::SIOCSIFFLAGS as _, &request) }
     };
     let error = io::Error::last_os_error();
+    // SAFETY: socket was opened above, is owned here, and is not used after this.
     unsafe { libc::close(socket) };
     if result == 0 { Ok(()) } else { Err(error) }
 }
@@ -98,8 +90,8 @@ pub struct LinkedNetwork {
 
 impl LinkedNetwork {
     pub fn prepare(holder: i32, resolver: &std::path::Path) -> io::Result<LinkedNetwork> {
-        let uid = unsafe { libc::getuid() };
-        let gid = unsafe { libc::getgid() };
+        let uid = job_sys::ids::uid();
+        let gid = job_sys::ids::gid();
         let text = |t: &str| CString::new(t).map_err(io::Error::other);
         Ok(LinkedNetwork {
             user: std::fs::File::open(format!("/proc/{holder}/ns/user"))?,
@@ -125,9 +117,13 @@ impl LinkedNetwork {
                 Err(io::Error::last_os_error())
             }
         };
+        // SAFETY: setns takes numbers only, and the namespace file is open.
         check(unsafe { libc::setns(self.user.as_raw_fd(), libc::CLONE_NEWUSER) })?;
+        // SAFETY: setns takes numbers only, and the namespace file is open.
         check(unsafe { libc::setns(self.net.as_raw_fd(), libc::CLONE_NEWNET) })?;
+        // SAFETY: unshare takes flags only and touches no memory.
         check(unsafe { libc::unshare(libc::CLONE_NEWNS) })?;
+        // SAFETY: root is a NUL-terminated CString that lives until the call returns, and the other pointers are null.
         check(unsafe {
             libc::mount(
                 std::ptr::null(),
@@ -137,6 +133,7 @@ impl LinkedNetwork {
                 std::ptr::null(),
             )
         })?;
+        // SAFETY: resolver and target are NUL-terminated CStrings that live until the call returns, and the other pointers are null.
         check(unsafe {
             libc::mount(
                 self.resolver.as_ptr(),
@@ -146,10 +143,11 @@ impl LinkedNetwork {
                 std::ptr::null(),
             )
         })?;
+        // SAFETY: unshare takes flags only and touches no memory.
         check(unsafe { libc::unshare(libc::CLONE_NEWUSER) })?;
-        write_file(&self.setgroups, b"deny")?;
-        write_file(&self.uid_path, &self.uid_map)?;
-        write_file(&self.gid_path, &self.gid_map)
+        job_sys::fs::write(&self.setgroups, b"deny")?;
+        job_sys::fs::write(&self.uid_path, &self.uid_map)?;
+        job_sys::fs::write(&self.gid_path, &self.gid_map)
     }
 }
 
@@ -160,9 +158,6 @@ mod tests {
     #[test]
     fn only_an_unprivileged_supervisor_maps_itself_into_a_user_namespace() {
         let isolation = NoNetwork::prepare();
-        assert_eq!(
-            isolation.enters_user_namespace(),
-            unsafe { libc::geteuid() } != 0
-        );
+        assert_eq!(isolation.enters_user_namespace(), job_sys::ids::euid() != 0);
     }
 }

@@ -452,7 +452,7 @@ mod tests {
             }
         );
         assert_eq!(
-            serde_json::to_value(&old).unwrap(),
+            crate::json::value(&old),
             serde_json::json!({"Undo": {"id": 3}})
         );
     }

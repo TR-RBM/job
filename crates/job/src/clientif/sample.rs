@@ -94,7 +94,7 @@ pub fn watch(shared: &Arc<Shared>, uid: u32, interest: BTreeSet<u64>) -> Option<
 }
 
 pub fn tick() -> u64 {
-    TICK.load(Ordering::SeqCst)
+    TICK.load(Ordering::Acquire)
 }
 
 pub fn board() -> Option<Arc<Board>> {
@@ -147,7 +147,7 @@ fn pass(shared: &Shared, wanted: &BTreeSet<u64>) -> Board {
         })
         .collect();
     Board {
-        tick: TICK.load(Ordering::SeqCst) + 1,
+        tick: TICK.load(Ordering::Acquire) + 1,
         at_ms: now,
         totals: totals::body(&held, ended, None),
         uses: nodes.iter().map(used).collect(),
@@ -186,7 +186,7 @@ fn run(shared: &Shared) {
         *BOARD
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::new(board));
-        TICK.store(tick, Ordering::SeqCst);
+        TICK.store(tick, Ordering::Release);
         std::thread::sleep(INTERVAL.saturating_sub(started.elapsed()));
     }
 }

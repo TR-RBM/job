@@ -3,6 +3,13 @@ const MIB: u64 = 1024 * KIB;
 const GIB: u64 = 1024 * MIB;
 const TIB: u64 = 1024 * GIB;
 
+pub fn rounded(value: f64) -> Option<u64> {
+    let value = value.round();
+    (0.0..18_446_744_073_709_551_616.0)
+        .contains(&value)
+        .then_some(value as u64)
+}
+
 pub fn format_bytes(bytes: u64) -> String {
     let scaled = |unit: u64| bytes as f64 / unit as f64;
     if bytes >= TIB {
@@ -57,7 +64,8 @@ pub fn parse_bytes(text: &str) -> Result<u64, String> {
     if !value.is_finite() || value < 0.0 {
         return Err(format!("`{text}` is not a size such as 512M or 4G"));
     }
-    Ok((value * unit_bytes as f64).round() as u64)
+    rounded(value * unit_bytes as f64)
+        .ok_or_else(|| format!("`{text}` is larger than job can count"))
 }
 
 pub fn parse_deadline_ms(text: &str, now_ms: u64) -> Result<u64, String> {
@@ -135,7 +143,7 @@ pub fn parse_duration_ms(text: &str) -> Result<u64, String> {
     if !value.is_finite() || value < 0.0 {
         return Err(format!("`{text}` is not a duration such as 90s or 10m"));
     }
-    Ok((value * unit_ms).round() as u64)
+    rounded(value * unit_ms).ok_or_else(|| format!("`{text}` is longer than job can count"))
 }
 
 pub fn parse_rate(text: &str) -> Result<u64, String> {
@@ -172,7 +180,7 @@ pub fn parse_rate(text: &str) -> Result<u64, String> {
             "`{text}` is below 8 kbit/s, the least job can shape"
         ));
     }
-    Ok(bits as u64)
+    rounded(bits).ok_or_else(|| format!("`{text}` is faster than job can count"))
 }
 
 pub fn format_rate(bits_per_second: u64) -> String {
@@ -258,5 +266,16 @@ mod tests {
         assert_eq!(format_rate(16_000_000), "16 Mbit/s");
         assert_eq!(format_rate(2_500_000), "2.5 Mbit/s");
         assert_eq!(format_rate(500_000), "500 kbit/s");
+    }
+
+    #[test]
+    fn a_number_job_cannot_count_is_refused_instead_of_cut() {
+        assert!(parse_bytes("100000000000000000000G").is_err());
+        assert!(parse_duration_ms("100000000000000000000h").is_err());
+        assert!(parse_rate("100000000000000000000Gbit").is_err());
+        assert_eq!(
+            parse_duration_ms("5124095576000h"),
+            Ok(18_446_744_073_600_000_000)
+        );
     }
 }

@@ -123,7 +123,7 @@ impl Controls {
     }
 
     pub fn fields(&self) -> BTreeMap<String, serde_json::Value> {
-        serde_json::from_value(serde_json::to_value(self).unwrap()).unwrap()
+        crate::json::fields(self)
     }
 
     pub fn from_settings(settings: &crate::model::Settings) -> Self {
@@ -230,8 +230,7 @@ pub fn resolve(
             );
         }
     }
-    declared.resources = serde_json::from_value(serde_json::to_value(fields).unwrap())
-        .map_err(|error| error.to_string())?;
+    declared.resources = crate::json::from_fields(fields)?;
     declared.resources.validate()?;
     Ok(sources)
 }
@@ -264,7 +263,8 @@ pub fn for_remote(declared: &Declared, sources: &BTreeMap<String, Origin>) -> De
             fields.insert(field.clone(), serde_json::Value::Null);
         }
     }
-    declared.resources = serde_json::from_value(serde_json::to_value(fields).unwrap()).unwrap();
+    declared.resources = crate::json::from_fields(fields)
+        .expect("fields taken from Resources, with optional ones set to null, are Resources again");
     declared
 }
 

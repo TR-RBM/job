@@ -317,7 +317,8 @@ impl Accounting {
         child: u64,
         provisional: &BTreeMap<(u64, u64), u128>,
     ) -> Result<Branch, String> {
-        let resource = mode(graph, scope).unwrap();
+        let resource = mode(graph, scope)
+            .ok_or_else(|| message("a Group in the fair-share path has no fair-share mode"))?;
         let stored = self.scopes.get(&scope_key(scope, resource));
         let mut branch = stored
             .and_then(|s| s.branches.get(&child))

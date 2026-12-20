@@ -117,7 +117,7 @@ pub struct Controls {
 }
 impl Controls {
     pub fn fields(&self) -> BTreeMap<String, Value> {
-        serde_json::from_value(serde_json::to_value(self).unwrap()).unwrap()
+        crate::json::fields(self)
     }
     pub fn kinds(&self) -> impl Iterator<Item = &str> {
         self.namespaces.iter().flat_map(Namespaces::kinds)
@@ -208,8 +208,7 @@ pub fn resolve(
             );
         }
     }
-    declared.isolation =
-        serde_json::from_value(serde_json::to_value(fields).unwrap()).map_err(|e| e.to_string())?;
+    declared.isolation = crate::json::from_fields(fields)?;
     declared.isolation.validate()?;
     Ok(sources)
 }
@@ -224,10 +223,10 @@ pub fn parse_option(option: &str, value: &str) -> Option<Result<(String, Value),
     };
     Some((|| {
         let value = match key {
-            "namespaces" => serde_json::to_value(Namespaces::try_from(value.to_owned())?).unwrap(),
+            "namespaces" => crate::json::value(&Namespaces::try_from(value.to_owned())?),
             "root" => match value {
-                "read-only" => serde_json::to_value(Root::ReadOnly).unwrap(),
-                "inherit" => serde_json::to_value(Root::Inherit).unwrap(),
+                "read-only" => crate::json::value(&Root::ReadOnly),
+                "inherit" => crate::json::value(&Root::Inherit),
                 _ => return Err(message("--root requires read-only or inherit")),
             },
             "private_tmp" => match value {
@@ -235,7 +234,7 @@ pub fn parse_option(option: &str, value: &str) -> Option<Result<(String, Value),
                 "inherit" => Value::Bool(false),
                 _ => return Err(message("--private-tmp requires yes or inherit")),
             },
-            _ => serde_json::to_value(Writable::try_from(value.to_owned())?).unwrap(),
+            _ => crate::json::value(&Writable::try_from(value.to_owned())?),
         };
         Ok((key.to_owned(), value))
     })())
@@ -247,8 +246,7 @@ pub fn insert(controls: &mut Controls, key: String, value: Value) -> Result<(), 
         return Err(message("duplicate isolation control"));
     }
     fields.insert(key, value);
-    *controls =
-        serde_json::from_value(serde_json::to_value(fields).unwrap()).map_err(|e| e.to_string())?;
+    *controls = crate::json::from_fields(fields)?;
     Ok(())
 }
 

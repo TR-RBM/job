@@ -84,7 +84,7 @@ fn points() -> &'static [Point] {
 fn armed(name: &str) -> bool {
     points().iter().any(|point| {
         point.name == name && {
-            let count = point.seen.fetch_add(1, Ordering::SeqCst) + 1;
+            let count = point.seen.fetch_add(1, Ordering::Relaxed) + 1;
             point.hit.is_none_or(|hit| hit == count)
         }
     })
@@ -135,10 +135,10 @@ pub fn hit(name: &str) -> bool {
 
 pub fn failpoint(name: &str) {
     if armed(name) {
-        unsafe {
-            libc::kill(libc::getpid(), libc::SIGKILL);
-            libc::_exit(137);
+        if let Ok(pid) = libc::pid_t::try_from(std::process::id()) {
+            let _ = job_sys::process::kill(pid, libc::SIGKILL);
         }
+        job_sys::process::exit_now(137);
     }
 }
 
@@ -153,6 +153,10 @@ pub fn fails(name: &str) -> io::Result<()> {
     }
 }
 
+#[expect(
+    clippy::panic,
+    reason = "a failpoint armed by a test makes the service panic at this place"
+)]
 pub fn panics(name: &str) {
     if armed(name) {
         panic!(

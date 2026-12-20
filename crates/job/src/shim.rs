@@ -19,7 +19,9 @@ pub fn now_ms() -> u64 {
 }
 
 fn children_usage() -> Usage {
+    // SAFETY: rusage holds only numbers, for which all zero bytes are a valid value.
     let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    // SAFETY: usage is a rusage the call fills.
     unsafe { libc::getrusage(libc::RUSAGE_CHILDREN, &mut usage) };
     let ms = |t: libc::timeval| t.tv_sec as u64 * 1000 + t.tv_usec as u64 / 1000;
     Usage {
@@ -33,7 +35,7 @@ fn session_runtime(job: &crate::model::Job) -> Result<(), String> {
     let Some(identity) = job.spec.declared.identity.as_deref() else {
         return Ok(());
     };
-    if !job.spec.declared.labels.contains_key("session") || unsafe { libc::geteuid() } != 0 {
+    if !job.spec.declared.labels.contains_key("session") || job_sys::ids::euid() != 0 {
         return Ok(());
     }
     write_as_self();
@@ -60,45 +62,63 @@ impl Console {
 
     fn take(&self) -> std::io::Result<()> {
         let fail = || Err(std::io::Error::last_os_error());
-        unsafe {
-            libc::signal(libc::SIGHUP, libc::SIG_IGN);
-            let first = libc::open(
+        // SAFETY: SIG_IGN installs no handler of this program.
+        unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
+        // SAFETY: path is a NUL-terminated CString that lives until the call returns.
+        let first = unsafe {
+            libc::open(
                 self.path.as_ptr(),
                 libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
-            );
-            if first < 0 || libc::ioctl(first, libc::TIOCSCTTY, 1) != 0 {
-                return fail();
-            }
-            libc::vhangup();
-            libc::close(first);
-            let fd = libc::open(self.path.as_ptr(), libc::O_RDWR | libc::O_NOCTTY);
-            if fd < 0 || libc::ioctl(fd, libc::TIOCSCTTY, 1) != 0 {
-                return fail();
-            }
-            if libc::fchown(fd, self.owner, self.group) != 0 || libc::fchmod(fd, 0o620) != 0 {
-                return fail();
-            }
-            for target in 0..3 {
-                if libc::dup2(fd, target) < 0 {
-                    return fail();
-                }
-            }
-            if fd > 2 {
-                libc::close(fd);
-            }
-            libc::signal(libc::SIGHUP, libc::SIG_DFL);
+            )
+        };
+        // SAFETY: TIOCSCTTY takes a number, and first is the terminal opened above.
+        if first < 0 || unsafe { libc::ioctl(first, libc::TIOCSCTTY, 1) } != 0 {
+            return fail();
         }
+        // SAFETY: vhangup takes nothing and touches no memory of this process.
+        unsafe { libc::vhangup() };
+        // SAFETY: first was opened above, is owned here, and is not used after this.
+        unsafe { libc::close(first) };
+        // SAFETY: path is a NUL-terminated CString that lives until the call returns.
+        let fd = unsafe { libc::open(self.path.as_ptr(), libc::O_RDWR | libc::O_NOCTTY) };
+        // SAFETY: TIOCSCTTY takes a number, and fd is the terminal opened above.
+        if fd < 0 || unsafe { libc::ioctl(fd, libc::TIOCSCTTY, 1) } != 0 {
+            return fail();
+        }
+        // SAFETY: fchown takes numbers only, and fd is the terminal opened above.
+        if unsafe { libc::fchown(fd, self.owner, self.group) } != 0 {
+            return fail();
+        }
+        // SAFETY: fchmod takes numbers only, and fd is the terminal opened above.
+        if unsafe { libc::fchmod(fd, 0o620) } != 0 {
+            return fail();
+        }
+        for target in 0..3 {
+            // SAFETY: the child hands its standard descriptors over to the terminal.
+            if unsafe { libc::dup2(fd, target) } < 0 {
+                return fail();
+            }
+        }
+        if fd > 2 {
+            // SAFETY: fd was opened above, is owned here, and is not used after this.
+            unsafe { libc::close(fd) };
+        }
+        // SAFETY: SIG_DFL installs no handler of this program.
+        unsafe { libc::signal(libc::SIGHUP, libc::SIG_DFL) };
         Ok(())
     }
 }
 
 fn enter_cgroup(procs_file: &CString) -> std::io::Result<()> {
+    // SAFETY: procs_file is a NUL-terminated CString that lives until the call returns.
     let fd = unsafe { libc::open(procs_file.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC) };
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
     }
+    // SAFETY: the byte string is one byte long and static.
     let written = unsafe { libc::write(fd, b"0".as_ptr().cast(), 1) };
     let error = std::io::Error::last_os_error();
+    // SAFETY: fd was opened above, is owned here, and is not used after this.
     unsafe { libc::close(fd) };
     if written == 1 { Ok(()) } else { Err(error) }
 }
@@ -107,13 +127,10 @@ fn reap_children(kept: &[i32]) {
     let own = std::process::id() as i32;
     let deadline = Instant::now() + EMPTY_WAIT;
     loop {
-        let mut status = 0;
-        let pid = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
-        if pid > 0 {
-            continue;
-        }
-        if pid < 0 {
-            break;
+        match job_sys::process::wait(-1, libc::WNOHANG) {
+            Ok((0, _)) => {}
+            Ok(_) => continue,
+            Err(_) => break,
         }
         let others = procs::all()
             .iter()
@@ -164,8 +181,7 @@ pub fn reap_orphans(cgroup: &Path, kept: &[i32]) -> usize {
         if kept.contains(&pid) || !in_cgroup(pid, cgroup) {
             continue;
         }
-        let mut status = 0;
-        if unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) } == pid {
+        if job_sys::process::wait(pid, libc::WNOHANG).is_ok_and(|(found, _)| found == pid) {
             reaped += 1;
         }
     }
@@ -551,6 +567,7 @@ fn place_windows(
 static OWNER: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
 
 pub fn write_as_owner(supervisor_uid: Option<u32>) {
+    // SAFETY: umask takes a number only.
     unsafe { libc::umask(0o007) };
     if std::env::var_os("JOB_BROKERED").is_none() {
         return;
@@ -560,27 +577,27 @@ pub fn write_as_owner(supervisor_uid: Option<u32>) {
         std::process::exit(70);
     };
     let _ = OWNER.set((uid, uid));
-    unsafe {
-        libc::setfsgid(uid);
-        libc::setfsuid(uid);
-    }
+    // SAFETY: setfsgid takes a number and touches no memory.
+    unsafe { libc::setfsgid(uid) };
+    // SAFETY: setfsuid takes a number and touches no memory.
+    unsafe { libc::setfsuid(uid) };
 }
 
 fn write_as_self() {
     if OWNER.get().is_some() {
-        unsafe {
-            libc::setfsgid(libc::getegid());
-            libc::setfsuid(libc::geteuid());
-        }
+        // SAFETY: setfsgid takes a number and touches no memory.
+        unsafe { libc::setfsgid(job_sys::ids::egid()) };
+        // SAFETY: setfsuid takes a number and touches no memory.
+        unsafe { libc::setfsuid(job_sys::ids::euid()) };
     }
 }
 
 fn write_as_owner_again() {
     if let Some((uid, gid)) = OWNER.get() {
-        unsafe {
-            libc::setfsgid(*gid);
-            libc::setfsuid(*uid);
-        }
+        // SAFETY: setfsgid takes a number and touches no memory.
+        unsafe { libc::setfsgid(*gid) };
+        // SAFETY: setfsuid takes a number and touches no memory.
+        unsafe { libc::setfsuid(*uid) };
     }
 }
 
@@ -588,15 +605,11 @@ fn drop_privileges() {
     let Some((uid, gid)) = OWNER.get().copied() else {
         return;
     };
-    let dropped = unsafe {
-        libc::setgroups(0, std::ptr::null()) == 0
-            && bounding_set_dropped()
-            && libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0
-            && libc::setresgid(gid, gid, gid) == 0
-            && libc::setresuid(uid, uid, uid) == 0
-    };
+    let dropped = bounding_set_dropped()
+        && job_sys::process::no_new_privileges().is_ok()
+        && job_sys::process::become_user(uid, gid, &[]).is_ok();
     let status = std::fs::read_to_string("/proc/thread-self/status").unwrap_or_default();
-    if !dropped || unsafe { libc::geteuid() } == 0 || !unprivileged(&status) {
+    if !dropped || job_sys::ids::euid() == 0 || !unprivileged(&status) {
         eprintln!(
             "job supervisor: cannot leave root after starting the Job: {}",
             std::io::Error::last_os_error()
@@ -607,6 +620,7 @@ fn drop_privileges() {
 
 fn bounding_set_dropped() -> bool {
     (0..64).all(|capability| {
+        // SAFETY: PR_CAPBSET_DROP takes numbers only.
         let result = unsafe { libc::prctl(libc::PR_CAPBSET_DROP, capability, 0, 0, 0) };
         result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL)
     })
@@ -625,6 +639,7 @@ fn unprivileged(status: &str) -> bool {
 }
 
 pub fn run(store: &Store, job: Job, env: Option<Env>, cgroup: Option<PathBuf>) -> i32 {
+    // SAFETY: PR_SET_CHILD_SUBREAPER takes numbers only.
     unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) };
     let id = job.id;
     let recording = std::cell::RefCell::new(None::<Recorder>);
@@ -875,7 +890,7 @@ pub fn run(store: &Store, job: Job, env: Option<Env>, cgroup: Option<PathBuf>) -
         .declared
         .state_directory
         .as_ref()
-        .filter(|_| unsafe { libc::geteuid() } == 0)
+        .filter(|_| job_sys::ids::euid() == 0)
     {
         let (uid, gid) = job
             .dynamic
@@ -918,7 +933,7 @@ pub fn run(store: &Store, job: Job, env: Option<Env>, cgroup: Option<PathBuf>) -
         .declared
         .runtime_directory
         .as_ref()
-        .filter(|_| unsafe { libc::geteuid() } == 0)
+        .filter(|_| job_sys::ids::euid() == 0)
     {
         let (uid, gid) = job
             .spec
@@ -974,7 +989,7 @@ pub fn run(store: &Store, job: Job, env: Option<Env>, cgroup: Option<PathBuf>) -
     let containment = contained.then(|| crate::isolation::kernel::Containment {
         state: state_bind.take(),
     });
-    let in_dynamic_namespace = contained && unsafe { libc::geteuid() } != 0;
+    let in_dynamic_namespace = contained && job_sys::ids::euid() != 0;
     let security = if submitted.is_some() {
         crate::security::Controls::default()
     } else {
@@ -1036,7 +1051,7 @@ pub fn run(store: &Store, job: Job, env: Option<Env>, cgroup: Option<PathBuf>) -
     let applied_security = security_controls.applied.clone();
     let dynamic_identity = job
         .dynamic
-        .filter(|_| unsafe { libc::geteuid() } == 0)
+        .filter(|_| job_sys::ids::euid() == 0)
         .map(|dynamic| crate::services::Identity {
             name: format!("dynamic-{}", dynamic.uid),
             uid: dynamic.uid,
@@ -1050,7 +1065,7 @@ pub fn run(store: &Store, job: Job, env: Option<Env>, cgroup: Option<PathBuf>) -
         .or(job.spec.declared.identity.as_deref())
         .filter(|_| submitted.is_none())
         .map(crate::services::identity::Prepared::new);
-    let holder = match job.dynamic.filter(|_| unsafe { libc::geteuid() } != 0) {
+    let holder = match job.dynamic.filter(|_| job_sys::ids::euid() != 0) {
         Some(dynamic) => match crate::isolation::subordinate::Holder::new(dynamic) {
             Ok(holder) => Some(holder),
             Err(error) => {
@@ -1127,61 +1142,63 @@ pub fn run(store: &Store, job: Job, env: Option<Env>, cgroup: Option<PathBuf>) -
         },
         None => None,
     };
-    unsafe {
-        let lead = move || {
-            if has_terminal {
-                if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-            } else if let Some(console) = &console {
-                if libc::setsid() < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                console.take()?;
-            } else {
-                libc::setpgid(0, 0);
+    let lead = move || {
+        if has_terminal {
+            job_sys::process::new_session()?;
+            // SAFETY: TIOCSCTTY takes a number, and descriptor 0 is the terminal the child was given.
+            if unsafe { libc::ioctl(0, libc::TIOCSCTTY, 0) } < 0 {
+                return Err(std::io::Error::last_os_error());
             }
-            Ok(())
-        };
-        command.pre_exec(move || {
-            libc::umask(0o022);
-            if !own_init {
-                lead()?;
-            }
-            if let Some(file) = &procs_file {
-                enter_cgroup(file)?;
-            }
-            if let Some(namespace) = dynamic_namespace {
-                crate::isolation::subordinate::enter(namespace)?;
-            }
-            if let Some(entry) = &image_entry {
-                entry.enter()?;
-            }
-            if let Some(isolation) = &no_network {
-                isolation.enter()?;
-            }
-            if let Some(linked) = &linked {
-                linked.enter()?;
-            }
-            if let Some(joined) = &joined {
-                joined.enter()?;
-            }
-            isolation_controls.apply()?;
-            if own_init {
-                lead()?;
-            }
-            if let Some(fd) = ruleset_fd {
-                crate::confine::restrict_self(fd)?;
-            }
-            process_controls.apply()?;
-            if let Some(identity) = &identity {
-                identity.apply()?;
-            }
-            crate::services::listen::place(&listen_sources)?;
-            security_controls.apply()?;
-            Ok(())
-        });
-    }
+        } else if let Some(console) = &console {
+            job_sys::process::new_session()?;
+            console.take()?;
+        } else {
+            // SAFETY: setpgid takes numbers only.
+            unsafe { libc::setpgid(0, 0) };
+        }
+        Ok(())
+    };
+    let child_steps = move || {
+        // SAFETY: umask takes a number only.
+        unsafe { libc::umask(0o022) };
+        if !own_init {
+            lead()?;
+        }
+        if let Some(file) = &procs_file {
+            enter_cgroup(file)?;
+        }
+        if let Some(namespace) = dynamic_namespace {
+            crate::isolation::subordinate::enter(namespace)?;
+        }
+        if let Some(entry) = &image_entry {
+            entry.enter()?;
+        }
+        if let Some(isolation) = &no_network {
+            isolation.enter()?;
+        }
+        if let Some(linked) = &linked {
+            linked.enter()?;
+        }
+        if let Some(joined) = &joined {
+            joined.enter()?;
+        }
+        isolation_controls.apply()?;
+        if own_init {
+            lead()?;
+        }
+        if let Some(fd) = ruleset_fd {
+            crate::confine::restrict_self(fd)?;
+        }
+        process_controls.apply()?;
+        if let Some(identity) = &identity {
+            identity.apply()?;
+        }
+        crate::services::listen::place(&listen_sources)?;
+        security_controls.apply()?;
+        Ok(())
+    };
+    // SAFETY: the closure runs in the child between fork and exec on values moved into it; glibc keeps its allocator usable in a forked child, and the steps take no lock of their own that another thread could hold at the fork.
+    unsafe { command.pre_exec(child_steps) };
     write_as_self();
     let spawned = command.spawn();
     write_as_owner_again();

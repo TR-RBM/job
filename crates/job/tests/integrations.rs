@@ -1,3 +1,8 @@
+#![expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "a test or a benchmark ends at the first result it does not expect"
+)]
 use std::io::{Read, Write};
 mod records;
 
@@ -120,7 +125,7 @@ impl Daemon {
 
     fn create(&self, name: &str) -> PathBuf {
         let file = self.credential_file(&format!("{name}.credential"));
-        let uid = unsafe { libc::getuid() }.to_string();
+        let uid = job_sys::ids::uid().to_string();
         self.ok(&[
             "integration",
             "create",
@@ -369,7 +374,7 @@ fn an_integration_is_admitted_only_with_its_user_and_credential() {
         hello["hello"]["bindings"][0]["rights"],
         serde_json::json!(["read:lifecycle", "read:metrics"])
     );
-    assert_eq!(hello["hello"]["peer"]["uid"], unsafe { libc::getuid() });
+    assert_eq!(hello["hello"]["peer"]["uid"], job_sys::ids::uid());
     let (_, second) = greet(&daemon, "scan", &credential, Some("guard"));
     assert!(
         second["error"]["message"]
@@ -1163,35 +1168,19 @@ fn ask_for_descriptor(
     connection: &mut std::io::BufReader<UnixStream>,
     request: Value,
 ) -> (Value, Option<std::fs::File>) {
-    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::fd::AsFd;
     writeln!(connection.get_mut(), "{request}").unwrap();
     let stream = connection.get_ref();
     let mut line = Vec::new();
     let mut descriptor = None;
     while !line.ends_with(b"\n") {
         let mut buffer = [0u8; 65536];
-        let mut iov = libc::iovec {
-            iov_base: buffer.as_mut_ptr().cast(),
-            iov_len: buffer.len(),
-        };
-        let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::c_int>() as u32) } as usize;
-        let mut control = vec![0u8; space];
-        let mut header: libc::msghdr = unsafe { std::mem::zeroed() };
-        header.msg_iov = &mut iov;
-        header.msg_iovlen = 1;
-        header.msg_control = control.as_mut_ptr().cast();
-        header.msg_controllen = space as _;
-        let read =
-            unsafe { libc::recvmsg(stream.as_raw_fd(), &mut header, libc::MSG_CMSG_CLOEXEC) };
+        let (read, received) = job_sys::socket::receive(stream.as_fd(), &mut buffer, 1).unwrap();
         assert!(read > 0, "the connection ended");
-        unsafe {
-            let first = libc::CMSG_FIRSTHDR(&header);
-            if !first.is_null() && (*first).cmsg_type == libc::SCM_RIGHTS {
-                let fd = std::ptr::read_unaligned(libc::CMSG_DATA(first).cast::<libc::c_int>());
-                descriptor = Some(std::fs::File::from_raw_fd(fd));
-            }
+        if let Some(fd) = received.into_iter().next() {
+            descriptor = Some(std::fs::File::from(fd));
         }
-        line.extend_from_slice(&buffer[..read as usize]);
+        line.extend_from_slice(&buffer[..read]);
     }
     (serde_json::from_slice(&line).unwrap(), descriptor)
 }

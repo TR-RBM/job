@@ -160,7 +160,12 @@ pub fn resolve(
         return Ok(Some(Origin::Job));
     }
     if let Some(value) = effective.get("priority") {
-        *priority = Some(value.value.as_i64().unwrap() as i32);
+        let number = value
+            .value
+            .as_i64()
+            .and_then(|number| i32::try_from(number).ok())
+            .ok_or_else(|| message("priority must be an integer from -1000 through 1000"))?;
+        *priority = Some(number);
         return Ok(Some(Origin::Object {
             id: value.source_id,
             path: value.source_path.clone(),
@@ -313,14 +318,8 @@ pub struct Ledger {
 }
 
 pub fn clock_ms() -> io::Result<u64> {
-    let mut time = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut time) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(time.tv_sec as u64 * 1000 + time.tv_nsec as u64 / 1_000_000)
+    let time = job_sys::process::clock(libc::CLOCK_BOOTTIME)?;
+    Ok(u64::try_from(time.as_millis()).unwrap_or(u64::MAX))
 }
 
 impl Ledger {
@@ -374,7 +373,9 @@ impl Ledger {
         let bonus = job
             .queue_id
             .and_then(|q| aging(graph, q))
-            .map_or(0, |p| self.credit(job) / p.value.as_u64().unwrap());
+            .and_then(|p| p.value.as_u64())
+            .filter(|&per| per > 0)
+            .map_or(0, |per| self.credit(job) / per);
         job.spec.declared.priority.unwrap_or(0) as i128 + bonus as i128
     }
 
@@ -651,12 +652,12 @@ pub fn described_bounds(graph: &Graph, queue: u64) -> Vec<Bound> {
                 .config
                 .get("priority_min")
                 .and_then(Value::as_i64)
-                .map(|n| n as i32);
+                .and_then(|n| i32::try_from(n).ok());
             let maximum = node
                 .config
                 .get("priority_max")
                 .and_then(Value::as_i64)
-                .map(|n| n as i32);
+                .and_then(|n| i32::try_from(n).ok());
             (minimum.is_some() || maximum.is_some()).then(|| Bound {
                 object_id: id,
                 path: graph.path(id),

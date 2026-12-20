@@ -144,10 +144,7 @@ fn read_line_raw() -> io::Result<String> {
     let mut line = Vec::new();
     let mut byte = [0u8; 1];
     loop {
-        let read = unsafe { libc::read(0, byte.as_mut_ptr().cast(), 1) };
-        if read < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        let read = job_sys::fs::read_from(0, &mut byte)?;
         if read == 0 || byte[0] == b'\n' {
             break;
         }

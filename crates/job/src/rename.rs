@@ -2,6 +2,7 @@ use std::ffi::CStr;
 use std::io;
 
 pub fn renameat2(source: &CStr, destination: &CStr, flags: libc::c_uint) -> io::Result<()> {
+    // SAFETY: source and destination are NUL-terminated strings that live until the call returns.
     let result = unsafe {
         libc::syscall(
             libc::SYS_renameat2,

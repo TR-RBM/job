@@ -149,11 +149,7 @@ fn rlimits() -> BTreeMap<String, Rlimit> {
         .iter()
         .filter_map(|name| {
             let resource = crate::process_policy::kernel::resource(name)?;
-            let mut limit = libc::rlimit {
-                rlim_cur: 0,
-                rlim_max: 0,
-            };
-            (unsafe { libc::getrlimit(resource, &mut limit) } == 0).then(|| {
+            job_sys::process::limit(resource).ok().map(|limit| {
                 (
                     (*name).to_owned(),
                     Rlimit {

@@ -90,7 +90,7 @@ pub fn wait_result(response: Response, json: bool, summary: bool, compatibility:
             Response::StillRunning { .. } | Response::Submitted { .. } => 75,
             _ => 125,
         };
-        crate::finish(response, false);
+        let _ = crate::finish(response, false);
         return ExitCode::from(code);
     }
     let (outcome, code, job, error) = match response {

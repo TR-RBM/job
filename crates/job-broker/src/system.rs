@@ -27,11 +27,14 @@ fn errno() -> std::io::Error {
 
 fn user(name: &str) -> Result<User, String> {
     let wanted = CString::new(name).map_err(|_| format!("a NUL byte in {name}"))?;
+    // SAFETY: wanted is a NUL-terminated CString that lives until the call returns.
     let entry = unsafe { libc::getpwnam(wanted.as_ptr()) };
     if entry.is_null() {
         return Err(format!("the user {name} does not exist"));
     }
-    let (uid, gid) = unsafe { ((*entry).pw_uid, (*entry).pw_gid) };
+    // SAFETY: getpwnam returned a pointer to its own entry, not null, and no other passwd call runs before it is read here.
+    let entry = unsafe { &*entry };
+    let (uid, gid) = (entry.pw_uid, entry.pw_gid);
     if uid == 0 {
         return Err(format!(
             "{name} is root; jobd must run as a user of its own"
@@ -42,10 +45,12 @@ fn user(name: &str) -> Result<User, String> {
 
 fn group(name: &str) -> Result<libc::gid_t, String> {
     let wanted = CString::new(name).map_err(|_| format!("a NUL byte in {name}"))?;
+    // SAFETY: wanted is a NUL-terminated CString that lives until the call returns.
     let entry = unsafe { libc::getgrnam(wanted.as_ptr()) };
     if entry.is_null() {
         return Err(format!("the group {name} does not exist"));
     }
+    // SAFETY: getgrnam returned a pointer to its own entry, not null, and no other group call runs before it is read here.
     Ok(unsafe { (*entry).gr_gid })
 }
 
@@ -55,33 +60,26 @@ fn own(path: &Path, user: &User) -> Result<(), String> {
 }
 
 fn own_directory(path: &Path, user: &User, mode: Option<libc::mode_t>) -> Result<(), String> {
-    let fail = |what: &str| format!("{}: {what}: {}", path.display(), errno());
-    let name = CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| format!("{}: a NUL byte in the path", path.display()))?;
-    let fd = unsafe {
-        libc::open(
-            name.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        return Err(fail(
-            "not a directory that can be opened without following a link",
-        ));
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let fail = |what: &str, error: std::io::Error| format!("{}: {what}: {error}", path.display());
+    let directory = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|error| {
+            fail(
+                "not a directory that can be opened without following a link",
+                error,
+            )
+        })?;
+    std::os::unix::fs::fchown(&directory, Some(user.uid), Some(user.gid))
+        .map_err(|error| fail("fchown", error))?;
+    if let Some(mode) = mode {
+        directory
+            .set_permissions(std::fs::Permissions::from_mode(mode))
+            .map_err(|error| fail("fchmod", error))?;
     }
-    let result = (|| {
-        if unsafe { libc::fchown(fd, user.uid, user.gid) } != 0 {
-            return Err(fail("fchown"));
-        }
-        if let Some(mode) = mode
-            && unsafe { libc::fchmod(fd, mode) } != 0
-        {
-            return Err(fail("fchmod"));
-        }
-        Ok(())
-    })();
-    unsafe { libc::close(fd) };
-    result
+    Ok(())
 }
 
 fn hand_over(options: &Options, user: &User) -> Result<(), String> {
@@ -113,14 +111,16 @@ fn delegate(directory: &Path, user: &User) -> Result<(), String> {
 }
 
 fn blocked() -> libc::sigset_t {
-    unsafe {
-        let mut set: libc::sigset_t = std::mem::zeroed();
-        libc::sigemptyset(&mut set);
-        for signal in [libc::SIGCHLD, libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
-            libc::sigaddset(&mut set, signal);
-        }
-        set
+    let mut set = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+    // SAFETY: set is room for one sigset_t, which sigemptyset fills.
+    unsafe { libc::sigemptyset(set.as_mut_ptr()) };
+    // SAFETY: sigemptyset cannot fail for a valid pointer, so it filled set.
+    let mut set = unsafe { set.assume_init() };
+    for signal in [libc::SIGCHLD, libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        // SAFETY: set is a filled signal set, and signal is a valid signal number.
+        unsafe { libc::sigaddset(&mut set, signal) };
     }
+    set
 }
 
 fn environment(extra: &str) -> Vec<CString> {
@@ -144,6 +144,7 @@ fn start_jobd(options: &Options, user: &User, theirs: libc::c_int) -> Result<lib
     let argv = pointers(&options.program);
     let env_strings = environment(&format!("JOB_BROKER_FD={BROKER_FD}"));
     let envp = pointers(&env_strings);
+    // SAFETY: the broker runs one thread, so no lock in the child's copy of memory is held by another thread.
     let pid = unsafe { libc::fork() };
     if pid < 0 {
         return Err(format!("fork: {}", errno()));
@@ -151,26 +152,22 @@ fn start_jobd(options: &Options, user: &User, theirs: libc::c_int) -> Result<lib
     if pid > 0 {
         return Ok(pid);
     }
-    unsafe {
-        let mut none: libc::sigset_t = std::mem::zeroed();
-        libc::sigemptyset(&mut none);
-        libc::sigprocmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());
-        if theirs != BROKER_FD {
-            libc::dup2(theirs, BROKER_FD);
-        } else {
-            libc::fcntl(BROKER_FD, libc::F_SETFD, 0);
-        }
-        let ok = libc::setgroups(0, std::ptr::null()) == 0
-            && libc::setresgid(user.gid, user.gid, user.gid) == 0
-            && libc::setresuid(user.uid, user.uid, user.uid) == 0
-            && libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0
-            && libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) == 0
-            && libc::getppid() != 1;
-        if ok {
-            libc::execve(argv[0], argv.as_ptr(), envp.as_ptr());
-        }
-        libc::_exit(127)
+    let _ = job_sys::process::unblock_signals();
+    let ok = placed(theirs, BROKER_FD)
+        && job_sys::process::become_user(user.uid, user.gid, &[]).is_ok()
+        && job_sys::process::no_new_privileges().is_ok()
+        && dies_with_parent()
+        && std::os::unix::process::parent_id() != 1;
+    if ok {
+        // SAFETY: argv and envp are arrays of NUL-terminated strings that live in this frame, each ending with a null pointer.
+        unsafe { libc::execve(argv[0], argv.as_ptr(), envp.as_ptr()) };
     }
+    job_sys::process::exit_now(127)
+}
+
+fn dies_with_parent() -> bool {
+    // SAFETY: PR_SET_PDEATHSIG takes numbers only.
+    unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) == 0 }
 }
 
 pub const SUPERVISOR_BASE: u32 = 3_000_000_000;
@@ -185,6 +182,7 @@ pub fn supervisor_uid(id: u64) -> Result<u32, String> {
 
 fn open_beneath(directory: libc::c_int, name: &str) -> Result<libc::c_int, String> {
     let wanted = CString::new(name).map_err(|_| format!("a NUL byte in {name}"))?;
+    // SAFETY: wanted is a NUL-terminated CString that lives until the call returns; a bad directory only makes the call fail.
     let fd = unsafe {
         libc::openat(
             directory,
@@ -200,6 +198,7 @@ fn open_beneath(directory: libc::c_int, name: &str) -> Result<libc::c_int, Strin
 
 fn close_all(fds: &[libc::c_int]) {
     for fd in fds {
+        // SAFETY: the caller owns each descriptor and uses none of them after this.
         unsafe { libc::close(*fd) };
     }
 }
@@ -210,7 +209,7 @@ fn ready_within(fd: libc::c_int, limit_ms: libc::c_int) -> bool {
         events: libc::POLLIN,
         revents: 0,
     }];
-    unsafe { libc::poll(polled.as_mut_ptr(), 1, limit_ms) > 0 }
+    job_sys::process::poll(&mut polled, limit_ms).is_ok_and(|ready| ready > 0)
 }
 
 fn wait_child(child: libc::pid_t, limit_ms: libc::c_int) -> Option<libc::c_int> {
@@ -220,24 +219,31 @@ fn wait_child(child: libc::pid_t, limit_ms: libc::c_int) -> Option<libc::c_int> 
         let _ = pidfd.send(libc::SIGKILL);
         return None;
     }
-    let mut status = 0;
-    (unsafe { libc::waitpid(child, &mut status, 0) } == child).then_some(status)
+    match job_sys::process::wait(child, 0) {
+        Ok((found, status)) if found == child => Some(status),
+        _ => None,
+    }
 }
 
 fn placed(from: libc::c_int, to: libc::c_int) -> bool {
     if from == to {
+        // SAFETY: F_SETFD takes numbers only and changes a flag of to, which stays open.
         unsafe { libc::fcntl(to, libc::F_SETFD, 0) == 0 }
     } else {
+        // SAFETY: the caller hands over to, so whatever was open there may be closed by dup2.
         unsafe { libc::dup2(from, to) == to }
     }
 }
 
 fn entered(procs: &std::ffi::CStr) -> bool {
+    // SAFETY: procs is a NUL-terminated string that lives until the call returns.
     let fd = unsafe { libc::open(procs.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC) };
     if fd < 0 {
         return false;
     }
+    // SAFETY: the byte string is one byte long and static.
     let written = unsafe { libc::write(fd, b"0".as_ptr().cast(), 1) } == 1;
+    // SAFETY: fd was opened above, is owned here, and is not used after this.
     unsafe { libc::close(fd) };
     written
 }
@@ -245,6 +251,7 @@ fn entered(procs: &std::ffi::CStr) -> bool {
 fn prepare_run(options: &Options, id: u64, jobd: &User, uid: u32) -> Result<(), String> {
     let root = CString::new(options.state.as_os_str().as_bytes())
         .map_err(|_| "a NUL byte in the state path".to_owned())?;
+    // SAFETY: root is a NUL-terminated CString that lives until the call returns.
     let state = unsafe {
         libc::open(
             root.as_ptr(),
@@ -260,23 +267,26 @@ fn prepare_run(options: &Options, id: u64, jobd: &User, uid: u32) -> Result<(), 
     let opened = [state, jobs, job, run];
     let checked = (|| {
         for (fd, supervised) in [(jobs, false), (job, false), (run, true)] {
+            // SAFETY: stat holds only numbers, for which all zero bytes are a valid value.
             let mut found: libc::stat = unsafe { std::mem::zeroed() };
-            if unsafe { libc::fstat(fd, &mut found) } != 0
-                || !owned_for_run(found.st_uid, supervised, jobd.uid, uid)
-            {
+            // SAFETY: found is a stat the call fills, and fd is a descriptor opened above.
+            let read = unsafe { libc::fstat(fd, &mut found) };
+            if read != 0 || !owned_for_run(found.st_uid, supervised, jobd.uid, uid) {
                 return Err(format!(
                     "a directory of Job {id} does not belong to the service's user"
                 ));
             }
         }
         for fd in [jobs, job] {
+            // SAFETY: fchmod takes numbers only, and fd is a descriptor opened above.
             if unsafe { libc::fchmod(fd, 0o711) } != 0 {
                 return Err(format!("fchmod: {}", errno()));
             }
         }
-        if unsafe { libc::fchown(run, uid, jobd.gid) } != 0
-            || unsafe { libc::fchmod(run, 0o2770) } != 0
-        {
+        // SAFETY: fchown takes numbers only, and run is a descriptor opened above.
+        let given = unsafe { libc::fchown(run, uid, jobd.gid) };
+        // SAFETY: fchmod takes numbers only, and run is a descriptor opened above.
+        if given != 0 || unsafe { libc::fchmod(run, 0o2770) } != 0 {
             return Err(format!("the run directory of Job {id}: {}", errno()));
         }
         Ok(())
@@ -292,6 +302,7 @@ fn owned_for_run(owner: u32, supervised: bool, jobd: u32, supervisor: u32) -> bo
 fn give_kill(cgroup: &Path, uid: u32) -> Result<(), String> {
     let path = CString::new(cgroup.as_os_str().as_bytes())
         .map_err(|_| "a NUL byte in the cgroup path".to_owned())?;
+    // SAFETY: path is a NUL-terminated CString that lives until the call returns.
     let directory = unsafe {
         libc::open(
             path.as_ptr(),
@@ -301,6 +312,7 @@ fn give_kill(cgroup: &Path, uid: u32) -> Result<(), String> {
     if directory < 0 {
         return Err(format!("{}: {}", cgroup.display(), errno()));
     }
+    // SAFETY: the name is a static NUL-terminated string, and directory was opened above.
     let given = unsafe {
         libc::fchownat(
             directory,
@@ -311,6 +323,7 @@ fn give_kill(cgroup: &Path, uid: u32) -> Result<(), String> {
         )
     };
     let error = errno();
+    // SAFETY: directory was opened above, is owned here, and is not used after this.
     unsafe { libc::close(directory) };
     if given != 0 {
         return Err(format!("{}/cgroup.kill: {error}", cgroup.display()));
@@ -335,6 +348,7 @@ fn spawn_supervisor(
     let [gate, errors, record] = fds else {
         return Err("a spawn needs the gate, the error file and the record".to_owned());
     };
+    // SAFETY: F_GET_SEALS takes numbers only; a descriptor that is not open only makes the call fail.
     let seals = unsafe { libc::fcntl(*record, libc::F_GET_SEALS) };
     if seals < 0 || seals & libc::F_SEAL_WRITE == 0 {
         return Err("the record is not sealed against writing".to_owned());
@@ -387,6 +401,7 @@ fn spawn_supervisor(
     .map_err(|_| "a NUL byte in the cgroup path".to_owned())?;
     let null = c"/dev/null";
     let (gate, errors, record) = (*gate, *errors, *record);
+    // SAFETY: the broker runs one thread, so no lock in the child's copy of memory is held by another thread.
     let pid = unsafe { libc::fork() };
     if pid < 0 {
         return Err(format!("fork: {}", errno()));
@@ -394,40 +409,44 @@ fn spawn_supervisor(
     if pid > 0 {
         return Ok(pid);
     }
-    unsafe {
-        let mut none: libc::sigset_t = std::mem::zeroed();
-        libc::sigemptyset(&mut none);
-        libc::sigprocmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());
-        libc::setsid();
-        let input = libc::open(null.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC);
-        let errors = libc::fcntl(errors, libc::F_DUPFD_CLOEXEC, 10);
-        let gate = libc::fcntl(gate, libc::F_DUPFD_CLOEXEC, 10);
-        let record = libc::fcntl(record, libc::F_DUPFD_CLOEXEC, 10);
-        let ready = entered(&shims)
-            && input >= 0
-            && errors >= 0
-            && gate >= 0
-            && record >= 0
-            && placed(input, 0)
-            && placed(input, 1)
-            && placed(errors, 2)
-            && placed(gate, GATE_FD)
-            && placed(record, RECORD_FD);
-        if !ready {
-            libc::_exit(127);
-        }
-        libc::execve(argv[0], argv.as_ptr(), envp.as_ptr());
-        libc::_exit(127)
+    let _ = job_sys::process::unblock_signals();
+    let _ = job_sys::process::new_session();
+    // SAFETY: null is a static NUL-terminated string.
+    let input = unsafe { libc::open(null.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+    let errors = copied_high(errors);
+    let gate = copied_high(gate);
+    let record = copied_high(record);
+    let ready = entered(&shims)
+        && input >= 0
+        && errors >= 0
+        && gate >= 0
+        && record >= 0
+        && placed(input, 0)
+        && placed(input, 1)
+        && placed(errors, 2)
+        && placed(gate, GATE_FD)
+        && placed(record, RECORD_FD);
+    if ready {
+        // SAFETY: argv and envp are arrays of NUL-terminated strings that live in this frame, each ending with a null pointer.
+        unsafe { libc::execve(argv[0], argv.as_ptr(), envp.as_ptr()) };
     }
+    job_sys::process::exit_now(127)
+}
+
+fn copied_high(fd: libc::c_int) -> libc::c_int {
+    // SAFETY: F_DUPFD_CLOEXEC takes numbers only and leaves fd as it is.
+    unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 10) }
 }
 
 fn write_line(fd: libc::c_int, text: &str) {
+    // SAFETY: text is a readable buffer of text.len() bytes that lives until the call returns.
     unsafe { libc::write(fd, text.as_ptr().cast(), text.len()) };
 }
 
 fn read_line(fd: libc::c_int) -> String {
     let mut line = Vec::new();
     let mut byte = [0u8; 1];
+    // SAFETY: byte is a writable buffer of one byte that lives until the call returns.
     while line.len() < 4096 && unsafe { libc::read(fd, byte.as_mut_ptr().cast(), 1) } == 1 {
         if byte[0] == b'\n' {
             break;
@@ -449,18 +468,18 @@ fn spawn_password(
         return Err("a password change needs the client's socket and the verdict pipe".to_owned());
     };
     let mut ends = [0; 2];
+    // SAFETY: ends is room for the two descriptors pipe2 writes.
     if unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
         return Err(format!("pipe: {}", errno()));
     }
+    // SAFETY: the broker runs one thread, so no lock in the child's copy of memory is held by another thread.
     let pid = unsafe { libc::fork() };
     if pid < 0 {
+        close_all(&ends);
         return Err(format!("fork: {}", errno()));
     }
     if pid > 0 {
-        unsafe {
-            libc::close(ends[0]);
-            libc::close(ends[1]);
-        }
+        close_all(&ends);
         return Ok(pid);
     }
     let answer = match spawn_verifier(options, request, &[*secret, ends[1]]) {
@@ -469,10 +488,9 @@ fn spawn_password(
             format!("denied {user} verifier\n")
         }
         Ok(verifier) => {
-            unsafe { libc::close(ends[1]) };
+            close_all(&ends[1..]);
             let line = read_line(ends[0]);
-            let mut status = 0;
-            unsafe { libc::waitpid(verifier, &mut status, 0) };
+            let _ = job_sys::process::wait(verifier, 0);
             match line.strip_prefix(&format!("hash {user} ")) {
                 Some(hash) => match crate::shadow::write(Path::new(SHADOW), user, hash.trim()) {
                     Ok(()) => {
@@ -490,7 +508,7 @@ fn spawn_password(
         }
     };
     write_line(*verdict, &answer);
-    unsafe { libc::_exit(0) }
+    job_sys::process::exit_now(0)
 }
 
 fn spawn_verifier(
@@ -532,6 +550,7 @@ fn spawn_verifier(
     let envp = pointers(&env_strings);
     let null = c"/dev/null";
     let (secret, verdict) = (*secret, *verdict);
+    // SAFETY: the broker runs one thread, so no lock in the child's copy of memory is held by another thread.
     let pid = unsafe { libc::fork() };
     if pid < 0 {
         return Err(format!("fork: {}", errno()));
@@ -539,26 +558,32 @@ fn spawn_verifier(
     if pid > 0 {
         return Ok(pid);
     }
-    unsafe {
-        let mut none: libc::sigset_t = std::mem::zeroed();
-        libc::sigemptyset(&mut none);
-        libc::sigprocmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());
-        libc::setsid();
-        let quiet = libc::open(null.as_ptr(), libc::O_WRONLY);
-        let ok = libc::dup2(secret, 0) == 0
-            && libc::dup2(verdict, 1) == 1
-            && libc::dup2(quiet, 2) == 2
-            && libc::unshare(libc::CLONE_NEWNET | libc::CLONE_NEWIPC) == 0
-            && crate::request::drop_bounding_set()
-            && libc::setgroups(groups.len(), groups.as_ptr()) == 0
-            && libc::setresgid(verifier.gid, verifier.gid, verifier.gid) == 0
-            && libc::setresuid(verifier.uid, verifier.uid, verifier.uid) == 0
-            && libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0;
-        if ok {
-            libc::execve(argv[0], argv.as_ptr(), envp.as_ptr());
-        }
-        libc::_exit(127)
+    let _ = job_sys::process::unblock_signals();
+    let _ = job_sys::process::new_session();
+    // SAFETY: null is a static NUL-terminated string.
+    let quiet = unsafe { libc::open(null.as_ptr(), libc::O_WRONLY) };
+    let ok = moved(secret, 0)
+        && moved(verdict, 1)
+        && moved(quiet, 2)
+        && alone()
+        && crate::request::drop_bounding_set()
+        && job_sys::process::become_user(verifier.uid, verifier.gid, &groups).is_ok()
+        && job_sys::process::no_new_privileges().is_ok();
+    if ok {
+        // SAFETY: argv and envp are arrays of NUL-terminated strings that live in this frame, each ending with a null pointer.
+        unsafe { libc::execve(argv[0], argv.as_ptr(), envp.as_ptr()) };
     }
+    job_sys::process::exit_now(127)
+}
+
+fn moved(from: libc::c_int, to: libc::c_int) -> bool {
+    // SAFETY: the child hands over to, so whatever was open there may be closed by dup2.
+    unsafe { libc::dup2(from, to) == to }
+}
+
+fn alone() -> bool {
+    // SAFETY: unshare takes flags only and touches no memory.
+    unsafe { libc::unshare(libc::CLONE_NEWNET | libc::CLONE_NEWIPC) == 0 }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -568,65 +593,33 @@ enum Received {
     Closed,
 }
 
+const READ_DESCRIPTORS: usize = 28;
+
 fn receive(socket: libc::c_int, buffer: &mut [u8], fds: &mut Vec<libc::c_int>) -> Received {
-    let mut control = [0u8; 128];
-    let mut vector = libc::iovec {
-        iov_base: buffer.as_mut_ptr().cast(),
-        iov_len: buffer.len(),
-    };
-    let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
-    message.msg_iov = &mut vector;
-    message.msg_iovlen = 1;
-    message.msg_control = control.as_mut_ptr().cast();
-    message.msg_controllen = control.len();
-    let got = unsafe { libc::recvmsg(socket, &mut message, libc::MSG_CMSG_CLOEXEC) };
-    if got <= 0 {
-        return Received::Closed;
-    }
-    unsafe {
-        let mut header = libc::CMSG_FIRSTHDR(&message);
-        while !header.is_null() {
-            if (*header).cmsg_level == libc::SOL_SOCKET && (*header).cmsg_type == libc::SCM_RIGHTS {
-                let data = libc::CMSG_DATA(header).cast::<libc::c_int>();
-                let count = ((*header).cmsg_len as usize - libc::CMSG_LEN(0) as usize)
-                    / std::mem::size_of::<libc::c_int>();
-                for index in 0..count {
-                    fds.push(std::ptr::read_unaligned(data.add(index)));
-                }
-            }
-            header = libc::CMSG_NXTHDR(&message, header);
+    use std::os::fd::{BorrowedFd, IntoRawFd};
+    // SAFETY: socket is the open connection the caller serves, and it stays open while this borrow lives.
+    let borrowed = unsafe { BorrowedFd::borrow_raw(socket) };
+    match job_sys::socket::receive(borrowed, buffer, READ_DESCRIPTORS) {
+        Ok((0, _)) => Received::Closed,
+        Ok((got, received)) => {
+            fds.extend(received.into_iter().map(IntoRawFd::into_raw_fd));
+            Received::Message(got)
         }
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => Received::Cut,
+        Err(_) => Received::Closed,
     }
-    if message.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0 {
-        close_all(fds);
-        fds.clear();
-        return Received::Cut;
-    }
-    usize::try_from(got).map_or(Received::Closed, Received::Message)
 }
 
 fn reply(socket: libc::c_int, text: &str, fd: Option<libc::c_int>) {
-    let mut vector = libc::iovec {
-        iov_base: text.as_ptr() as *mut libc::c_void,
-        iov_len: text.len(),
-    };
-    let mut control = [0u8; 64];
-    let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
-    message.msg_iov = &mut vector;
-    message.msg_iovlen = 1;
-    if let Some(fd) = fd {
-        unsafe {
-            message.msg_control = control.as_mut_ptr().cast();
-            message.msg_controllen =
-                libc::CMSG_SPACE(std::mem::size_of::<libc::c_int>() as u32) as usize;
-            let header = libc::CMSG_FIRSTHDR(&message);
-            (*header).cmsg_level = libc::SOL_SOCKET;
-            (*header).cmsg_type = libc::SCM_RIGHTS;
-            (*header).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<libc::c_int>() as u32) as usize;
-            std::ptr::write_unaligned(libc::CMSG_DATA(header).cast::<libc::c_int>(), fd);
-        }
-    }
-    unsafe { libc::sendmsg(socket, &message, libc::MSG_NOSIGNAL) };
+    use std::os::fd::BorrowedFd;
+    // SAFETY: socket is the open connection the caller serves, and it stays open while this borrow lives.
+    let borrowed = unsafe { BorrowedFd::borrow_raw(socket) };
+    let attached: Vec<BorrowedFd<'_>> = fd
+        .into_iter()
+        // SAFETY: the caller passes a descriptor it holds open until reply returns.
+        .map(|fd| unsafe { BorrowedFd::borrow_raw(fd) })
+        .collect();
+    let _ = job_sys::socket::send(borrowed, text.as_bytes(), &attached);
 }
 
 fn serve_one(options: &Options, socket: libc::c_int) -> bool {
@@ -653,6 +646,7 @@ fn serve_one(options: &Options, socket: libc::c_int) -> bool {
         match &request {
             Request::Spawn { .. } => {
                 let pid = spawn_supervisor(options, &request, &fds)?;
+                // SAFETY: pidfd_open takes numbers only.
                 let pidfd =
                     unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) } as libc::c_int;
                 Ok((format!("ok {pid}"), (pidfd >= 0).then_some(pidfd)))
@@ -709,14 +703,12 @@ fn serve_one(options: &Options, socket: libc::c_int) -> bool {
             }
         }
     });
-    for fd in fds {
-        unsafe { libc::close(fd) };
-    }
+    close_all(&fds);
     match outcome {
         Ok((text, fd)) => {
             reply(socket, &text, fd);
             if let Some(fd) = fd {
-                unsafe { libc::close(fd) };
+                close_all(&[fd]);
             }
         }
         Err(message) => {
@@ -730,6 +722,7 @@ fn serve_one(options: &Options, socket: libc::c_int) -> bool {
 fn join_cgroup(pid: i32, cgroup: &Path) -> Result<(), String> {
     let directory = CString::new(cgroup.as_os_str().as_bytes())
         .map_err(|_| "a NUL byte in the cgroup path".to_owned())?;
+    // SAFETY: directory is a NUL-terminated CString that lives until the call returns.
     let base = unsafe {
         libc::open(
             directory.as_ptr(),
@@ -739,6 +732,7 @@ fn join_cgroup(pid: i32, cgroup: &Path) -> Result<(), String> {
     if base < 0 {
         return Err(format!("{}: {}", cgroup.display(), errno()));
     }
+    // SAFETY: the name is a static NUL-terminated string, and base was opened above.
     let procs = unsafe {
         libc::openat(
             base,
@@ -747,14 +741,15 @@ fn join_cgroup(pid: i32, cgroup: &Path) -> Result<(), String> {
         )
     };
     let opened = errno();
-    unsafe { libc::close(base) };
+    close_all(&[base]);
     if procs < 0 {
         return Err(format!("{}/cgroup.procs: {opened}", cgroup.display()));
     }
     let text = pid.to_string();
+    // SAFETY: text is a readable buffer of text.len() bytes that lives until the call returns.
     let written = unsafe { libc::write(procs, text.as_ptr().cast(), text.len()) };
     let failed = errno();
-    unsafe { libc::close(procs) };
+    close_all(&[procs]);
     if written < 0 {
         return Err(format!("pid {pid} into {}: {failed}", cgroup.display()));
     }
@@ -762,13 +757,17 @@ fn join_cgroup(pid: i32, cgroup: &Path) -> Result<(), String> {
 }
 
 fn identity_of(uid: u32) -> Result<(libc::gid_t, Vec<libc::gid_t>), String> {
+    // SAFETY: getpwuid takes a number only.
     let entry = unsafe { libc::getpwuid(uid) };
     if entry.is_null() {
         return Err(format!("uid {uid} is not a user"));
     }
-    let (name, gid) = unsafe { ((*entry).pw_name, (*entry).pw_gid) };
+    // SAFETY: getpwuid returned a pointer to its own entry, not null, and no other passwd call runs before it is read here.
+    let entry = unsafe { &*entry };
+    let (name, gid) = (entry.pw_name, entry.pw_gid);
     let mut groups = vec![0 as libc::gid_t; 256];
     let mut count = groups.len() as libc::c_int;
+    // SAFETY: name is the NUL-terminated name in the entry, still unchanged, and groups has room for count ids.
     if unsafe { libc::getgrouplist(name, gid, groups.as_mut_ptr(), &mut count) } < 0 {
         return Err(format!("uid {uid} is in more than 256 groups"));
     }
@@ -783,10 +782,12 @@ fn opened_by_child(path: &Path, flags: i32, base: Option<libc::c_int>) -> libc::
     let flags = flags | libc::O_CLOEXEC | libc::O_NOCTTY;
     let fd = match base {
         Some(base) => {
+            // SAFETY: open_how holds only numbers, for which all zero bytes are a valid value.
             let mut how: libc::open_how = unsafe { std::mem::zeroed() };
             how.flags = flags as u64;
             how.resolve =
                 libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_MAGICLINKS;
+            // SAFETY: name is a NUL-terminated CString and how an open_how of the size passed, both living until the call returns.
             unsafe {
                 libc::syscall(
                     libc::SYS_openat2,
@@ -797,6 +798,7 @@ fn opened_by_child(path: &Path, flags: i32, base: Option<libc::c_int>) -> libc::
                 ) as libc::c_int
             }
         }
+        // SAFETY: name is a NUL-terminated CString that lives until the call returns.
         None if path.is_absolute() => unsafe { libc::open(name.as_ptr(), flags) },
         None => return -libc::EINVAL,
     };
@@ -815,6 +817,7 @@ fn open_as(
 ) -> Result<libc::c_int, String> {
     let (gid, groups) = identity_of(uid)?;
     let mut pair = [0 as libc::c_int; 2];
+    // SAFETY: pair is room for the two descriptors socketpair writes.
     if unsafe {
         libc::socketpair(
             libc::AF_UNIX,
@@ -827,18 +830,15 @@ fn open_as(
         return Err(format!("socketpair: {}", errno()));
     }
     let [ours, theirs] = pair;
+    // SAFETY: the broker runs one thread, so no lock in the child's copy of memory is held by another thread.
     let child = unsafe { libc::fork() };
     if child < 0 {
         close_all(&[ours, theirs]);
         return Err(format!("fork: {}", errno()));
     }
     if child == 0 {
-        unsafe { libc::close(ours) };
-        let dropped = unsafe {
-            libc::setgroups(groups.len(), groups.as_ptr()) == 0
-                && libc::setresgid(gid, gid, gid) == 0
-                && libc::setresuid(uid, uid, uid) == 0
-        };
+        close_all(&[ours]);
+        let dropped = job_sys::process::become_user(uid, gid, &groups).is_ok();
         let result = if dropped {
             opened_by_child(path, flags, base)
         } else {
@@ -849,9 +849,9 @@ fn open_as(
         } else {
             reply(theirs, &format!("errno {}", -result), None);
         }
-        unsafe { libc::_exit(0) };
+        job_sys::process::exit_now(0);
     }
-    unsafe { libc::close(theirs) };
+    close_all(&[theirs]);
     let mut buffer = [0u8; 4096];
     let mut received = Vec::new();
     let answered = ready_within(ours, CHILD_LIMIT_MS);
@@ -859,7 +859,7 @@ fn open_as(
         Some(Received::Message(length)) => Some(length),
         _ => None,
     };
-    unsafe { libc::close(ours) };
+    close_all(&[ours]);
     let _ = wait_child(child, if answered { CHILD_LIMIT_MS } else { 0 });
     if !answered {
         return Err(format!(
@@ -895,26 +895,24 @@ fn remove_runtime(uid: u32) -> Result<(), String> {
     let gid = std::fs::symlink_metadata(&place)
         .map_err(|error| format!("{}: {error}", place.display()))?
         .gid();
+    // SAFETY: the broker runs one thread, so no lock in the child's copy of memory is held by another thread.
     let child = unsafe { libc::fork() };
     if child < 0 {
         return Err(format!("fork: {}", errno()));
     }
     if child == 0 {
-        let emptied = unsafe {
-            libc::setgroups(0, std::ptr::null()) == 0
-                && libc::setresgid(gid, gid, gid) == 0
-                && libc::setresuid(uid, uid, uid) == 0
-        } && std::fs::read_dir(&place).is_ok_and(|entries| {
-            entries.flatten().all(|entry| {
-                let path = entry.path();
-                match entry.file_type() {
-                    Ok(kind) if kind.is_dir() => std::fs::remove_dir_all(&path).is_ok(),
-                    Ok(_) => std::fs::remove_file(&path).is_ok(),
-                    Err(_) => false,
-                }
-            })
-        });
-        unsafe { libc::_exit(i32::from(!emptied)) };
+        let emptied = job_sys::process::become_user(uid, gid, &[]).is_ok()
+            && std::fs::read_dir(&place).is_ok_and(|entries| {
+                entries.flatten().all(|entry| {
+                    let path = entry.path();
+                    match entry.file_type() {
+                        Ok(kind) if kind.is_dir() => std::fs::remove_dir_all(&path).is_ok(),
+                        Ok(_) => std::fs::remove_file(&path).is_ok(),
+                        Err(_) => false,
+                    }
+                })
+            });
+        job_sys::process::exit_now(i32::from(!emptied));
     }
     match wait_child(child, CHILD_LIMIT_MS) {
         None => {
@@ -959,13 +957,17 @@ fn poll_set(signals: libc::c_int, socket: libc::c_int, serving: bool) -> [libc::
 }
 
 pub fn run(options: &Options) -> Result<i32, String> {
+    // SAFETY: umask takes a number only.
     unsafe { libc::umask(0o077) };
     let user = user(&options.user)?;
     hand_over(options, &user)?;
     let set = blocked();
+    // SAFETY: set is a filled signal set, and a null old set asks for nothing back.
     unsafe { libc::sigprocmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) };
+    // SAFETY: set is a filled signal set that lives until the call returns.
     let signals = unsafe { libc::signalfd(-1, &set, libc::SFD_CLOEXEC | libc::SFD_NONBLOCK) };
     let mut pair = [0; 2];
+    // SAFETY: pair is room for the two descriptors socketpair writes.
     if unsafe {
         libc::socketpair(
             libc::AF_UNIX,
@@ -979,7 +981,7 @@ pub fn run(options: &Options) -> Result<i32, String> {
     }
     let [mine, theirs] = pair;
     let jobd = start_jobd(options, &user, theirs)?;
-    unsafe { libc::close(theirs) };
+    close_all(&[theirs]);
     crate::say(&format!(
         "jobd started as {} (pid {jobd}, uid {}); the broker serves its requests",
         options.user, user.uid
@@ -987,25 +989,25 @@ pub fn run(options: &Options) -> Result<i32, String> {
     let mut serving = true;
     loop {
         let mut polled = poll_set(signals, mine, serving);
-        if unsafe { libc::poll(polled.as_mut_ptr(), 2, -1) } < 0 {
+        if job_sys::process::poll(&mut polled, -1).is_err() {
             continue;
         }
         if polled[1].revents != 0 && !serve_one(options, mine) {
             serving = false;
         }
         if polled[0].revents != 0 {
+            // SAFETY: signalfd_siginfo holds only numbers, for which all zero bytes are a valid value.
             let mut info: libc::signalfd_siginfo = unsafe { std::mem::zeroed() };
             let size = std::mem::size_of::<libc::signalfd_siginfo>();
+            // SAFETY: info is a writable signalfd_siginfo of size bytes that lives until the call returns.
             while unsafe { libc::read(signals, (&raw mut info).cast(), size) } == size as isize {
                 let signal = info.ssi_signo as libc::c_int;
                 if signal != libc::SIGCHLD {
-                    unsafe { libc::kill(jobd, signal) };
+                    let _ = job_sys::process::kill(jobd, signal);
                 }
             }
-            loop {
-                let mut status = 0;
-                let reaped = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
-                if reaped <= 0 {
+            while let Ok((reaped, status)) = job_sys::process::wait(-1, libc::WNOHANG) {
+                if reaped == 0 {
                     break;
                 }
                 if reaped == jobd {
@@ -1026,8 +1028,8 @@ mod hand_over_tests {
 
     fn me() -> User {
         User {
-            uid: unsafe { libc::geteuid() },
-            gid: unsafe { libc::getegid() },
+            uid: job_sys::ids::euid(),
+            gid: job_sys::ids::egid(),
         }
     }
 
@@ -1106,6 +1108,7 @@ mod record_tests {
 
     #[test]
     fn a_record_that_can_still_be_written_is_refused() -> Result<(), String> {
+        // SAFETY: the name is a static NUL-terminated string.
         let record = unsafe {
             libc::memfd_create(
                 c"unsealed".as_ptr(),
@@ -1116,7 +1119,7 @@ mod record_tests {
             return Err(errno().to_string());
         }
         let refused = spawn_supervisor(&options(), &spawn(), &[0, 2, record]);
-        unsafe { libc::close(record) };
+        close_all(&[record]);
         match refused {
             Err(message) if message.contains("not sealed") => Ok(()),
             other => Err(format!("{other:?}")),
@@ -1165,8 +1168,8 @@ mod record_tests {
             &options,
             7,
             &User {
-                uid: unsafe { libc::geteuid() },
-                gid: unsafe { libc::getegid() },
+                uid: job_sys::ids::euid(),
+                gid: job_sys::ids::egid(),
             },
             SUPERVISOR_BASE + 7,
         )
@@ -1189,6 +1192,7 @@ mod message_tests {
 
     fn pair() -> [libc::c_int; 2] {
         let mut pair = [0 as libc::c_int; 2];
+        // SAFETY: pair is room for the two descriptors socketpair writes.
         let made = unsafe {
             libc::socketpair(
                 libc::AF_UNIX,
@@ -1205,6 +1209,7 @@ mod message_tests {
     fn a_request_longer_than_the_buffer_is_not_taken_as_a_request() {
         let [ours, theirs] = pair();
         let line = vec![b'a'; 4097];
+        // SAFETY: line is a readable buffer of line.len() bytes that lives until the call returns.
         let sent = unsafe { libc::send(ours, line.as_ptr().cast(), line.len(), 0) };
         assert_eq!(sent, 4097);
         let mut buffer = [0u8; 4096];
@@ -1218,6 +1223,7 @@ mod message_tests {
     fn a_request_of_the_whole_buffer_is_taken() {
         let [ours, theirs] = pair();
         let line = vec![b'a'; 4096];
+        // SAFETY: line is a readable buffer of line.len() bytes that lives until the call returns.
         let sent = unsafe { libc::send(ours, line.as_ptr().cast(), line.len(), 0) };
         assert_eq!(sent, 4096);
         let mut buffer = [0u8; 4096];
@@ -1230,37 +1236,15 @@ mod message_tests {
     #[test]
     fn more_descriptors_than_are_read_refuse_the_request() {
         let [ours, theirs] = pair();
-        let null = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
-        assert!(null >= 0);
-        let many = vec![null; 40];
-        let bytes = std::mem::size_of_val(many.as_slice());
-        let mut control = vec![0u8; unsafe { libc::CMSG_SPACE(bytes as u32) } as usize];
-        let mut text = *b"spawn";
-        let mut vector = libc::iovec {
-            iov_base: text.as_mut_ptr().cast(),
-            iov_len: text.len(),
-        };
-        let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
-        message.msg_iov = &mut vector;
-        message.msg_iovlen = 1;
-        message.msg_control = control.as_mut_ptr().cast();
-        message.msg_controllen = control.len();
-        unsafe {
-            let header = libc::CMSG_FIRSTHDR(&message);
-            (*header).cmsg_level = libc::SOL_SOCKET;
-            (*header).cmsg_type = libc::SCM_RIGHTS;
-            (*header).cmsg_len = libc::CMSG_LEN(bytes as u32) as usize;
-            std::ptr::copy_nonoverlapping(
-                many.as_ptr(),
-                libc::CMSG_DATA(header).cast::<libc::c_int>(),
-                many.len(),
-            );
-        }
-        assert!(unsafe { libc::sendmsg(ours, &message, 0) } >= 0);
+        let null = std::fs::File::open("/dev/null").unwrap();
+        // SAFETY: ours is one end of the pair made above, open until close_all below.
+        let socket = unsafe { std::os::fd::BorrowedFd::borrow_raw(ours) };
+        let many = vec![std::os::fd::AsFd::as_fd(&null); 40];
+        job_sys::socket::send(socket, b"spawn", &many).unwrap();
         let mut buffer = [0u8; 4096];
         let mut fds = Vec::new();
         let got = receive(theirs, &mut buffer, &mut fds);
-        close_all(&[ours, theirs, null]);
+        close_all(&[ours, theirs]);
         assert_eq!(got, Received::Cut);
         assert!(fds.is_empty());
     }
@@ -1271,6 +1255,7 @@ mod child_tests {
     use super::*;
 
     fn forked(body: fn() -> !) -> libc::pid_t {
+        // SAFETY: the child only waits or exits, without taking a lock another test thread could hold.
         let child = unsafe { libc::fork() };
         assert!(child >= 0);
         if child == 0 {
@@ -1283,6 +1268,7 @@ mod child_tests {
     fn a_child_past_the_bound_is_killed_and_not_waited_for() {
         let child = forked(|| {
             loop {
+                // SAFETY: pause takes nothing and touches no memory.
                 unsafe { libc::pause() };
             }
         });
@@ -1290,15 +1276,15 @@ mod child_tests {
         let mut status = 0;
         let mut reaped = 0;
         for _ in 0..500 {
-            reaped = unsafe { libc::waitpid(child, &mut status, libc::WNOHANG) };
+            (reaped, status) = job_sys::process::wait(child, libc::WNOHANG).unwrap_or((-1, 0));
             if reaped != 0 {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         if reaped == 0 {
-            unsafe { libc::kill(child, libc::SIGKILL) };
-            unsafe { libc::waitpid(child, &mut status, 0) };
+            let _ = job_sys::process::kill(child, libc::SIGKILL);
+            let _ = job_sys::process::wait(child, 0);
         }
         assert_eq!(waited, None);
         assert_eq!(reaped, child);
@@ -1307,7 +1293,7 @@ mod child_tests {
 
     #[test]
     fn a_child_that_ends_within_the_bound_gives_its_status() {
-        let child = forked(|| unsafe { libc::_exit(3) });
+        let child = forked(|| job_sys::process::exit_now(3));
         let waited = wait_child(child, 5_000);
         assert!(
             waited.is_some_and(|status| libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 3)
@@ -1329,12 +1315,16 @@ mod child_tests {
 
     #[test]
     fn a_descriptor_placed_on_itself_loses_close_on_exec() {
+        // SAFETY: the path is a static NUL-terminated string.
         let fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
         assert!(fd >= 0);
         let same = placed(fd, fd);
+        // SAFETY: F_GETFD takes numbers only.
         let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        // SAFETY: F_DUPFD_CLOEXEC takes numbers only.
         let other = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 100) };
         let copied = placed(fd, other);
+        // SAFETY: F_GETFD takes numbers only.
         let copied_flags = unsafe { libc::fcntl(other, libc::F_GETFD) };
         close_all(&[fd, other]);
         assert!(same && flags & libc::FD_CLOEXEC == 0);

@@ -301,6 +301,7 @@ dependencies = [
  "job-domain",
  "job-netcount",
  "job-proctrace",
+ "job-sys",
  "libc",
  "p256",
  "png",
@@ -331,6 +332,7 @@ dependencies = [
 name = "job-broker"
 version = "0.1.0"
 dependencies = [
+ "job-sys",
  "libc",
 ]
 
@@ -338,6 +340,7 @@ dependencies = [
 name = "job-client"
 version = "0.1.0"
 dependencies = [
+ "job-sys",
  "libc",
  "serde_json",
 ]
@@ -346,6 +349,7 @@ dependencies = [
 name = "job-domain"
 version = "0.1.0"
 dependencies = [
+ "job-sys",
  "libc",
  "serde",
  "serde_json",
@@ -355,6 +359,7 @@ dependencies = [
 name = "job-init"
 version = "0.1.0"
 dependencies = [
+ "job-sys",
  "libc",
  "sha2",
  "toml",
@@ -372,6 +377,13 @@ name = "job-proctrace"
 version = "0.1.0"
 dependencies = [
  "job-bpf",
+]
+
+[[package]]
+name = "job-sys"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
@@ -428,6 +440,7 @@ dependencies = [
 name = "pam-job"
 version = "0.1.0"
 dependencies = [
+ "job-sys",
  "libc",
 ]
 

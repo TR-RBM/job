@@ -21,11 +21,7 @@ pub const CLEARED: [&str; 4] = [
 ];
 
 pub fn close_on_exec(fd: i32) -> io::Result<()> {
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+    job_sys::fs::close_on_exec(fd)
 }
 
 pub fn descriptor(text: &str) -> io::Result<()> {
@@ -48,12 +44,10 @@ pub fn descriptor(text: &str) -> io::Result<()> {
         )
     })?;
     *DESCRIPTOR.lock().unwrap_or_else(|p| p.into_inner()) =
+        // SAFETY: the parent handed fd to this process for readiness alone and it is open, so this process owns it and nothing else here takes it.
         Some(unsafe { OwnedFd::from_raw_fd(fd) });
     if std::env::var_os(WATCHDOG_VARIABLE).is_some() {
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-        if flags >= 0 {
-            unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
-        }
+        let _ = job_sys::fs::nonblocking(fd);
         *WATCHDOG.lock().unwrap_or_else(|p| p.into_inner()) = Some(0);
     }
     Ok(())
@@ -73,14 +67,7 @@ pub fn watchdog(now_ms: u64) {
         .unwrap_or_else(|p| p.into_inner())
         .as_ref()
     {
-        let line = b"WATCHDOG=1\n";
-        unsafe {
-            libc::write(
-                std::os::fd::AsRawFd::as_raw_fd(fd),
-                line.as_ptr().cast(),
-                line.len(),
-            )
-        };
+        let _ = job_sys::fs::write_to(std::os::fd::AsRawFd::as_raw_fd(fd), b"WATCHDOG=1\n");
     }
 }
 
@@ -136,13 +123,7 @@ fn finish(bytes: &[u8]) {
             .unwrap_or_else(|p| p.into_inner())
             .as_ref()
         {
-            unsafe {
-                libc::write(
-                    std::os::fd::AsRawFd::as_raw_fd(fd),
-                    bytes.as_ptr().cast(),
-                    bytes.len(),
-                )
-            };
+            let _ = job_sys::fs::write_to(std::os::fd::AsRawFd::as_raw_fd(fd), bytes);
         }
         return;
     }

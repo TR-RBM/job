@@ -55,10 +55,7 @@ pub fn deferred() -> bool {
 
 pub fn whole(path: &Path) -> io::Result<()> {
     let opened = File::open(path)?;
-    if unsafe { libc::syncfs(std::os::fd::AsRawFd::as_raw_fd(&opened)) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+    job_sys::fs::sync_filesystem(std::os::fd::AsRawFd::as_raw_fd(&opened))
 }
 
 pub fn charge(syncs: u64) {

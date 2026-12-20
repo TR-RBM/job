@@ -273,7 +273,7 @@ mod tests {
     #[test]
     fn receive_never_panics_on_generated_lines() {
         let valid = [
-            serde_json::to_vec(&super::envelope(&crate::model::Request::Ping)).unwrap(),
+            crate::json::bytes(&super::envelope(&crate::model::Request::Ping)),
             json!({"Submit": {"spec": {"argv": ["true"]}}})
                 .to_string()
                 .into_bytes(),

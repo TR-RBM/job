@@ -76,6 +76,7 @@ pub fn enable(path: &Path) -> io::Result<()> {
     argument[0..4].copy_from_slice(&1u32.to_ne_bytes());
     argument[4..8].copy_from_slice(&u32::from(SHA256).to_ne_bytes());
     argument[8..12].copy_from_slice(&(BLOCK as u32).to_ne_bytes());
+    // SAFETY: argument is a 128-byte fsverity_enable_arg with zero salt and signature sizes and null pointers, and lives until the call returns.
     if unsafe { libc::ioctl(file.as_raw_fd(), ENABLE_VERITY, argument.as_ptr()) } != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -86,6 +87,7 @@ pub fn measure(path: &Path) -> io::Result<Option<String>> {
     let file = std::fs::File::open(path)?;
     let mut buffer = [0u8; 4 + 64];
     buffer[2..4].copy_from_slice(&64u16.to_ne_bytes());
+    // SAFETY: buffer is a fsverity_digest header announcing 64 digest bytes followed by room for them, and lives until the call returns.
     if unsafe { libc::ioctl(file.as_raw_fd(), MEASURE_VERITY, buffer.as_mut_ptr()) } != 0 {
         let error = io::Error::last_os_error();
         return match error.raw_os_error() {

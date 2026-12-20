@@ -60,7 +60,7 @@ pub struct Controls {
 
 impl Controls {
     pub fn fields(&self) -> BTreeMap<String, Value> {
-        serde_json::from_value(serde_json::to_value(self).unwrap()).unwrap()
+        crate::json::fields(self)
     }
 
     pub fn from_settings(settings: &crate::model::Settings) -> Self {
@@ -168,8 +168,7 @@ pub fn resolve(
             sources.insert(name.clone(), Origin::Service);
         }
     }
-    declared.output =
-        serde_json::from_value(serde_json::to_value(fields).unwrap()).map_err(|e| e.to_string())?;
+    declared.output = crate::json::from_fields(fields)?;
     declared.output.validate()?;
     Ok(sources)
 }

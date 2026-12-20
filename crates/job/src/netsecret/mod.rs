@@ -135,7 +135,7 @@ pub fn read(path: &Path) -> Result<String, String> {
             &[("path", shown())],
         ));
     }
-    if meta.uid() != unsafe { libc::geteuid() } {
+    if meta.uid() != job_sys::ids::euid() {
         return Err(message(
             "--net-secret-file: {path} belongs to another user; it must belong to the user the job service runs as",
             &[("path", shown())],

@@ -18,6 +18,7 @@ struct Caps {
 const SETPCAP: u32 = 1 << 8;
 
 fn control(option: libc::c_int, second: libc::c_ulong, third: libc::c_ulong) -> libc::c_long {
+    // SAFETY: every option passed here takes numbers only and touches no memory.
     (unsafe {
         libc::prctl(
             option,
@@ -40,6 +41,7 @@ fn read_caps(out: &mut [Caps; 2]) -> io::Result<()> {
         version: 0x20080522,
         pid: 0,
     };
+    // SAFETY: header is a version 3 header and out holds the two entries that version writes; both live until the call returns.
     check(unsafe { libc::syscall(libc::SYS_capget, &mut header, out.as_mut_ptr()) })
 }
 fn cap_last() -> io::Result<u32> {
@@ -50,6 +52,7 @@ fn cap_last() -> io::Result<u32> {
 }
 fn filter_available() -> io::Result<()> {
     let mut action = libc::SECCOMP_RET_KILL_PROCESS;
+    // SAFETY: action is a u32 that lives until the call returns, which the call reads.
     check(unsafe {
         libc::syscall(
             libc::SYS_seccomp,
@@ -153,6 +156,7 @@ impl Prepared {
                 version: 0x20080522,
                 pid: 0,
             };
+            // SAFETY: header is a version 3 header and caps holds the two entries that version reads; both live until the call returns.
             check(unsafe { libc::syscall(libc::SYS_capset, &header, caps.as_ptr()) })?;
             read_caps(&mut caps)?;
             for (index, entry) in caps.iter().enumerate() {
@@ -184,6 +188,7 @@ impl Prepared {
                 len: self.filter.len() as u16,
                 filter: self.filter.as_ptr().cast_mut(),
             };
+            // SAFETY: program points at self.filter with its length, and both live until the call returns; the kernel copies the filter.
             check(unsafe {
                 libc::syscall(
                     libc::SYS_seccomp,

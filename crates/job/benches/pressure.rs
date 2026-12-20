@@ -1,3 +1,8 @@
+#![expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "a test or a benchmark ends at the first result it does not expect"
+)]
 use std::fs;
 use std::io::Write;
 use std::os::unix::process::CommandExt;
@@ -7,24 +12,16 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "the support module is shared by several test and bench targets, each uses a different part"
+)]
 #[path = "../tests/support/mod.rs"]
 mod support;
 use support::Service;
 
 fn cpu_time() -> Duration {
-    let mut time = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    assert_eq!(
-        unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut time) },
-        0
-    );
-    Duration::new(
-        time.tv_sec.try_into().unwrap(),
-        time.tv_nsec.try_into().unwrap(),
-    )
+    job_sys::process::clock(libc::CLOCK_PROCESS_CPUTIME_ID).unwrap()
 }
 
 fn burn(milliseconds: u64, marker: &Path) {
@@ -46,18 +43,18 @@ fn memory(mib: usize, milliseconds: u64, marker: &Path) {
     assert!(mib <= 24 && milliseconds <= 8000);
     fs::write(marker, b"started").unwrap();
     let wall = Instant::now();
-    let page: usize = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }
-        .try_into()
-        .unwrap();
+    let page = usize::try_from(job_sys::process::page_size().unwrap()).unwrap();
     assert!(page > 0);
     let mut bytes = vec![0_u8; mib * 1024 * 1024];
     for byte in bytes.iter_mut().step_by(page) {
+        // SAFETY: byte is a unique reference into bytes, so it is valid and aligned for a write.
         unsafe { std::ptr::write_volatile(byte, 1) };
         assert!(wall.elapsed() < Duration::from_secs(45));
     }
     let resident = Instant::now();
     while resident.elapsed() < Duration::from_millis(milliseconds) {
         for byte in bytes.iter_mut().step_by(page) {
+            // SAFETY: byte is a unique reference into bytes, so it is valid and aligned for a write.
             unsafe { std::ptr::write_volatile(byte, 1) };
         }
         assert!(wall.elapsed() < Duration::from_secs(45));
@@ -128,21 +125,9 @@ fn external(service: &Service, seed: &str, resource: &str) -> Peer {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    unsafe {
-        command.pre_exec(move || {
-            let fd = libc::open(procs.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
-            if fd < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            let result = libc::write(fd, b"0".as_ptr().cast(), 1);
-            let error = std::io::Error::last_os_error();
-            libc::close(fd);
-            if result != 1 {
-                return Err(error);
-            }
-            Ok(())
-        });
-    }
+    let joined = move || job_sys::fs::write(&procs, b"0");
+    // SAFETY: the closure opens, writes and closes one file, which allocates nothing and takes no lock.
+    unsafe { command.pre_exec(joined) };
     Peer(command.spawn().unwrap())
 }
 

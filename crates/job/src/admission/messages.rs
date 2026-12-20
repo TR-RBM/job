@@ -3,6 +3,10 @@ const CATALOGUE: &[(&str, &str)] = &[
         "Optional Group fair share: --fair-share cpu-request-time|memory-request-time|off. Child Queue/Group weight: --share-weight N (1..10000). Accounts retained reservations over elapsed time; no kernel weight changes.",
         "Optionales Fair Share für Gruppen: --fair-share cpu-request-time|memory-request-time|off. Gewicht der untergeordneten Queue/Group: --share-weight N (1..10000). Rechnet gehaltene Reservierungen über die verstrichene Zeit ab; keine Änderung von Kernel-Gewichten.",
     ),
+    (
+        "a Group in the fair-share path has no fair-share mode",
+        "eine Gruppe im Fair-Share-Pfad hat keinen Fair-Share-Modus",
+    ),
     ("fair share", "Fair Share"),
     ("share weight", "Anteilsgewicht"),
     ("normalized service", "gewichtete Ressourcennutzungszeit"),

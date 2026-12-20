@@ -27,7 +27,7 @@ fn same(left: &Path, right: &Path) -> bool {
 }
 
 fn supervisor_ancestor(state: &Path) -> Option<i32> {
-    let mut pid = unsafe { libc::getppid() };
+    let mut pid = parent();
     let mut steps = 0;
     while pid > 1 && steps < 256 {
         if supervised_state(&arguments(pid)).is_some_and(|supervised| same(&supervised, state)) {
@@ -88,7 +88,7 @@ pub fn job(state: &Path) -> Option<String> {
 }
 
 fn any_supervisor() -> Option<(i32, PathBuf)> {
-    let mut pid = unsafe { libc::getppid() };
+    let mut pid = parent();
     let mut steps = 0;
     while pid > 1 && steps < 256 {
         if let Some(state) = supervised_state(&arguments(pid)) {
@@ -140,5 +140,9 @@ pub fn job_cgroup(state: &Path) -> Option<String> {
 }
 
 pub fn pid_namespace_init() -> bool {
-    unsafe { libc::getpid() == 1 }
+    std::process::id() == 1
+}
+
+fn parent() -> i32 {
+    i32::try_from(std::os::unix::process::parent_id()).unwrap_or(0)
 }

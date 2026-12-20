@@ -651,7 +651,7 @@ fn state_root(context: &Context) -> Option<PathBuf> {
 
 fn accessible(path: &Path, mode: i32) -> bool {
     std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
-        .is_ok_and(|text| unsafe { libc::access(text.as_ptr(), mode) } == 0)
+        .is_ok_and(|text| job_sys::fs::accessible(&text, mode))
 }
 
 fn state_directory(context: &Context) -> Check {
@@ -662,7 +662,7 @@ fn state_directory(context: &Context) -> Check {
             plain("set the named variable in the environment of the service and of its clients"),
         );
     };
-    let own = unsafe { libc::getuid() };
+    let own = job_sys::ids::uid();
     match fs::metadata(&root) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => ok(
             "state_directory",
@@ -876,45 +876,11 @@ fn daemon_lock(context: &Context) -> Check {
 }
 
 fn group_name(id: u32) -> String {
-    let mut buffer = vec![0u8; 4096];
-    let mut group: libc::group = unsafe { std::mem::zeroed() };
-    let mut found: *mut libc::group = std::ptr::null_mut();
-    let result = unsafe {
-        libc::getgrgid_r(
-            id,
-            &mut group,
-            buffer.as_mut_ptr().cast(),
-            buffer.len(),
-            &mut found,
-        )
-    };
-    if result == 0 && !found.is_null() {
-        unsafe { std::ffi::CStr::from_ptr(group.gr_name) }
-            .to_string_lossy()
-            .into_owned()
-    } else {
-        id.to_string()
-    }
+    crate::users::group_name(id).unwrap_or_else(|| id.to_string())
 }
 
 fn user_name(id: u32) -> Option<String> {
-    let mut buffer = vec![0u8; 4096];
-    let mut user: libc::passwd = unsafe { std::mem::zeroed() };
-    let mut found: *mut libc::passwd = std::ptr::null_mut();
-    let result = unsafe {
-        libc::getpwuid_r(
-            id,
-            &mut user,
-            buffer.as_mut_ptr().cast(),
-            buffer.len(),
-            &mut found,
-        )
-    };
-    (result == 0 && !found.is_null()).then(|| {
-        unsafe { std::ffi::CStr::from_ptr(user.pw_name) }
-            .to_string_lossy()
-            .into_owned()
-    })
+    crate::users::name_of(id)
 }
 
 fn socket(context: &Context) -> Check {
@@ -1153,7 +1119,7 @@ fn surrounding_limits(context: &Context) -> Check {
 }
 
 fn access(context: &Context) -> Check {
-    let own = unsafe { libc::getuid() };
+    let own = job_sys::ids::uid();
     let service_uid = context.service().map(|info| info.uid);
     match (context.group(), service_uid) {
         (None, _) => ok(
@@ -1408,7 +1374,7 @@ fn lingering(context: &Context) -> Option<Check> {
     if !systemd() || context.mode != paths::Mode::User {
         return None;
     }
-    let name = user_name(unsafe { libc::getuid() })?;
+    let name = user_name(job_sys::ids::uid())?;
     Some(
         if Path::new("/var/lib/systemd/linger").join(&name).exists() {
             ok(

@@ -66,7 +66,7 @@ impl Store {
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
             .open(&self.root)?;
         let found = root.metadata()?;
-        let me = unsafe { libc::geteuid() };
+        let me = job_sys::ids::euid();
         if found.uid() != me {
             return Err(io::Error::other(format!(
                 "{} belongs to uid {}, not to uid {me} that runs the service; the state of a service is its own",
@@ -75,6 +75,7 @@ impl Store {
             )));
         }
         if found.mode() & 0o066 != 0 {
+            // SAFETY: fchmod takes numbers only and touches no memory.
             if unsafe { libc::fchmod(root.as_raw_fd(), 0o700 | (found.mode() & 0o011)) } != 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -683,7 +684,7 @@ mod tests {
     fn a_restart_time_in_an_earlier_record_is_neither_kept_nor_written() {
         let job = earlier_record(serde_json::json!({"restart_at_ms": 500}));
         assert_eq!(job.recorded().restart_at_ms, None);
-        let written = serde_json::to_value(revised(&job)).unwrap();
+        let written = crate::json::value(&revised(&job));
         assert!(written.get("restart_at_ms").is_none());
     }
 

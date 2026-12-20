@@ -1,6 +1,6 @@
 use std::fs;
 use std::io;
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -84,12 +84,12 @@ pub struct Counts {
     pub lost: u64,
 }
 
-fn counts_of(map: &OwnedFd) -> io::Result<[u64; 4]> {
+fn counts_of(map: &sys::Map) -> io::Result<[u64; 4]> {
     Ok(sys::lookup(map, 0)?.unwrap_or_default())
 }
 
 pub fn counts(tree: &Path) -> io::Result<Counts> {
-    let map = sys::open(&pins(&fs::canonicalize(tree)?).join(COUNTS), sys::READ_ONLY)?;
+    let map = sys::open_map(&pins(&fs::canonicalize(tree)?).join(COUNTS), sys::READ_ONLY)?;
     let found = counts_of(&map)?;
     Ok(Counts {
         sent: found[program::SENT],
@@ -99,7 +99,7 @@ pub fn counts(tree: &Path) -> io::Result<Counts> {
 
 pub struct Reports {
     ring: Ring,
-    counts: OwnedFd,
+    counts: sys::Map,
     pinned: PathBuf,
     pin: u64,
 }
@@ -108,7 +108,7 @@ impl Reports {
     pub fn open(tree: &Path) -> io::Result<Self> {
         let pins = pins(&fs::canonicalize(tree)?);
         let pinned = pins.join(COUNTS);
-        let counts = sys::open(&pinned, sys::READ_ONLY)?;
+        let counts = sys::open_map(&pinned, sys::READ_ONLY)?;
         let pin = fs::metadata(&pinned)?.ino();
         let bytes = counts_of(&counts)?[program::RING_BYTES] as usize;
         let ring = Ring::open(sys::open(&pins.join(REPORTS), 0)?, bytes)?;
@@ -183,9 +183,9 @@ fn attach_into(tree: &Path, pins: &Path, owner: u32) -> io::Result<()> {
             &pins.join(event.tracepoint()),
         )?;
     }
-    for (name, map) in [(REPORTS, &ring), (COUNTS, &counts)] {
+    for (name, map) in [(REPORTS, ring.as_raw_fd()), (COUNTS, counts.as_raw_fd())] {
         let pin = pins.join(name);
-        sys::pin(map, &pin)?;
+        sys::pin(&map, &pin)?;
         std::os::unix::fs::chown(&pin, Some(owner), None)?;
     }
     Ok(())
