@@ -912,6 +912,8 @@ pub enum Request {
         attempt: Option<u64>,
         #[serde(default)]
         follow: bool,
+        #[serde(default)]
+        from: u64,
     },
     LogQuery {
         id: u64,
@@ -1099,6 +1101,8 @@ pub enum Response {
         mode: Option<crate::streams::Mode>,
         #[serde(default)]
         output_protocol: u32,
+        #[serde(default)]
+        resumes: bool,
     },
     Extended {
         answer: Box<crate::cli2::Answer>,

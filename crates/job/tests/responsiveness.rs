@@ -115,7 +115,12 @@ impl Daemon {
     }
 
     fn job(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_job"))
+        self.command(args).output().unwrap()
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_job"));
+        command
             .args(args)
             .env("JOB_STATE_DIR", &self.state)
             .env("JOB_CONFIG", self.base.join("config.toml"))
@@ -124,9 +129,38 @@ impl Daemon {
             .env_remove("JOB_FAILPOINT")
             .env_remove("JOB_CLI_COMPAT")
             .env_remove("JOB_RUNTIME_DIR")
-            .current_dir(&self.work)
-            .output()
-            .unwrap()
+            .current_dir(&self.work);
+        command
+    }
+
+    #[expect(
+        clippy::zombie_processes,
+        reason = "wait4 below waits for the child and gives its CPU time, which Child::wait does not"
+    )]
+    fn client_cpu(&self, args: &[&str]) -> Duration {
+        let child = self
+            .command(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = libc::pid_t::try_from(child.id()).unwrap();
+        let mut status = 0;
+        // SAFETY: rusage is plain integers, for which all zero bytes are a valid value.
+        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+        // SAFETY: pid is a child of this process that nobody waited for yet, and status and usage live until the call returns, which fills them.
+        let waited = unsafe { libc::wait4(pid, &mut status, 0, &mut usage) };
+        assert_eq!(waited, pid);
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "{args:?}: status {status}"
+        );
+        let time = |value: libc::timeval| {
+            Duration::from_secs(u64::try_from(value.tv_sec).unwrap())
+                + Duration::from_micros(u64::try_from(value.tv_usec).unwrap())
+        };
+        time(usage.ru_utime) + time(usage.ru_stime)
     }
 
     fn ok(&self, args: &[&str]) -> String {
@@ -392,6 +426,69 @@ fn pace_reads_do_not_sync_the_scheduling_ledger() {
         spent <= ticks_and_host,
         "{READS} reads in {seconds} s cost {spent} syncs, more than the tick and host allow ({ticks_and_host})"
     );
+}
+
+#[test]
+fn pace_a_run_spends_little_cpu_in_its_client_however_large_the_state() {
+    const JOBS: usize = 120;
+    let daemon = Daemon::start("client-cpu");
+    daemon.ok(&["queue", "create", "parked"]);
+    daemon.ok(&["queue", "pause", "parked"]);
+    let long = "x".repeat(32 * 1024);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                for _ in 0..JOBS / 4 {
+                    daemon.ok(&["submit", "-q", "parked", "--", "true", &long]);
+                }
+            });
+        }
+    });
+    let start = daemon.client_cpu(&["run", "--on-interrupt", "cancel", "--", "true"]);
+    let waiting = daemon.client_cpu(&["run", "--on-interrupt", "cancel", "--", "sleep", "2"]);
+    assert!(
+        start < Duration::from_millis(50),
+        "job run -- true took {start:?} of CPU"
+    );
+    assert!(
+        waiting.saturating_sub(start) < Duration::from_millis(50),
+        "job run -- sleep 2 took {waiting:?} of CPU, {start:?} of it to start"
+    );
+}
+
+#[test]
+fn pace_a_run_keeps_its_output_whole_across_a_restart_of_the_service() {
+    use std::io::BufRead;
+    let mut daemon = Daemon::start("run-restart");
+    let mut run = daemon
+        .command(&[
+            "run",
+            "--on-interrupt",
+            "cancel",
+            "--",
+            "sh",
+            "-c",
+            "echo one; sleep 3; echo two",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut out = std::io::BufReader::new(run.stdout.take().unwrap());
+    let mut first = String::new();
+    out.read_line(&mut first).unwrap();
+    assert_eq!(first, "one\n");
+    daemon.restart();
+    let mut rest = String::new();
+    out.read_to_string(&mut rest).unwrap();
+    let output = run.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(rest, "two\n");
 }
 
 #[test]

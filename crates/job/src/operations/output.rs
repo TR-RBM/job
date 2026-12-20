@@ -1,4 +1,5 @@
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -18,6 +19,7 @@ const RECORD: &[u8; 4] = b"JOL1";
 const META_LIMIT: usize = 1 << 20;
 const POLL: Duration = Duration::from_millis(25);
 const HEARTBEAT: Duration = Duration::from_secs(1);
+const RECONNECT: Duration = Duration::from_millis(250);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Serialize, Deserialize)]
@@ -49,10 +51,30 @@ pub struct Step {
     pub trimmed: Option<u64>,
 }
 
+impl Step {
+    fn waiting() -> Self {
+        Self {
+            records: Vec::new(),
+            complete: false,
+            terminal: false,
+            exit_status: 0,
+            error: None,
+            quota: None,
+            trimmed: None,
+        }
+    }
+}
+
 pub struct Served {
     stream: BufReader<UnixStream>,
+    id: u64,
     attempt: u64,
     mode: Option<Mode>,
+    follow: bool,
+    resumes: bool,
+    next: u64,
+    lost: Option<Instant>,
+    tried: Option<Instant>,
 }
 
 pub enum Feed {
@@ -107,23 +129,98 @@ fn answer(stream: &mut BufReader<UnixStream>) -> Result<Response, String> {
 }
 
 impl Served {
-    fn open(id: u64, attempt: Option<u64>, follow: bool) -> Result<Self, String> {
+    fn open(id: u64, attempt: Option<u64>, follow: bool, from: u64) -> Result<Self, String> {
         let mut stream = connect(&Request::Output {
             id,
             attempt,
             follow,
+            from,
         })?;
         match answer(&mut stream)? {
-            Response::Output { attempt, mode, .. } => Ok(Self {
-                stream,
+            Response::Output {
                 attempt,
                 mode,
+                resumes,
+                ..
+            } => Ok(Self {
+                stream,
+                id,
+                attempt,
+                mode,
+                follow,
+                resumes,
+                next: from,
+                lost: None,
+                tried: None,
             }),
             Response::Error { message } => Err(message),
             _ => Err(message(
                 "the service does not serve output; restart it from the same release as this command",
                 &[],
             )),
+        }
+    }
+
+    fn ready(&self) -> io::Result<bool> {
+        if !self.stream.buffer().is_empty() {
+            return Ok(true);
+        }
+        let mut watched = [libc::pollfd {
+            fd: self.stream.get_ref().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        }];
+        let limit = libc::c_int::try_from(POLL.as_millis()).unwrap_or(libc::c_int::MAX);
+        match job_sys::process::poll(&mut watched, limit) {
+            Ok(count) => Ok(count > 0),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn step(&mut self) -> io::Result<Step> {
+        if self.lost.is_some() {
+            self.resume();
+            return Ok(Step::waiting());
+        }
+        let read = match self.ready() {
+            Ok(false) => return Ok(Step::waiting()),
+            Ok(true) => self.read(),
+            Err(error) => Err(error),
+        };
+        match read {
+            Ok(step) => {
+                for record in &step.records {
+                    let covered = if record.source == Source::Gap {
+                        record.gap_counts().0
+                    } else {
+                        1
+                    };
+                    self.next = self.next.max(record.sequence.saturating_add(covered));
+                }
+                Ok(step)
+            }
+            Err(_) if self.follow && self.resumes => {
+                self.lost = Some(Instant::now());
+                self.resume();
+                Ok(Step::waiting())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn resume(&mut self) {
+        if self.tried.is_some_and(|at| at.elapsed() < RECONNECT) {
+            return;
+        }
+        self.tried = Some(Instant::now());
+        if let Ok(again) = Self::open(self.id, Some(self.attempt), true, self.next)
+            && again.resumes
+            && again.attempt == self.attempt
+        {
+            self.stream = again.stream;
+            self.lost = None;
+            self.tried = None;
         }
     }
 
@@ -190,8 +287,10 @@ impl Served {
 impl Feed {
     pub fn open(id: u64, attempt: Option<u64>, follow: bool) -> Result<Self, String> {
         let store = store()?;
-        if !state_readable(&store, id) {
-            return Served::open(id, attempt, follow).map(Self::Served);
+        match Served::open(id, attempt, follow, 0) {
+            Ok(served) => return Ok(Self::Served(served)),
+            Err(error) if !state_readable(&store, id) => return Err(error),
+            Err(_) => {}
         }
         let mut reader = Reader::open(&store, id, attempt).map_err(|error| error.to_string())?;
         if !follow {
@@ -202,6 +301,13 @@ impl Feed {
 
     pub fn served(&self) -> bool {
         matches!(self, Self::Served(_))
+    }
+
+    pub fn lost(&self) -> Option<Duration> {
+        match self {
+            Self::Direct(_) => None,
+            Self::Served(served) => served.lost.map(|since| since.elapsed()),
+        }
     }
 
     pub fn mode(&self) -> Option<Mode> {
@@ -232,7 +338,7 @@ impl Feed {
                     trimmed: batch.trimmed,
                 })
             }
-            Self::Served(served) => served.read().map_err(|error| {
+            Self::Served(served) => served.step().map_err(|error| {
                 message(
                     "the service stopped serving the output: {error}",
                     &[("error", error.to_string())],
@@ -261,6 +367,7 @@ fn stream(
     id: u64,
     attempt: Option<u64>,
     follow: bool,
+    from: u64,
     out: &mut UnixStream,
 ) -> io::Result<()> {
     let opened = Reader::open(store, id, attempt).and_then(|mut reader| {
@@ -286,6 +393,7 @@ fn stream(
             attempt: reader.attempt,
             mode: reader.mode,
             output_protocol: crate::streams::PROTOCOL,
+            resumes: true,
         },
     )?;
     let mut told = Instant::now();
@@ -307,6 +415,14 @@ fn stream(
             }
         };
         for record in &batch.records {
+            let covered = if record.source == Source::Gap {
+                record.gap_counts().0
+            } else {
+                1
+            };
+            if record.sequence.saturating_add(covered) <= from {
+                continue;
+            }
             if record.source == Source::Gap {
                 let (records, bytes) = record.gap_counts();
                 meta(
@@ -389,7 +505,8 @@ pub fn serve(store: &Store, request: Request, mut out: UnixStream) -> io::Result
             id,
             attempt,
             follow,
-        } => stream(store, id, attempt, follow, &mut out),
+            from,
+        } => stream(store, id, attempt, follow, from, &mut out),
         Request::LogQuery { id, attempt, query } => {
             line(&mut out, &queried(store, id, attempt, &query))
         }
@@ -412,24 +529,25 @@ pub fn log_command(rest: &[String]) -> Result<ExitCode, String> {
     } else {
         (None, &rest[1..])
     };
-    let text = if state_readable(&store, id) {
-        crate::query::run(&selected(&store, id, attempt)?, query)?
-    } else {
-        let mut stream = connect(&Request::LogQuery {
-            id,
-            attempt,
-            query: query.to_vec(),
-        })?;
-        match answer(&mut stream)? {
-            Response::Done { line } => line,
-            Response::Error { message } => return Err(message),
-            _ => {
-                return Err(message(
-                    "the service does not serve output; restart it from the same release as this command",
-                    &[],
-                ));
-            }
+    let served = connect(&Request::LogQuery {
+        id,
+        attempt,
+        query: query.to_vec(),
+    })
+    .and_then(|mut stream| answer(&mut stream));
+    let text = match served {
+        Ok(Response::Done { line }) => line,
+        Ok(Response::Error { message }) => return Err(message),
+        _ if state_readable(&store, id) => {
+            crate::query::run(&selected(&store, id, attempt)?, query)?
         }
+        Ok(_) => {
+            return Err(message(
+                "the service does not serve output; restart it from the same release as this command",
+                &[],
+            ));
+        }
+        Err(error) => return Err(error),
     };
     println!("{text}");
     Ok(ExitCode::SUCCESS)

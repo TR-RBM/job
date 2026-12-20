@@ -124,7 +124,13 @@ pub fn live(job: &Job, timeout_ms: u64) -> Result<ExitCode, String> {
                 unavailable = None;
             }
         }
-        if batch.records.is_empty() {
+        if reader
+            .lost()
+            .is_some_and(|lost| lost >= Duration::from_secs(60))
+        {
+            return Ok(crate::cli_contract::unavailable(job.id, false));
+        }
+        if batch.records.is_empty() && (!reader.served() || reader.lost().is_some()) {
             std::thread::sleep(
                 Duration::from_millis(25)
                     .min(Duration::from_millis(timeout_ms).saturating_sub(started.elapsed())),
@@ -267,7 +273,7 @@ pub fn logs(args: &[String]) -> Result<ExitCode, String> {
             }
             return Ok(ExitCode::SUCCESS);
         }
-        if batch.records.is_empty() {
+        if batch.records.is_empty() && (!reader.served() || reader.lost().is_some()) {
             std::thread::sleep(Duration::from_millis(25));
         }
     }
