@@ -288,7 +288,7 @@ fn scanned(disk: &impl Disk, number: u32) -> Result<Scanned, Refusal> {
         end: end as u64,
         next: reader.lsn(),
         length: bytes.len() as u64,
-        torn: torn || bytes[end..].iter().any(|byte| *byte != 0),
+        torn: torn || !frame::zero(&bytes[end..]),
     })
 }
 

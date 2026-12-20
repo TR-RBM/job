@@ -30,8 +30,16 @@ fn u64_at(bytes: &[u8], at: usize) -> Option<u64> {
     Some(u64::from_le_bytes(part(bytes, at, 8)?.try_into().ok()?))
 }
 
-fn zero(bytes: &[u8]) -> bool {
-    bytes.iter().all(|byte| *byte == 0)
+/// Whether every byte is zero. A log segment is laid out ahead at its full
+/// size, so a reader checks megabytes of its unwritten end; whole blocks are
+/// or-ed together without stopping inside one, which the compiler turns into
+/// wide instructions, unlike a byte loop that may stop at any byte.
+pub(super) fn zero(bytes: &[u8]) -> bool {
+    let (blocks, tail) = bytes.as_chunks::<64>();
+    blocks
+        .iter()
+        .all(|block| block.iter().fold(0, |seen, byte| seen | byte) == 0)
+        && tail.iter().all(|byte| *byte == 0)
 }
 
 fn entry_sum(salt: u64, lsn: u64, kind: u8, length: u32, body: &[u8]) -> u32 {
@@ -416,6 +424,22 @@ mod tests {
             &group[GROUP_HEADER..GROUP_HEADER + length],
         );
         group[20..24].copy_from_slice(&sum.to_le_bytes());
+    }
+
+    #[test]
+    fn a_single_set_byte_anywhere_is_not_zero() {
+        for length in 0..200 {
+            let mut bytes = vec![0u8; length];
+            assert!(zero(&bytes));
+            for at in 0..length {
+                for bit in 0..8 {
+                    bytes[at] = 1 << bit;
+                    assert!(!zero(&bytes), "length {length}, byte {at}, bit {bit}");
+                    assert!(!zero(&bytes[at..]));
+                    bytes[at] = 0;
+                }
+            }
+        }
     }
 
     #[test]

@@ -122,7 +122,7 @@ pub fn recover(disk: &impl Disk) -> Result<Recovered, Refusal> {
             }
         };
         let rest = body.get(end..).unwrap_or_default();
-        if rest.iter().any(|byte| *byte != 0) {
+        if !frame::zero(rest) {
             if !last || frame::following(header.salt, &body, end).is_some() {
                 return Err(Refusal::Corrupt {
                     segment: first_lsn,

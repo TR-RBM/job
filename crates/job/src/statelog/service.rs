@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use super::archive::Meta;
 use super::disk::Directory;
 use super::frame::BLOCK;
-use super::log::{Hooks, Kind, Loaded, Log, Opened, Pending, Places, Settings};
+use super::log::{Hooks, Kind, Loaded, Log, Opened, Pending, Places, Replayed, Settings};
 use super::writer::Waiter;
 use crate::model::{Env, Job, State};
 
@@ -58,18 +58,48 @@ pub struct Reserved {
 
 pub(super) type Reservations = BTreeMap<(u32, String), Reserved>;
 
-pub(super) fn reservations(opened: &Opened) -> Reservations {
-    let kept: Value = opened
-        .snapshot
-        .as_deref()
-        .and_then(|body| serde_json::from_slice(body).ok())
-        .unwrap_or(Value::Null);
+pub(super) enum Snapshot {
+    Absent,
+    Unreadable,
+    Read(Value),
+}
+
+static NOTHING: Value = Value::Null;
+
+impl Snapshot {
+    pub(super) fn of(opened: &Opened) -> Snapshot {
+        match opened.snapshot.as_deref() {
+            None => Snapshot::Absent,
+            Some(body) => serde_json::from_slice(body).map_or(Snapshot::Unreadable, Snapshot::Read),
+        }
+    }
+
+    fn value(&self) -> &Value {
+        match self {
+            Snapshot::Read(kept) => kept,
+            Snapshot::Absent | Snapshot::Unreadable => &NOTHING,
+        }
+    }
+}
+
+fn parsed(entry: &Replayed, wanted: &[Kind]) -> Option<Value> {
+    if !wanted.contains(&entry.kind) {
+        return None;
+    }
+    serde_json::from_slice(&entry.body).ok()
+}
+
+pub(super) fn reservations(snapshot: &Snapshot, entries: &[Replayed]) -> Reservations {
     let mut found = Reservations::new();
-    for held in kept["idempotency"].as_array().into_iter().flatten() {
+    for held in snapshot.value()["idempotency"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
         reserved(&mut found, held);
     }
-    for entry in &opened.entries {
-        let Ok(body) = serde_json::from_slice::<Value>(&entry.body) else {
+    for entry in entries {
+        let Some(body) = parsed(entry, &[Kind::Idempotency, Kind::Removed]) else {
             continue;
         };
         match entry.kind {
@@ -264,64 +294,130 @@ fn ended_state(job: &Value) -> bool {
     )
 }
 
-pub(super) fn replayed(opened: &Opened) -> (Live, u64) {
-    let kept: Value = opened
-        .snapshot
-        .as_deref()
-        .and_then(|body| serde_json::from_slice(body).ok())
-        .unwrap_or(Value::Null);
-    let mut next_id = kept["next_id"].as_u64().unwrap_or(0);
-    let mut live = Live::new();
-    for held in kept["live"].as_array().into_iter().flatten() {
-        if let Some(id) = held["job"]["id"].as_u64() {
-            live.insert(id, (held["job"].clone(), Keys::of(held)));
+#[derive(Default, serde::Deserialize)]
+struct Head {
+    id: Option<u64>,
+    attempt: Option<u64>,
+    next: Option<u64>,
+    env: Option<String>,
+    submitted: Option<String>,
+    job: Option<JobHead>,
+}
+
+#[derive(Default, serde::Deserialize)]
+struct JobHead {
+    id: Option<u64>,
+    attempt: Option<u64>,
+}
+
+impl Head {
+    /// Reads only the fields a replay decides by, skipping the rest of the
+    /// body without building it; a body the typed read refuses is read as a
+    /// whole value with the same meaning.
+    fn of(body: &[u8]) -> Option<Head> {
+        if let Ok(head) = serde_json::from_slice(body) {
+            return Some(head);
+        }
+        let whole: Value = serde_json::from_slice(body).ok()?;
+        let text = |key: &str| whole[key].as_str().map(str::to_owned);
+        Some(Head {
+            id: whole["id"].as_u64(),
+            attempt: whole["attempt"].as_u64(),
+            next: whole["next"].as_u64(),
+            env: text("env"),
+            submitted: text("submitted"),
+            job: whole.get("job").map(|job| JobHead {
+                id: job["id"].as_u64(),
+                attempt: job["attempt"].as_u64(),
+            }),
+        })
+    }
+}
+
+enum Source {
+    Held(Value),
+    Entry(usize),
+}
+
+pub(super) fn replayed(snapshot: &mut Snapshot, entries: &[Replayed]) -> (Live, u64) {
+    let mut next_id = snapshot.value()["next_id"].as_u64().unwrap_or(0);
+    let mut found: BTreeMap<u64, (Source, u64, Keys)> = BTreeMap::new();
+    let held = match snapshot {
+        Snapshot::Read(kept) => kept.get_mut("live").map(Value::take),
+        Snapshot::Absent | Snapshot::Unreadable => None,
+    };
+    if let Some(Value::Array(held)) = held {
+        for mut held in held {
+            let keys = Keys::of(&held);
+            let job = held.get_mut("job").map(Value::take).unwrap_or_default();
+            if let Some(id) = job["id"].as_u64() {
+                let attempt = attempt_of(&job);
+                found.insert(id, (Source::Held(job), attempt, keys));
+            }
         }
     }
-    for entry in &opened.entries {
-        let Ok(body) = serde_json::from_slice::<Value>(&entry.body) else {
+    for (at, entry) in entries.iter().enumerate() {
+        if !matches!(
+            entry.kind,
+            Kind::Job | Kind::Ended | Kind::Removed | Kind::NextId
+        ) {
+            continue;
+        }
+        let Some(head) = Head::of(&entry.body) else {
             continue;
         };
-        let id = body["id"].as_u64();
         match entry.kind {
             Kind::Job => {
-                let job = body["job"].clone();
-                let Some(id) = job["id"].as_u64() else {
+                let Some(job) = head.job else {
                     continue;
                 };
-                let earlier = live
+                let Some(id) = job.id else {
+                    continue;
+                };
+                let earlier = found
                     .get(&id)
-                    .map(|(_, keys)| keys.clone())
+                    .map(|(_, _, keys)| keys.clone())
                     .unwrap_or_default();
-                let keys = match body["env"].as_str() {
-                    Some(_) => {
-                        let mut keys = Keys::of(&body);
-                        if keys.submitted.is_none() {
-                            keys.submitted = earlier.submitted;
-                        }
-                        keys
-                    }
+                let keys = match head.env {
+                    Some(env) => Keys {
+                        env: Some(env),
+                        submitted: head.submitted.or(earlier.submitted),
+                    },
                     None => earlier,
                 };
-                live.insert(id, (job, keys));
+                found.insert(id, (Source::Entry(at), job.attempt.unwrap_or(0), keys));
             }
             Kind::Ended => {
-                if let Some(id) = id
-                    && live
+                if let Some(id) = head.id
+                    && found
                         .get(&id)
-                        .is_some_and(|(job, _)| Some(attempt_of(job)) == body["attempt"].as_u64())
+                        .is_some_and(|(_, attempt, _)| Some(*attempt) == head.attempt)
                 {
-                    live.remove(&id);
+                    found.remove(&id);
                 }
             }
             Kind::Removed => {
-                if let Some(id) = id {
-                    live.remove(&id);
+                if let Some(id) = head.id {
+                    found.remove(&id);
                 }
             }
-            Kind::NextId => next_id = body["next"].as_u64().unwrap_or(next_id),
+            Kind::NextId => next_id = head.next.unwrap_or(next_id),
             _ => {}
         }
     }
+    let live = found
+        .into_iter()
+        .map(|(id, (source, _, keys))| {
+            let job = match source {
+                Source::Held(job) => job,
+                Source::Entry(at) => serde_json::from_slice::<Value>(&entries[at].body)
+                    .ok()
+                    .and_then(|mut body| body.get_mut("job").map(Value::take))
+                    .unwrap_or_default(),
+            };
+            (id, (job, keys))
+        })
+        .collect();
     (live, next_id)
 }
 
@@ -368,15 +464,17 @@ fn unhex(text: &str) -> Option<[u8; 32]> {
     Some(key)
 }
 
-fn counted(opened: &Opened) -> Option<Counts> {
-    let kept: Value = serde_json::from_slice(opened.snapshot.as_deref()?).ok()?;
+fn counted(snapshot: &Snapshot, entries: &[Replayed]) -> Option<Counts> {
+    let Snapshot::Read(kept) = snapshot else {
+        return None;
+    };
     let mut counts: Counts = kept["blobs"]
         .as_object()?
         .iter()
         .filter_map(|(key, count)| Some((key.clone(), count.as_u64()?)))
         .collect();
-    for entry in &opened.entries {
-        let Ok(body) = serde_json::from_slice::<Value>(&entry.body) else {
+    for entry in entries {
+        let Some(body) = parsed(entry, &[Kind::Job, Kind::Removed]) else {
             continue;
         };
         match entry.kind {
@@ -417,15 +515,14 @@ pub enum Stop {
     Unreadable,
 }
 
-pub(super) fn stopped(opened: &Opened, mark: Option<&Value>) -> Stop {
-    let Some(body) = opened.snapshot.as_deref() else {
-        return Stop::Absent;
-    };
-    let Ok(kept) = serde_json::from_slice::<Value>(body) else {
-        return Stop::Unreadable;
+pub(super) fn stopped(snapshot: &Snapshot, entries: &[Replayed], mark: Option<&Value>) -> Stop {
+    let kept = match snapshot {
+        Snapshot::Absent => return Stop::Absent,
+        Snapshot::Unreadable => return Stop::Unreadable,
+        Snapshot::Read(kept) => kept,
     };
     let stop = &kept["stop"];
-    if stop.is_null() || !opened.entries.is_empty() {
+    if stop.is_null() || !entries.is_empty() {
         return Stop::Absent;
     }
     let Some(jobs) = stop["jobs"].as_array() else {
@@ -449,10 +546,11 @@ pub fn attach(root: &Path, mark: &Value, files: bool) -> io::Result<Stop> {
     let fresh = opened.snapshot.is_none()
         && opened.entries.is_empty()
         && pending.untouched().map_err(refused)?;
-    let (live, next_id) = replayed(&opened);
-    let reservations = reservations(&opened);
-    let stop = stopped(&opened, Some(mark));
-    let counts = counted(&opened);
+    let mut snapshot = Snapshot::of(&opened);
+    let reservations = reservations(&snapshot, &opened.entries);
+    let stop = stopped(&snapshot, &opened.entries, Some(mark));
+    let counts = counted(&snapshot, &opened.entries);
+    let (live, next_id) = replayed(&mut snapshot, &opened.entries);
     let clean = matches!(stop, Stop::Clean(_)) && counts.is_some();
     let mut held = Held {
         reservations,
@@ -1356,6 +1454,14 @@ pub fn ids() -> Option<Vec<u64>> {
 mod tests {
     use super::*;
 
+    fn stopped_in(opened: &Opened, mark: Option<&Value>) -> Stop {
+        stopped(&Snapshot::of(opened), &opened.entries, mark)
+    }
+
+    fn counted_in(opened: &Opened) -> Option<Counts> {
+        counted(&Snapshot::of(opened), &opened.entries)
+    }
+
     fn opened(snapshot: Option<&str>, entries: usize) -> Opened {
         Opened {
             snapshot: snapshot.map(|text| text.as_bytes().to_vec()),
@@ -1367,6 +1473,70 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn a_replay_keeps_the_last_record_of_each_job_until_its_attempt_ends() {
+        let (a, b) = ("a".repeat(64), "b".repeat(64));
+        let kept = format!(
+            r#"{{"next_id":5,"live":[{{"job":{{"id":1,"attempt":0,"n":"held"}},"env":"{a}"}}]}}"#
+        );
+        let mut later = opened(Some(&kept), 0);
+        for (kind, body) in [
+            (
+                Kind::Job,
+                json!({"job": {"id": 1, "attempt": 1, "n": "again"}}),
+            ),
+            (Kind::Ended, json!({"id": 1, "attempt": 0})),
+            (
+                Kind::Job,
+                json!({"job": {"id": 2, "n": "first"}, "env": b, "submitted": a}),
+            ),
+            (
+                Kind::Job,
+                json!({"job": {"id": 2, "n": "second"}, "env": a}),
+            ),
+            (Kind::Job, json!({"job": {"id": 3, "n": "gone"}})),
+            (Kind::Ended, json!({"id": 3, "attempt": 0})),
+            (Kind::Job, json!({"job": {"id": 4, "n": "removed"}})),
+            (Kind::Removed, json!({"id": 4})),
+            (Kind::Job, json!({"job": {"id": "6", "n": "no number"}})),
+            (Kind::Job, json!({"job": {"id": 7, "id": 8, "n": "twice"}})),
+            (Kind::NextId, json!({"next": 9})),
+        ] {
+            later.entries.push(super::super::log::Replayed {
+                lsn: later.entries.len() as u64 + 1,
+                kind,
+                body: serde_json::to_vec(&body).unwrap(),
+            });
+        }
+        later.entries.push(super::super::log::Replayed {
+            lsn: 99,
+            kind: Kind::Job,
+            body: br#"{"job":{"id":7,"id":8,"n":"twice"}}"#.to_vec(),
+        });
+        let mut snapshot = Snapshot::of(&later);
+        let (live, next_id) = replayed(&mut snapshot, &later.entries);
+        assert_eq!(next_id, 9);
+        let names: Vec<(u64, &str)> = live
+            .iter()
+            .map(|(id, (job, _))| (*id, job["n"].as_str().unwrap()))
+            .collect();
+        assert_eq!(names, [(1, "again"), (2, "second"), (8, "twice")]);
+        assert_eq!(
+            live[&1].1,
+            Keys {
+                env: Some(a.clone()),
+                submitted: None
+            }
+        );
+        assert_eq!(
+            live[&2].1,
+            Keys {
+                env: Some(a.clone()),
+                submitted: Some(a.clone())
+            }
+        );
     }
 
     #[test]
@@ -1390,41 +1560,44 @@ mod tests {
             });
         }
         assert_eq!(
-            counted(&later),
+            counted_in(&later),
             Some([(a.clone(), 2)].into_iter().collect())
         );
-        assert_eq!(counted(&opened(None, 0)), None);
-        assert_eq!(counted(&opened(Some(r#"{"live":[]}"#), 0)), None);
+        assert_eq!(counted_in(&opened(None, 0)), None);
+        assert_eq!(counted_in(&opened(Some(r#"{"live":[]}"#), 0)), None);
     }
 
     #[test]
     fn the_index_is_trusted_while_nothing_follows_it_and_the_state_is_unchanged() {
         let mark = json!({"next_id": "4"});
         let kept = r#"{"live":[],"next_id":4,"stop":{"mark":{"next_id":"4"},"jobs":[3,7]}}"#;
-        assert_eq!(stopped(&opened(None, 0), Some(&mark)), Stop::Absent);
+        assert_eq!(stopped_in(&opened(None, 0), Some(&mark)), Stop::Absent);
         assert_eq!(
-            stopped(&opened(Some(kept), 0), Some(&mark)),
-            Stop::Clean(vec![3, 7])
-        );
-        assert_eq!(stopped(&opened(Some(kept), 1), Some(&mark)), Stop::Absent);
-        assert_eq!(
-            stopped(&opened(Some(kept), 0), Some(&json!({"next_id": "9"}))),
-            Stop::Changed
-        );
-        assert_eq!(
-            stopped(&opened(Some(kept), 0), None),
+            stopped_in(&opened(Some(kept), 0), Some(&mark)),
             Stop::Clean(vec![3, 7])
         );
         assert_eq!(
-            stopped(&opened(Some(r#"{"live":[],"stop":null}"#), 0), Some(&mark)),
+            stopped_in(&opened(Some(kept), 1), Some(&mark)),
             Stop::Absent
         );
         assert_eq!(
-            stopped(&opened(Some("garbage"), 0), Some(&mark)),
+            stopped_in(&opened(Some(kept), 0), Some(&json!({"next_id": "9"}))),
+            Stop::Changed
+        );
+        assert_eq!(
+            stopped_in(&opened(Some(kept), 0), None),
+            Stop::Clean(vec![3, 7])
+        );
+        assert_eq!(
+            stopped_in(&opened(Some(r#"{"live":[],"stop":null}"#), 0), Some(&mark)),
+            Stop::Absent
+        );
+        assert_eq!(
+            stopped_in(&opened(Some("garbage"), 0), Some(&mark)),
             Stop::Unreadable
         );
         assert_eq!(
-            stopped(&opened(Some(r#"{"stop":{"mark":{}}}"#), 0), Some(&mark)),
+            stopped_in(&opened(Some(r#"{"stop":{"mark":{}}}"#), 0), Some(&mark)),
             Stop::Unreadable
         );
     }

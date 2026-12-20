@@ -13,7 +13,8 @@ use super::disk::{Directory, Frozen};
 use super::log::{Kind, Opened, Replayed};
 use super::recover::recover;
 use super::service::{
-    Live, Reservations, Stop, attempt_of, envelope, replayed, reservations, revision_of, stopped,
+    Live, Reservations, Snapshot, Stop, attempt_of, envelope, replayed, reservations, revision_of,
+    stopped,
 };
 use crate::model::{Env, Job};
 
@@ -56,9 +57,10 @@ fn read(root: &Path) -> io::Result<Reading> {
             })
             .collect(),
     };
-    let (mut live, next_id) = replayed(&opened);
-    let reservations = reservations(&opened);
-    let stop = stopped(&opened, None);
+    let mut snapshot = Snapshot::of(&opened);
+    let reservations = reservations(&snapshot, &opened.entries);
+    let stop = stopped(&snapshot, &opened.entries, None);
+    let (mut live, next_id) = replayed(&mut snapshot, &opened.entries);
     let archive = Archive::open(
         place(&root.join("archive"))?,
         ARCHIVE_SEGMENT,
@@ -111,13 +113,13 @@ impl Reading {
     }
 
     pub fn job(&self, id: u64) -> Option<Job> {
-        serde_json::from_value(self.record(id)?["job"].clone()).ok()
+        serde_json::from_value(self.record(id)?["job"].take()).ok()
     }
 
     pub fn attempt(&self, id: u64, attempt: u64) -> Option<Job> {
         let located = self.archive.found(id, u32::try_from(attempt).ok()?)?;
-        let kept: Value = serde_json::from_slice(&self.archive.read(&located).ok()?).ok()?;
-        serde_json::from_value(kept["job"].clone()).ok()
+        let mut kept: Value = serde_json::from_slice(&self.archive.read(&located).ok()?).ok()?;
+        serde_json::from_value(kept["job"].take()).ok()
     }
 
     pub fn env(&self, id: u64) -> Option<Env> {
@@ -408,5 +410,15 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         assert!(open(&root).unwrap().is_none());
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Replays the state directory named by JOB_REPLAY_STATE once, for
+    /// measuring the cost of a replay outside the service with a profiler.
+    #[test]
+    #[ignore = "measures a state directory named by JOB_REPLAY_STATE"]
+    fn replay_a_named_state() {
+        let root = PathBuf::from(std::env::var_os("JOB_REPLAY_STATE").unwrap());
+        let reading = open(&root).unwrap().unwrap();
+        assert!(reading.next_id() > 0);
     }
 }
