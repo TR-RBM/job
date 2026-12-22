@@ -681,6 +681,7 @@ fn subscription_of_a_reader_that_falls_behind_is_ended_with_resync() {
     }
     let end = last_seq(&mut actor);
     assert_eq!(end, seq + 60 * 251);
+    std::thread::sleep(Duration::from_secs(32));
     let mut expected = seq;
     let reason = loop {
         let line = sleeper.pushed();

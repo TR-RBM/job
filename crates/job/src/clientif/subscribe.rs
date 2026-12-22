@@ -12,11 +12,23 @@ use crate::daemon::client_service;
 use super::args::Args;
 use super::changes::{self, Since};
 use super::sample::{self, Watch};
-use super::{jobs, message, send, totals, tree};
+use super::{jobs, message, room, send, totals, tree};
 
 pub const INTEREST: usize = 500;
 pub const HEARTBEAT: Duration = Duration::from_millis(5000);
 const BATCH: usize = 256;
+pub const SLOW: &str = "{\"push\":\"resync\",\"reason\":\"slow\"}";
+
+/// What one turn of the pump left behind.
+///
+pub enum Pumped {
+    /// Everything there was went out.
+    Going,
+    /// The client's socket is full, and what waits stays in the store until it reads.
+    Full,
+    /// The store no longer has the next line; the subscription is over and `SLOW` is owed.
+    Slow,
+}
 
 pub struct Subscription {
     viewer: Option<u32>,
@@ -129,23 +141,26 @@ impl Subscription {
         Ok(())
     }
 
-    pub fn pump(&mut self, out: &mut UnixStream) -> io::Result<bool> {
+    pub fn pump(&mut self, out: &mut UnixStream) -> io::Result<Pumped> {
         loop {
             match changes::since(self.written, BATCH) {
-                Since::Gone => {
-                    send(out, "{\"push\":\"resync\",\"reason\":\"slow\"}")?;
-                    return Ok(false);
-                }
+                Since::Gone => return Ok(Pumped::Slow),
                 Since::Lines(lines) if lines.is_empty() => break,
                 Since::Lines(lines) => {
                     for (seq, line, owner) in lines {
                         if theirs(self.viewer, owner) {
+                            if !room(out)? {
+                                return Ok(Pumped::Full);
+                            }
                             self.pushed(out, &line)?;
                         }
                         self.written = seq;
                     }
                 }
             }
+        }
+        if !room(out)? {
+            return Ok(Pumped::Full);
         }
         if sample::tick() != self.tick {
             self.sampled(out)?;
@@ -158,7 +173,7 @@ impl Subscription {
             );
             self.pushed(out, &line)?;
         }
-        Ok(true)
+        Ok(Pumped::Going)
     }
 
     pub fn interest(&mut self, args: &Args) -> Result<String, String> {

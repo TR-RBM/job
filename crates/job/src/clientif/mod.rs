@@ -145,6 +145,23 @@ pub(super) fn send(writer: &mut UnixStream, line: &str) -> io::Result<()> {
     writer.write_all(&bytes)
 }
 
+/// Whether a line can be written without waiting for the client to read. A Unix stream socket
+/// reports this while at most a quarter of its send buffer is taken, so a line shorter than the
+/// rest goes out whole. A closed peer reports it too, and the write then fails.
+///
+pub(super) fn room(writer: &UnixStream) -> io::Result<bool> {
+    let mut watched = [libc::pollfd {
+        fd: std::os::fd::AsRawFd::as_raw_fd(writer),
+        events: libc::POLLOUT,
+        revents: 0,
+    }];
+    match job_sys::process::poll(&mut watched, 0) {
+        Ok(_) => Ok(watched[0].revents != 0),
+        Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 fn too_long() -> String {
     failure(
         &message("the line is longer than {limit} bytes; the connection is closed")
@@ -423,6 +440,8 @@ struct Talk {
     writer: UnixStream,
     uid: u32,
     subscription: Option<subscribe::Subscription>,
+    stalled: Option<Instant>,
+    owed: Option<Instant>,
 }
 
 fn answered(
@@ -690,19 +709,43 @@ pub fn serve(
         writer,
         uid,
         subscription: None,
+        stalled: None,
+        owed: None,
     };
     loop {
+        if let Some(since) = talk.owed {
+            if room(&talk.writer)? {
+                send(&mut talk.writer, subscribe::SLOW)?;
+                talk.owed = None;
+            } else if since.elapsed() >= IDLE {
+                return Ok(());
+            }
+        }
         let read = match &mut talk.subscription {
             Some(subscription) => {
-                if !subscription.pump(&mut talk.writer)? {
-                    talk.subscription = None;
-                    continue;
+                match subscription.pump(&mut talk.writer)? {
+                    subscribe::Pumped::Going => talk.stalled = None,
+                    subscribe::Pumped::Full => {
+                        if talk.stalled.get_or_insert_with(Instant::now).elapsed() >= IDLE {
+                            return Ok(());
+                        }
+                    }
+                    subscribe::Pumped::Slow => {
+                        talk.subscription = None;
+                        talk.stalled = None;
+                        talk.owed = Some(Instant::now());
+                        continue;
+                    }
                 }
                 match talk.lines.glance(TURN) {
                     Some(read) => read,
                     None => continue,
                 }
             }
+            None if talk.owed.is_some() => match talk.lines.glance(TURN) {
+                Some(read) => read,
+                None => continue,
+            },
             None => talk.lines.next(),
         };
         match read {
@@ -712,6 +755,9 @@ pub fn serve(
                 let mut inflight = Some(crate::service::stop::inflight());
                 if crate::service::stop::stopping() {
                     return Ok(());
+                }
+                if talk.owed.take().is_some() {
+                    send(&mut talk.writer, subscribe::SLOW)?;
                 }
                 match answered(shared, &line, &mut talk, &mut inflight)? {
                     Step::Answer(answer) => send(&mut talk.writer, &answer)?,

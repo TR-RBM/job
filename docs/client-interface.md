@@ -1254,7 +1254,7 @@ It must not go on as if nothing had happened, and it must not send `after`.
 
 ### Reading too slowly
 
-The service does not buffer for a subscriber. It keeps the most recent `limits.retained_changes` sequenced lines, 8192 in this version, in one store for all subscribers, and remembers for each subscriber only the last sequence number it wrote. A subscriber for which the next line to write is no longer in the store gets `resync` with reason `slow`. A write that the client does not take within 30 seconds ends the connection. The same store answers `after`.
+The service does not buffer for a subscriber. It keeps the most recent `limits.retained_changes` sequenced lines, 8192 in this version, in one store for all subscribers, and remembers for each subscriber only the last sequence number it wrote. A subscriber for which the next line to write is no longer in the store gets `resync` with reason `slow`. While the client's socket is full the service writes nothing more to it and the lines wait in the store, so a client that stops reading meets `resync` when it reads again, not a closed connection. The connection ends only when the client takes nothing for 60 seconds, the bound of an idle connection: 60 seconds with lines waiting for it, or 60 seconds after its `resync` became due. The service counts a socket as having room while at most a quarter of its send buffer is taken. A single pushed line longer than the rest may still wait inside the write, and such a write that the client does not take within 30 seconds ends the connection. The same store answers `after`.
 
 ### After a lost connection or a restart
 
