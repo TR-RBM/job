@@ -148,6 +148,8 @@ struct Held {
     reservations: Reservations,
     log: Log<Arc<Directory>>,
     newest: u64,
+    since_snapshot: u64,
+    trim: u64,
     ends: Vec<(Meta, Vec<u8>)>,
     live: Live,
     next_id: u64,
@@ -162,6 +164,13 @@ enum Stage {
 }
 
 const LOAD_WAIT: Duration = Duration::from_secs(120);
+
+/// Segments of entries after which a running service writes a snapshot.
+/// Chosen: a start after a crash then replays at most about three segments
+/// (two plus the one being filled), and a snapshot, which holds the lock of
+/// the state log through two syncs, comes about once an hour at a rate
+/// of 64 MiB of entries in 26 minutes, measured on a busy desktop.
+const TRIM_SEGMENTS: u64 = 2;
 
 static HELD: Mutex<Option<Held>> = Mutex::new(None);
 
@@ -541,8 +550,9 @@ pub fn attach(root: &Path, mark: &Value, files: bool) -> io::Result<Stop> {
         archive: place(root, "archive")?,
         blobs: place(root, "blobs")?,
     };
-    let (log, opened, pending) =
-        Log::start(places, settings(), Hooks::default()).map_err(refused)?;
+    let settings = settings();
+    let trim = TRIM_SEGMENTS * settings.writer.segment;
+    let (log, opened, pending) = Log::start(places, settings, Hooks::default()).map_err(refused)?;
     let fresh = opened.snapshot.is_none()
         && opened.entries.is_empty()
         && pending.untouched().map_err(refused)?;
@@ -556,6 +566,8 @@ pub fn attach(root: &Path, mark: &Value, files: bool) -> io::Result<Stop> {
         reservations,
         log,
         newest: 0,
+        since_snapshot: 0,
+        trim,
         ends: Vec::new(),
         live,
         next_id,
@@ -685,6 +697,7 @@ impl Held {
         }))?;
         self.appended(Kind::Checkpoint, &json!({"stop": !body.is_empty()}))?;
         self.log.snapshot(&body).map_err(refused)?;
+        self.since_snapshot = 0;
         Ok(())
     }
 
@@ -977,12 +990,28 @@ impl Held {
     }
 
     fn appended(&mut self, kind: Kind, body: &serde_json::Value) -> io::Result<u64> {
-        let ticket = self
-            .log
-            .append(kind, serde_json::to_vec(body)?)
-            .map_err(refused)?;
+        let bytes = serde_json::to_vec(body)?;
+        self.since_snapshot = self
+            .since_snapshot
+            .saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+        let ticket = self.log.append(kind, bytes).map_err(refused)?;
         self.newest = ticket;
         Ok(ticket)
+    }
+
+    /// Writes a snapshot once the entries since the last one fill `trim`
+    /// bytes, so that the segments before it are removed while the service
+    /// runs and not only at a clean stop.
+    fn trimmed(&mut self) {
+        if self.since_snapshot < self.trim || !matches!(self.stage, Stage::Ready) {
+            return;
+        }
+        if let Err(error) = self.ended().and_then(|()| self.snapshotted(None)) {
+            crate::service::log::warning(&format!(
+                "job daemon: the state log could not be trimmed and grows until the next try: {error}"
+            ));
+            self.since_snapshot = 0;
+        }
     }
 
     fn ended(&mut self) -> io::Result<()> {
@@ -1061,11 +1090,17 @@ fn with(ended: bool, work: impl FnOnce(&mut Held) -> io::Result<bool>) -> io::Re
             guard = whole(guard)?;
         }
         match guard.as_mut() {
-            Some(held) => match work(held) {
-                Ok(true) => held.settled().map(Some),
-                Ok(false) => Ok(None),
-                Err(error) => Err(error),
-            },
+            Some(held) => {
+                let done = match work(held) {
+                    Ok(true) => held.settled().map(Some),
+                    Ok(false) => Ok(None),
+                    Err(error) => Err(error),
+                };
+                if done.is_ok() {
+                    held.trimmed();
+                }
+                done
+            }
             None => Ok(None),
         }
     };

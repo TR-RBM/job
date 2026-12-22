@@ -8,7 +8,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::cgroup::{Limits, Tree};
 use crate::estimate::{self, Context, HISTORY_WINDOW};
@@ -4986,6 +4986,7 @@ fn spawn_shim(
     });
     let detached = move || {
         let _ = job_sys::process::new_session();
+        job_sys::process::restore_open_files()?;
         job_sys::fs::inherit(handed)?;
         if let Some(file) = &shims_procs {
             let _ = job_sys::fs::write(file, b"0");
@@ -6812,6 +6813,15 @@ pub fn serve(
     let level = start.level;
     // SAFETY: umask takes a number and touches no memory.
     unsafe { libc::umask(0o077) };
+    match job_sys::process::raise_open_files() {
+        Ok((before, after)) if after > before => crate::service::log::info(&format!(
+            "job daemon: the service may hold {after} open files instead of {before}; the commands of Jobs start with {before}"
+        )),
+        Ok(_) => {}
+        Err(error) => crate::service::log::warning(&format!(
+            "job daemon: the limit of open files could not be raised: {error}"
+        )),
+    }
     store.make_private()?;
     let start_lock = match start.lock {
         Some(lock) => lock,
@@ -7062,6 +7072,7 @@ pub fn serve(
     drop(start_lock);
     let mut listener = listener;
     let mut quiet = crate::service::idle::Quiet::default();
+    let mut out_of_files = Warned::default();
     loop {
         let timeout = idle.map(|_| crate::service::idle::LOOK);
         let (connection, signalled) =
@@ -7076,10 +7087,14 @@ pub fn serve(
             }
         }
         if connection {
-            let Ok((stream, _)) = listener.accept() else {
-                continue;
-            };
-            accepted(&shared, stream, false);
+            match listener.accept() {
+                Ok((stream, _)) => accepted(&shared, stream, false),
+                Err(error) if matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) => {
+                    out_of_files.note(&error);
+                    std::thread::sleep(ACCEPT_PAUSE);
+                }
+                Err(_) => {}
+            }
         }
         if idle.is_some() {
             crate::service::idle::rotate_log(&root_of(&shared));
@@ -7100,6 +7115,28 @@ pub fn serve(
                 listener = idle_exit(&shared, listener, &endpoint, period);
                 quiet = crate::service::idle::Quiet::default();
             }
+        }
+    }
+}
+
+/// The pause after accept found no free descriptor: the socket stays
+/// readable, so without it the loop would spin. Chosen short against the
+/// wait of a client and long against a loop on the CPU.
+const ACCEPT_PAUSE: Duration = Duration::from_millis(20);
+
+#[derive(Default)]
+struct Warned(Option<Instant>);
+
+impl Warned {
+    fn note(&mut self, error: &io::Error) {
+        if self
+            .0
+            .is_none_or(|said| said.elapsed() >= Duration::from_secs(60))
+        {
+            crate::service::log::warning(&format!(
+                "job daemon: a client could not connect, the service has no free file descriptor: {error}"
+            ));
+            self.0 = Some(Instant::now());
         }
     }
 }

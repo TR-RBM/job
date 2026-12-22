@@ -99,6 +99,47 @@ pub fn set_limit(resource: Resource, wanted: &libc::rlimit) -> io::Result<()> {
     checked(unsafe { libc::setrlimit(resource, wanted) })
 }
 
+static OPEN_FILES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// Raises the soft limit of open files to the hard limit and keeps the soft
+/// limit it found, for `restore_open_files`. Returns the limit before and
+/// after. A service holds descriptors for every running Job and client, and
+/// the soft limit of 1024 that most sessions start with is soon reached.
+pub fn raise_open_files() -> io::Result<(u64, u64)> {
+    let found = limit(libc::RLIMIT_NOFILE)?;
+    if found.rlim_cur >= found.rlim_max {
+        return Ok((found.rlim_cur, found.rlim_cur));
+    }
+    OPEN_FILES.store(found.rlim_cur, std::sync::atomic::Ordering::Relaxed);
+    let raised = libc::rlimit {
+        rlim_cur: found.rlim_max,
+        rlim_max: found.rlim_max,
+    };
+    set_limit(libc::RLIMIT_NOFILE, &raised)?;
+    Ok((found.rlim_cur, found.rlim_max))
+}
+
+/// The soft limit of open files that children get back, when
+/// `raise_open_files` raised it for this process.
+pub fn kept_open_files() -> Option<u64> {
+    let kept = OPEN_FILES.load(std::sync::atomic::Ordering::Relaxed);
+    (kept != u64::MAX).then_some(kept)
+}
+
+/// Gives a child back the soft limit of open files that `raise_open_files`
+/// found, so that programs started for a Job see the limit of the session
+/// and never a descriptor above it, which select(2) cannot take. Makes only
+/// system calls, so it may run between fork and exec.
+pub fn restore_open_files() -> io::Result<()> {
+    let kept = OPEN_FILES.load(std::sync::atomic::Ordering::Relaxed);
+    if kept == u64::MAX {
+        return Ok(());
+    }
+    let mut now = limit(libc::RLIMIT_NOFILE)?;
+    now.rlim_cur = kept.min(now.rlim_max);
+    set_limit(libc::RLIMIT_NOFILE, &now)
+}
+
 pub fn signal_pidfd(pidfd: std::os::fd::RawFd, signal: libc::c_int) -> io::Result<()> {
     // SAFETY: a null siginfo asks the kernel to fill one in itself, so no memory of this process is read.
     let result = unsafe {
@@ -190,6 +231,29 @@ mod tests {
         writing.write_all(b"x").unwrap();
         assert_eq!(poll(&mut watched, 0).unwrap(), 1);
         assert_ne!(watched[0].revents & libc::POLLIN, 0);
+    }
+
+    #[test]
+    fn the_open_files_limit_is_raised_for_the_process_and_given_back_to_a_child() {
+        let found = limit(libc::RLIMIT_NOFILE).unwrap();
+        let lowered = libc::rlimit {
+            rlim_cur: found.rlim_max.min(256),
+            rlim_max: found.rlim_max,
+        };
+        set_limit(libc::RLIMIT_NOFILE, &lowered).unwrap();
+        let (before, after) = raise_open_files().unwrap();
+        assert_eq!((before, after), (lowered.rlim_cur, found.rlim_max));
+        assert_eq!(kept_open_files(), Some(lowered.rlim_cur));
+        assert_eq!(limit(libc::RLIMIT_NOFILE).unwrap().rlim_cur, found.rlim_max);
+        let mut child = std::process::Command::new("sh");
+        child.args(["-c", "ulimit -n"]);
+        // SAFETY: restore_open_files makes system calls only and allocates nothing.
+        unsafe {
+            std::os::unix::process::CommandExt::pre_exec(&mut child, restore_open_files);
+        }
+        let shown = String::from_utf8(child.output().unwrap().stdout).unwrap();
+        assert_eq!(shown.trim(), lowered.rlim_cur.to_string());
+        set_limit(libc::RLIMIT_NOFILE, &found).unwrap();
     }
 
     #[test]

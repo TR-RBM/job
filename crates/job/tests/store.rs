@@ -632,6 +632,40 @@ fn trimmed(bench: &Bench, directory: &Path) -> bool {
     true
 }
 
+fn log_files(bench: &Bench, prefix: &str) -> usize {
+    fs::read_dir(bench.state().join("log"))
+        .unwrap()
+        .filter(|entry| {
+            entry
+                .as_ref()
+                .is_ok_and(|entry| entry.file_name().to_string_lossy().starts_with(prefix))
+        })
+        .count()
+}
+
+#[test]
+fn store_a_running_service_trims_its_log_and_a_kill_afterwards_loses_nothing() {
+    let mut bench = Bench::new("trimmed-log", "");
+    bench.start();
+    let long = format!(": {}", "a".repeat(8192));
+    let ids: Vec<u64> = (0..40).map(|_| bench.ran(&["sh", "-c", &long])).collect();
+    let segments = log_files(&bench, "seg-");
+    assert!(
+        segments <= 4,
+        "{segments} segments of 256 KiB stay after 40 Jobs of 8 KiB records"
+    );
+    assert_eq!(log_files(&bench, "snap-"), 1);
+    bench.kill();
+    bench.start();
+    for id in &ids {
+        assert_eq!(bench.state_of(*id), "succeeded", "Job {id}");
+    }
+    let next = bench.submit(&["true"]);
+    assert_eq!(next, ids.iter().max().unwrap() + 1);
+    bench.until(next, &["succeeded"]);
+    bench.terminate();
+}
+
 #[test]
 fn store_budget_is_a_running_sum_through_ends_removal_retry_and_restarts() {
     let mut bench = Bench::new("budget", "[output]\nbudget_bytes = '450K'\n");

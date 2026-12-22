@@ -280,9 +280,14 @@ pub fn capabilities() -> Capabilities {
         let Some(name) = key.strip_prefix("rlimit_") else {
             continue;
         };
-        if let Some(inherited) =
+        if let Some(mut inherited) =
             resource(name).and_then(|number| job_sys::process::limit(number).ok())
         {
+            if name == "nofile"
+                && let Some(kept) = job_sys::process::kept_open_files()
+            {
+                inherited.rlim_cur = kept;
+            }
             let bound = |n| {
                 Bound::Limit(if n == libc::RLIM_INFINITY {
                     Limit::Unlimited

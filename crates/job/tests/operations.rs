@@ -1119,12 +1119,11 @@ fn ops_host_and_doctor_report_the_limits_around_the_service() {
     daemon.ready();
     let host = daemon.json(&["host", "--json"]);
     let limits = &host["surrounding_limits"];
-    assert_eq!(limits["rlimits"]["nofile"]["soft"], 777, "{limits}");
-    assert!(
-        limits["rlimits"]["nofile"]["hard"]
-            .as_u64()
-            .is_none_or(|hard| hard >= 777)
-    );
+    let hard = limits["rlimits"]["nofile"]["hard"].clone();
+    assert!(hard.as_u64().is_none_or(|hard| hard >= 777), "{limits}");
+    assert_eq!(limits["rlimits"]["nofile"]["soft"], hard, "{limits}");
+    let seen = daemon.ok(&["run", "--", "sh", "-c", "ulimit -n"]);
+    assert_eq!(seen.trim(), "777", "a Job keeps the limit of the session");
     assert_eq!(limits["rlimits"]["core"]["soft"], 0);
     assert_eq!(limits["rlimits"]["core"]["hard"], 0);
     assert_eq!(limits["rlimits"].as_object().unwrap().len(), 14);
@@ -1170,7 +1169,8 @@ fn ops_host_and_doctor_report_the_limits_around_the_service() {
         text.contains("surrounding rlimits of the service (soft/hard): "),
         "{text}"
     );
-    assert!(text.contains("nofile 777/"), "{text}");
+    let raised = format!("nofile {0}/{0}", hard.as_u64().unwrap());
+    assert!(text.contains(&raised), "{text}");
     assert!(text.contains("core 0/0"), "{text}");
 
     let doctor = daemon.json(&["doctor", "--json"]);
@@ -1182,7 +1182,7 @@ fn ops_host_and_doctor_report_the_limits_around_the_service() {
         .unwrap_or_else(|| panic!("{doctor}"));
     assert_eq!(check["status"], "ok", "{check}");
     let detail = check["detail"].as_str().unwrap();
-    assert!(detail.contains("nofile 777/"), "{detail}");
+    assert!(detail.contains(&raised), "{detail}");
     assert!(detail.contains("pids.max "), "{detail}");
     assert!(!detail.contains("not of a running service"), "{detail}");
 
