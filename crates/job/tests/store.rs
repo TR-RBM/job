@@ -738,6 +738,15 @@ fn template_files(bench: &Bench) -> Vec<String> {
     names
 }
 
+/// The service writes these files after the end of a Job, not at it.
+fn until_kept(bench: &Bench, wanted: &[&str]) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while template_files(bench) != wanted {
+        assert!(Instant::now() < deadline, "{:?}", template_files(bench));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 fn last_change(bench: &Bench) -> (String, u64) {
     let spent = bench.host()["activity"]["last_change"].clone();
     (
@@ -754,7 +763,7 @@ fn store_removal_syncs_each_changed_directory_once_and_not_once_per_job() {
     for _ in 0..JOBS {
         bench.ok(&["run", "--", "true"]);
     }
-    assert_eq!(template_files(&bench).len(), 3);
+    until_kept(&bench, &["38.txt", "39.txt", "40.txt"]);
     bench.ok(&["remove", &format!("1-{JOBS}")]);
     let (action, syncs) = last_change(&bench);
     assert_eq!(action, "remove");
@@ -779,7 +788,7 @@ fn removal_interrupted(failpoint: &str) {
         bench.ok(&["run", "--", "true"]);
     }
     bench.ok(&["create", "--", "true"]);
-    assert_eq!(template_files(&bench).len(), 3);
+    until_kept(&bench, &["4.txt", "5.txt", "6.txt"]);
     let output = bench.job(&["remove", "1-6"]);
     assert!(!output.status.success(), "{}", both(&output));
     bench.died();

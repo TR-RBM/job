@@ -2207,3 +2207,57 @@ fn removing_the_last_job_that_uses_an_environment_deletes_it() {
     daemon.ok(&["remove", &second]);
     assert_eq!(stored_environments(&daemon), 0);
 }
+
+/// Lets the service write into the archive's directory, or refuses it as a full disk would.
+fn archive_open(daemon: &Daemon, open: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = if open { 0o700 } else { 0o500 };
+    let archive = daemon.state.join("archive");
+    std::fs::set_permissions(archive, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[test]
+fn durable_ended_jobs_are_kept_while_the_archive_refuses_them() {
+    let mut daemon = Daemon::start("archive-refuses");
+    archive_open(&daemon, false);
+    let first = daemon.ok(&["submit", "--", "sh", "-c", "exit 3"]);
+    let shown = daemon.until(&first, &["Succeeded", "Failed", "Lost"]);
+    assert_eq!(shown["state"], "Failed");
+    let second = daemon.ok(&["submit", "--", "true"]);
+    daemon.until(&second, &["Succeeded"]);
+    // A clean stop writes a snapshot, which must not leave out what the archive does not hold.
+    let signal = Command::new("kill")
+        .arg(daemon.child.id().to_string())
+        .status()
+        .unwrap();
+    assert!(signal.success());
+    daemon.died();
+    archive_open(&daemon, true);
+    daemon.restart("");
+    assert_eq!(daemon.status(&first)["state"], "Failed");
+    assert_eq!(daemon.status(&second)["state"], "Succeeded");
+    daemon.ok(&["retry", &first]);
+    let again = daemon.until(&first, &["Failed"]);
+    assert_eq!(again["attempt"], 2);
+}
+
+#[test]
+fn durable_ended_job_is_archived_once_the_archive_takes_it_again() {
+    let daemon = Daemon::start("archive-again");
+    let archived = || {
+        let files = std::fs::read_dir(daemon.state.join("archive")).unwrap();
+        files.count()
+    };
+    let before = archived();
+    archive_open(&daemon, false);
+    let first = daemon.ok(&["submit", "--", "true"]);
+    daemon.until(&first, &["Succeeded"]);
+    archive_open(&daemon, true);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while archived() == before {
+        assert!(Instant::now() < deadline, "nothing was archived");
+        daemon.ok(&["run", "--", "true"]);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(daemon.status(&first)["state"], "Succeeded");
+}

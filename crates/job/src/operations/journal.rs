@@ -807,10 +807,14 @@ pub fn writable() -> bool {
     locked().is_some() && WRITABLE.load(Ordering::Relaxed)
 }
 
-pub fn known_state(id: u64) -> Option<State> {
-    locked()
-        .as_ref()
-        .and_then(|journal| journal.jobs.get(&id).map(|(_, state)| state.clone()))
+pub fn unknown(ids: &[u64]) -> Vec<u64> {
+    let journal = locked();
+    let known = |id: &u64| {
+        journal
+            .as_ref()
+            .is_some_and(|journal| journal.jobs.get(id).is_some())
+    };
+    ids.iter().copied().filter(|id| !known(id)).collect()
 }
 
 /// How many known Jobs are in each state, those in `live` left out.

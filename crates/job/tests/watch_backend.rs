@@ -306,6 +306,48 @@ fn a_job_past_its_processes_is_stopped_with_a_record_line() {
     assert!(!answer.contains("were still running"), "{answer}");
 }
 
+/// Asks again until the answer is as wanted, for what the service writes after a Job has ended.
+fn settled<T: std::fmt::Debug>(mut ask: impl FnMut() -> T, wanted: impl Fn(&T) -> bool) -> T {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let answer = ask();
+        if wanted(&answer) {
+            return answer;
+        }
+        assert!(Instant::now() < deadline, "{answer:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn kept_lines(daemon: &Daemon) -> String {
+    std::fs::read_dir(daemon.state.join("templates"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .flat_map(|command| std::fs::read_dir(command.path()).unwrap().flatten())
+        .filter_map(|run| std::fs::read_to_string(run.path()).ok())
+        .collect()
+}
+
+#[test]
+fn an_error_line_of_a_run_that_succeeded_is_left_out_of_the_answer_to_a_failed_one() {
+    let daemon = Daemon::start("known-lines");
+    let command = "echo 'known 7 is missing'; for i in $(seq 60); do echo step; done; \
+                   if [ -e broken ]; then echo 'fresh 8 is missing'; for i in $(seq 20); do echo step; done; exit 1; fi";
+    let first = daemon.job(&["run", "--", command]);
+    assert!(first.status.success(), "{}", text(&first));
+    settled(
+        || kept_lines(&daemon),
+        |kept| kept.contains("known 0 is missing"),
+    );
+    std::fs::write(daemon.file("broken"), "").unwrap();
+    let answer = text(&daemon.job(&["run", "--", command]));
+    let _ = std::fs::remove_file(daemon.file("broken"));
+    let shown = |line: &str| answer.lines().any(|shown| shown.trim().ends_with(line));
+    assert!(shown("fresh 8 is missing"), "{answer}");
+    assert!(!shown("known 7 is missing"), "{answer}");
+}
+
 #[test]
 fn a_job_past_its_disk_reservation_is_stopped_with_a_record_line() {
     let daemon = Daemon::start("disk");
@@ -550,7 +592,10 @@ fn a_confined_job_writes_in_its_own_tree_and_is_refused_elsewhere() {
     assert_eq!(allowed.status.code(), Some(0), "{}", text(&allowed));
     assert!(probe.exists());
     let _ = std::fs::remove_file(&probe);
-    let record = std::fs::read_to_string(daemon.state.join("confine.jsonl")).unwrap();
+    let record = settled(
+        || std::fs::read_to_string(daemon.state.join("confine.jsonl")).unwrap_or_default(),
+        |record| record.lines().count() == 2,
+    );
     let entries: Vec<serde_json::Value> = record
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
@@ -2457,6 +2502,16 @@ fn removal_purges_attempt_data_and_attributed_derivatives_but_preserves_work_fil
         .trim()
         .to_owned();
     assert!(daemon.job(&["wait", &other]).status.success());
+    settled(
+        || {
+            std::fs::read_dir(daemon.state.join("templates"))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|command| command.path().join(format!("{other}.txt")).exists())
+        },
+        |kept| *kept,
+    );
     let output = daemon.job(&["remove", &id, "--json"]);
     assert!(
         output.status.success(),

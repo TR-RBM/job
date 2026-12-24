@@ -47,7 +47,7 @@ pub struct Counters {
 impl Counters {
     pub fn read(path: &Path) -> Self {
         let memory_events = file(path, "memory.events");
-        let pids_events = file(path, "pids.events");
+        let pids_events = file(path, "pids.events.local").or_else(|| file(path, "pids.events"));
         let cpu = file(path, "cpu.stat");
         let memory_stat = file(path, "memory.stat");
         let memory = number(path, "memory.current");

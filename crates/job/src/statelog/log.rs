@@ -333,13 +333,9 @@ impl<D: Disk + Clone + Send + 'static> Log<D> {
         }
     }
 
-    pub fn archive_all(&mut self, items: &[(Meta, Vec<u8>)]) -> Result<(), Refusal> {
-        let borrowed: Vec<(Meta, &[u8])> = items
-            .iter()
-            .map(|(meta, record)| (*meta, record.as_slice()))
-            .collect();
+    pub fn archive_all(&mut self, items: &[(Meta, &[u8])]) -> Result<(), Refusal> {
         let back = self.back_mut()?;
-        for located in back.archive.append(&borrowed)? {
+        for located in back.archive.append(items)? {
             back.index.push(entry(&located)).ok_or(Refusal::Index {
                 id: located.meta.id,
                 attempt: located.meta.attempt,
@@ -416,15 +412,10 @@ impl<D: Disk + Clone + Send + 'static> Log<D> {
     }
 
     pub fn archived_ids(&self) -> Vec<u64> {
-        let mut ids: Vec<u64> = self
-            .back
-            .iter()
-            .flat_map(|back| back.archive.live())
-            .map(|located| located.meta.id)
-            .collect();
-        ids.sort_unstable();
-        ids.dedup();
-        ids
+        self.back
+            .as_ref()
+            .map(|back| back.archive.ids())
+            .unwrap_or_default()
     }
 
     /// The newest archived attempt of every Job, from the index in memory, by Job ID.

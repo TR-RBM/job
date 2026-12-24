@@ -42,6 +42,7 @@ struct Watched {
     peak_memory: u64,
     peak_pids: u64,
     written: u64,
+    refused_forks: u64,
 }
 
 pub struct Daemon {
@@ -83,6 +84,7 @@ pub struct Daemon {
     terminating: HashMap<u64, u64>,
     predicted_starts: HashMap<u64, Option<u64>>,
     pressure_since: Option<u64>,
+    shortages: crate::space_floor::Shortages,
     host_stop_pending: Option<u64>,
     host_cores_written: Option<Option<u64>>,
     launches: crate::pacing::Launches,
@@ -578,6 +580,7 @@ impl Daemon {
             terminating: HashMap::new(),
             predicted_starts: HashMap::new(),
             pressure_since: None,
+            shortages: crate::space_floor::Shortages::default(),
             host_stop_pending: None,
             host_cores_written: None,
             launches: Default::default(),
@@ -1948,16 +1951,14 @@ impl Daemon {
         match (&self.tree, self.backend) {
             (Some(_), Backend::Cgroup) => self
                 .cgroup(id)
-                .map_or(0, |path| Tree::counters(&path).memory_current),
+                .map_or(0, |path| Tree::memory_current(&path)),
             _ => self.watched.get(&id).map_or(0, |w| w.memory),
         }
     }
 
     fn current_written(&self, id: u64) -> u64 {
         match (&self.tree, self.backend) {
-            (Some(_), Backend::Cgroup) => self
-                .cgroup(id)
-                .map_or(0, |path| Tree::counters(&path).written()),
+            (Some(_), Backend::Cgroup) => self.cgroup(id).map_or(0, |path| Tree::written(&path)),
             _ => self.watched.get(&id).map_or(0, |w| w.written),
         }
     }
@@ -2938,7 +2939,7 @@ impl Daemon {
     }
 
     fn finalize(&mut self, id: u64, mut result: ShimResult, now: u64) {
-        let _ = self.checkpoint_ordering();
+        let _ = self.catch_up_ordering();
         let Some(mut job) = self.jobs.remove(&id) else {
             return;
         };
@@ -3076,12 +3077,20 @@ impl Daemon {
                 }
             }
         }
-        if job.spec.declared.confine && job.spec.declared.on.is_none() {
-            self.record_confinement(&job);
-        }
-        if job.succeeded() {
-            let lines = crate::logfile::read_lines(&job.log).unwrap_or_default();
-            crate::templates::remember(&self.store, &job.key, id, &lines);
+        let confined = (job.spec.declared.confine && job.spec.declared.on.is_none())
+            .then(|| job.result.as_ref().and_then(|result| result.exit_code));
+        if job.succeeded() || confined.is_some() {
+            crate::after_end::hand_over(
+                &self.store,
+                crate::after_end::Ended {
+                    id,
+                    key: job.key.clone(),
+                    log: fs::File::open(&job.log).ok(),
+                    terminal: job.spec.declared.terminal.is_some(),
+                    succeeded: job.succeeded(),
+                    confined,
+                },
+            );
         }
         if self.host_stop_pending == Some(id) {
             self.host_stop_pending = None;
@@ -3099,26 +3108,6 @@ impl Daemon {
             &|id| jobs.contains_key(&id),
             now,
         );
-    }
-
-    fn record_confinement(&self, job: &Job) {
-        let refusals: Vec<String> = crate::logfile::read_lines(&job.log)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|l| crate::confine::REFUSAL_WORDS.iter().any(|w| l.contains(w)))
-            .take(5)
-            .collect();
-        let entry = serde_json::json!({
-            "id": job.id,
-            "key": job.key,
-            "exit": job.result.as_ref().and_then(|r| r.exit_code),
-            "refused": !refusals.is_empty(),
-            "refusal_lines": refusals,
-        });
-        let path = self.store.root.join("confine.jsonl");
-        if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) {
-            let _ = file.write_all(format!("{entry}\n").as_bytes());
-        }
     }
 
     fn stop(&mut self, id: u64, kind: StopKind, line: String, graceful: bool, now: u64) {
@@ -3341,16 +3330,21 @@ impl Daemon {
 
     fn collect_each(&mut self, now: u64) {
         for id in self.running_ids() {
-            let Some(mut current) = self.jobs.get(&id).cloned() else {
-                continue;
-            };
-            if current.started_ms.is_none() {
-                self.publish_start(&mut current);
-                if current.started_ms.is_some() {
-                    self.jobs.insert(id, current.clone());
+            if let Some(mut unstarted) = self
+                .jobs
+                .get(&id)
+                .filter(|job| job.started_ms.is_none())
+                .cloned()
+            {
+                self.publish_start(&mut unstarted);
+                if unstarted.started_ms.is_some() {
+                    self.jobs.insert(id, unstarted);
                 }
             }
-            if let Some(result) = crate::durability::exit::result(&self.store, &current) {
+            let Some(current) = self.jobs.get(&id) else {
+                continue;
+            };
+            if let Some(result) = crate::durability::exit::result(&self.store, current) {
                 self.finalize(id, result, now);
                 continue;
             }
@@ -3358,18 +3352,21 @@ impl Daemon {
                 Some(handle) => crate::durability::launch::probe(handle.alive()),
                 None => Some(false),
             };
-            if alive == Some(true) && current.durability.command_ended.is_none() {
-                let ended = crate::durability::exit::ended(&self.store, &current);
-                if let (Some(ended), Some(job)) = (ended, self.jobs.get_mut(&id)) {
+            if alive == Some(true) {
+                if current.durability.command_ended.is_none()
+                    && let Some(ended) = crate::durability::exit::ended(&self.store, current)
+                    && let Some(job) = self.jobs.get_mut(&id)
+                {
                     job.durability.command_ended = Some(ended);
                 }
+                continue;
             }
             if alive == Some(false) {
-                if let Some(result) = crate::durability::exit::result(&self.store, &current) {
+                if let Some(result) = crate::durability::exit::result(&self.store, current) {
                     self.finalize(id, result, now);
                     continue;
                 }
-                if let Some(result) = crate::durability::exit::recorded(&self.store, &current) {
+                if let Some(result) = crate::durability::exit::recorded(&self.store, current) {
                     if let Some(path) = self.cgroup(id) {
                         let _ = Tree::kill(&path);
                         let _ = Tree::remove(&path);
@@ -3377,7 +3374,7 @@ impl Daemon {
                     self.finalize(id, result, now);
                     continue;
                 }
-                if crate::durability::launch::never_started(&self.store, &current) {
+                if crate::durability::launch::never_started(&self.store, current) {
                     self.unstarted(
                         id,
                         &crate::durability::launch::unconfirmed_saying(&self.store, id),
@@ -3409,7 +3406,8 @@ impl Daemon {
         let entry = self.watched.entry(id).or_default();
         match (&self.tree, self.backend, path) {
             (Some(_), Backend::Cgroup, Some(path)) => {
-                let c = Tree::counters(&path);
+                let c = Tree::sampled(&path);
+                entry.refused_forks = c.pids_max_events;
                 entry.memory = c.memory_current;
                 entry.peak_memory = entry.peak_memory.max(c.memory_peak.max(c.memory_current));
                 entry.peak_pids = entry.peak_pids.max(c.pids_peak.max(c.pids_current));
@@ -3464,10 +3462,10 @@ impl Daemon {
             let here = job.spec.declared.on.is_none();
             let declared_disk = here && job.spec.declared.disk.is_some();
             let declared_memory = here && job.spec.declared.memory.is_some();
-            let (memory, pids, written) = self
-                .watched
-                .get(&id)
-                .map_or((0, 0, 0), |w| (w.memory, w.peak_pids, w.written));
+            let (memory, pids, written, refused_forks) =
+                self.watched.get(&id).map_or((0, 0, 0, 0), |w| {
+                    (w.memory, w.peak_pids, w.written, w.refused_forks)
+                });
             if let Some(&deadline) = self.terminating.get(&id) {
                 if now >= deadline {
                     let cgroup = self.cgroup(id);
@@ -3496,9 +3494,7 @@ impl Daemon {
                     self.stop(id, StopKind::LimitChanged, line, false, now);
                     continue;
                 }
-                let counters =
-                    Tree::counters(&crate::aggregate::leaf(tree, &job.aggregate_domains, id));
-                if counters.pids_max_events > 0 {
+                if refused_forks > 0 {
                     let line = format!(
                         "stopped: reached {} processes, its limit",
                         reservation.vector.pids
@@ -3603,34 +3599,74 @@ impl Daemon {
         } else {
             self.pressure_since = None;
         }
-        let mut by_mount: HashMap<PathBuf, Vec<u64>> = HashMap::new();
+        self.watch_space(now);
+    }
+
+    fn watch_space(&mut self, now: u64) {
+        let mut short: BTreeMap<
+            crate::space_floor::FileSystem,
+            (host::Mount, host::Space, Vec<u64>),
+        > = BTreeMap::new();
         for id in self.running_ids() {
-            if let Some((mount, _)) = host::space_of(&self.jobs[&id].spec.cwd) {
-                by_mount.entry(mount.mount_point).or_default().push(id);
+            if let Some((mount, space)) = host::space_of(&self.jobs[&id].spec.cwd)
+                && space.free < host::filesystem_floor(space.size)
+            {
+                let device = mount.device;
+                short
+                    .entry(device)
+                    .or_insert_with(|| (mount, space, Vec::new()))
+                    .2
+                    .push(id);
             }
         }
-        for (mount_point, ids) in by_mount {
-            let Some((_, space)) = host::space_of(&mount_point) else {
-                continue;
-            };
+        let devices: Vec<_> = short.keys().copied().collect();
+        self.shortages.ended(&devices);
+        for (device, (mount, space, ids)) in short {
             let floor = host::filesystem_floor(space.size);
-            if space.free >= floor {
+            let place = mount.mount_point.display();
+            if self.shortages.begins(device) {
+                crate::service::log::warning(&format!(
+                    "{place} has {} free, below the floor of {}; a Job that goes on filling it is stopped",
+                    format_bytes(space.free),
+                    format_bytes(floor)
+                ));
+            }
+            let stopping: Vec<u64> = ids
+                .iter()
+                .copied()
+                .filter(|id| {
+                    self.jobs[id]
+                        .stop
+                        .as_ref()
+                        .is_some_and(|stop| stop.kind == StopKind::FilesystemFloor)
+                })
+                .collect();
+            if !stopping.is_empty() {
+                if space.free < floor / 2 {
+                    for id in stopping {
+                        self.terminating.insert(id, now);
+                    }
+                }
                 continue;
             }
-            let writer = ids
-                .into_iter()
+            let writers: Vec<_> = ids
+                .iter()
                 .filter(|id| self.jobs[id].stop.is_none())
-                .map(|id| (id, self.watched.get(&id).map_or(0, |w| w.written)))
-                .max_by_key(|&(_, written)| written);
-            if let Some((id, written)) = writer {
+                .map(|id| crate::space_floor::Writer {
+                    id: *id,
+                    written: self.watched.get(id).map_or(0, |w| w.written),
+                    lasting: self.jobs[id].spec.declared.lasting,
+                })
+                .collect();
+            if let Some(filler) = self.shortages.filler(device, space.free, floor, &writers) {
                 let line = format!(
-                    "stopped: {} fell to {} free, below the floor of {}; this job had written {}, the most of any job there",
-                    mount_point.display(),
+                    "stopped: {place} fell to {} free, below the floor of {}; this job wrote {} while the free space fell by {}",
                     format_bytes(space.free),
                     format_bytes(floor),
-                    format_bytes(written)
+                    format_bytes(filler.wrote),
+                    format_bytes(filler.fell)
                 );
-                self.stop(id, StopKind::FilesystemFloor, line, false, now);
+                self.stop(filler.id, StopKind::FilesystemFloor, line, true, now);
             }
         }
     }
@@ -5083,30 +5119,33 @@ fn answer_native(
         let message = crate::service::access::shared().refusal();
         crate::durability::audit::refused(crate::durability::peer::of(&writer), &message);
         Response::Error { message }
-    } else if let Some(id) = foreign_output(shared, line) {
-        Response::Error {
-            message: crate::users::foreign_job(id),
-        }
     } else {
-        if let Ok(request) = crate::durability::negotiation::receive(line)
-            && crate::operations::output::wanted(&request)
-        {
-            let store = shared
-                .daemon
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .store
-                .clone();
-            drop(inflight);
-            return crate::operations::output::serve(&store, request, writer);
+        match crate::durability::negotiation::receive(line) {
+            Ok(request) if crate::operations::output::wanted(&request) => {
+                match foreign_output(shared, &request) {
+                    Some(id) => Response::Error {
+                        message: crate::users::foreign_job(id),
+                    },
+                    None => {
+                        let store = shared
+                            .daemon
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .store
+                            .clone();
+                        drop(inflight);
+                        return crate::operations::output::serve(&store, request, writer);
+                    }
+                }
+            }
+            Ok(request) if crate::auth::wanted(&request) => {
+                drop(inflight);
+                return crate::auth::serve(shared.as_ref(), request, reader, writer);
+            }
+            received => {
+                crate::durability::answered(line, received, |request| respond(shared, request))
+            }
         }
-        if let Ok(request) = crate::durability::negotiation::receive(line)
-            && crate::auth::wanted(&request)
-        {
-            drop(inflight);
-            return crate::auth::serve(shared.as_ref(), request, reader, writer);
-        }
-        crate::durability::exchange(line, |request| respond(shared, request))
     };
     let mut bytes = crate::netsecret::rendered(&response)?;
     bytes.push(b'\n');
@@ -5118,12 +5157,8 @@ fn answer_native(
     sent
 }
 
-fn foreign_output(shared: &Shared, line: &[u8]) -> Option<u64> {
-    let request = crate::durability::negotiation::receive(line).ok()?;
-    if !crate::operations::output::wanted(&request) {
-        return None;
-    }
-    let id = crate::operations::output::job_of(&request)?;
+fn foreign_output(shared: &Shared, request: &Request) -> Option<u64> {
+    let id = crate::operations::output::job_of(request)?;
     let viewer = crate::users::restricted(crate::service::access::actor_uid());
     shared.foreign(id, viewer).then_some(id)
 }

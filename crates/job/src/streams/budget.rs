@@ -8,6 +8,7 @@ use crate::store::Store;
 
 const RUNNING_EVERY_MS: u64 = 1_000;
 const VERIFY_EVERY_MS: u64 = 10_000;
+const LOOKED_UP_PER_LOCK: usize = 4096;
 
 fn recorded(name: &str) -> bool {
     matches!(name, "output.log" | "output.tail0" | "output.tail1")
@@ -433,6 +434,28 @@ pub struct Measured {
     whole: bool,
 }
 
+/// The Jobs whose recorded output may differ from the ledger, by Job ID.
+fn changeable(
+    ids: &[u64],
+    known: &[u64],
+    live: &BTreeSet<u64>,
+    unreadable: &BTreeSet<u64>,
+) -> Vec<u64> {
+    let (mut wanted, others): (Vec<u64>, Vec<u64>) = ids
+        .iter()
+        .copied()
+        .partition(|id| live.contains(id) || unreadable.contains(id));
+    let unmeasured: Vec<u64> = others
+        .into_iter()
+        .filter(|id| known.binary_search(id).is_err())
+        .collect();
+    for part in unmeasured.chunks(LOOKED_UP_PER_LOCK) {
+        wanted.extend(crate::operations::journal::unknown(part));
+    }
+    wanted.sort_unstable();
+    wanted
+}
+
 pub fn measure(store: &Store, live: &BTreeSet<u64>, whole: bool) -> Measured {
     let (mut known, unreadable): (Vec<u64>, BTreeSet<u64>) = with(|ledger| {
         (
@@ -447,9 +470,12 @@ pub fn measure(store: &Store, live: &BTreeSet<u64>, whole: bool) -> Measured {
     });
     known.sort_unstable();
     known.dedup();
+    let mut listed = store.job_directories();
+    listed.sort_unstable();
     let vanished = known
         .iter()
         .copied()
+        .filter(|id| listed.binary_search(id).is_err())
         .filter(|id| {
             fs::symlink_metadata(store.job_dir(*id))
                 .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
@@ -458,21 +484,20 @@ pub fn measure(store: &Store, live: &BTreeSet<u64>, whole: bool) -> Measured {
     let mut found = BTreeMap::new();
     let mut ids = store.job_ids();
     if crate::statelog::service::attached() {
-        ids.extend(store.job_directories());
+        ids.extend(listed);
         ids.sort_unstable();
         ids.dedup();
     }
+    if !whole {
+        ids = changeable(&ids, &known, live, &unreadable);
+    }
     for id in ids {
-        let wanted = whole
-            || live.contains(&id)
-            || unreadable.contains(&id)
-            || (known.binary_search(&id).is_err()
-                && crate::operations::journal::known_state(id).is_none());
-        if !wanted {
-            continue;
-        }
-        let learned = crate::operations::journal::known_state(id).is_some();
-        if whole && learned && !live.contains(&id) && !unreadable.contains(&id) && bare(store, id) {
+        let settled = !live.contains(&id) && !unreadable.contains(&id);
+        if whole
+            && settled
+            && crate::operations::journal::unknown(&[id]).is_empty()
+            && bare(store, id)
+        {
             continue;
         }
         let measured = account(store, id, live.contains(&id)).sums();

@@ -166,23 +166,24 @@ The service checks every 250 milliseconds. There are three conditions.
 
 For the two memory conditions the victim is the running Job with the largest measured memory use at that moment, among Jobs that are not already being stopped. With a delegated cgroup the measure is the Job's `memory.current`; in watch mode it is the sum of the resident memory of the Job's process tree. Reservations, requests, limits, priority, Queue, age and running time play no part. Where several Jobs have the same measure, which of them is chosen is not defined. A Job that runs on another host through `--on` is measured by its local `ssh` process only.
 
-For a file system the victim is, among the running Jobs whose working directory is on it, the one that has written the most bytes.
+For a file system the victim is a Job that is seen to fill it. From the moment the free space is below the floor, the service compares by how much it falls with what each running Job whose working directory is there writes in that time. Once it has fallen by a tenth of the floor, the Job that wrote the most is stopped if it wrote at least half of that. Otherwise no Job is stopped, and the comparison goes on. What a Job wrote before the shortage does not count, and a Job started with `--lasting` is never stopped for it. The service's log names each shortage once when it begins.
 
 ### How it is stopped
 
-The Job's processes are killed at once, without a TERM signal and without a grace period. With a delegated cgroup the whole cgroup is killed. The Job ends as stopped by the service, `job wait` returns 1 for it, and its record carries one line with the reason and the figures, for example:
+For memory the Job's processes are killed at once, without a TERM signal and without a grace period. For a file system they get a TERM signal and ten seconds, or less when the free space falls below half of the floor before that. With a delegated cgroup the whole cgroup is killed. The Job ends as stopped by the service, `job wait` returns 1 for it, and its record carries one line with the reason and the figures, for example:
 
 ```text
 stopped: the host's available memory fell to 3.10 GiB, below the floor of 3.72 GiB; this job held 9.80 GiB, the most of any job
 stopped: memory pressure stayed at 72 % (full, avg10) for 30s; this job held 9.80 GiB, the most of any job
 ```
 
-Only one Job at a time is stopped for memory. While that Job has not ended and been recorded, neither memory condition selects another. After it has ended, a condition that still holds selects the next largest; the 30 seconds of the pressure condition start again after each stop. File-system stops are not limited in this way: at each check, every file system below its floor loses its largest writer.
+Only one Job at a time is stopped for memory. While that Job has not ended and been recorded, neither memory condition selects another. After it has ended, a condition that still holds selects the next largest; the 30 seconds of the pressure condition start again after each stop. In the same way each file system has only one Job stopped for it at a time, and the next needs a further loss of a tenth of the floor.
 
 ### Limits of this policy
 
 - It reacts after the shortage exists. It does not prevent the kernel's out-of-memory killer from acting first, and the kernel chooses its own victim.
 - The largest Job is not necessarily the cause. Memory used outside job is not considered, and when no Job is running nothing is stopped.
 - It measures use, not what was allowed: a Job well inside its own `--memory-max` can be the victim.
-- There is no exemption. A Job cannot be marked as protected from it.
-- The policy as a whole has no automated test. The floor arithmetic is covered by unit tests in `crates/job/src/host.rs`; the selection and the stop are not exercised by the integration suite.
+- There is no exemption from the two memory conditions. From the file system condition a Job is exempt with `--lasting`.
+- What a Job wrote is what the kernel charges to its cgroup. On btrfs that can be far less than it wrote, and then a Job that fills the file system is not recognised and runs on. A file system can also fill up through programs outside job, for which nothing is stopped.
+- The policy as a whole has no automated test. The floor arithmetic is covered by unit tests in `crates/job/src/host.rs`, and the choice of the Job for a file system by those in `crates/job/src/space_floor.rs`; the stops are not exercised by the integration suite.

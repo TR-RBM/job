@@ -14,6 +14,7 @@ macro_rules! eprint {
 }
 
 mod admission;
+mod after_end;
 mod aggregate;
 mod answer;
 mod attempts;
@@ -86,6 +87,7 @@ mod services;
 mod shell;
 mod shim;
 mod slots;
+mod space_floor;
 #[expect(dead_code, reason = "nothing in the service uses the state log yet")]
 mod statelog;
 mod store;

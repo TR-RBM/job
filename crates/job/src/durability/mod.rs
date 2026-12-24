@@ -59,7 +59,15 @@ pub fn swept(result: io::Result<usize>) {
 }
 
 pub fn exchange(line: &[u8], handler: impl FnOnce(Request) -> Response) -> Response {
-    let request = match negotiation::receive(line) {
+    answered(line, negotiation::receive(line), handler)
+}
+
+pub fn answered(
+    line: &[u8],
+    received: Result<Request, negotiation::Refusal>,
+    handler: impl FnOnce(Request) -> Response,
+) -> Response {
+    let request = match received {
         Ok(request) => request,
         Err(negotiation::Refusal::Unreadable(response)) => {
             if !line.iter().all(u8::is_ascii_whitespace) {

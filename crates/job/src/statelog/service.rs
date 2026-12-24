@@ -151,6 +151,8 @@ struct Held {
     since_snapshot: u64,
     trim: u64,
     ends: Vec<(Meta, Vec<u8>)>,
+    /// When the archive is tried again after it refused the ended Jobs.
+    archive_again: Option<Instant>,
     live: Live,
     next_id: u64,
     stage: Stage,
@@ -164,6 +166,9 @@ enum Stage {
 }
 
 const LOAD_WAIT: Duration = Duration::from_secs(120);
+
+/// Chosen: a full disk is noticed again soon, and requests in between do not pay for the try.
+const ARCHIVE_AGAIN: Duration = Duration::from_secs(1);
 
 /// Segments of entries after which a running service writes a snapshot.
 /// Chosen: a start after a crash then replays at most about three segments
@@ -571,6 +576,7 @@ pub fn attach(root: &Path, mark: &Value, files: bool) -> io::Result<Stop> {
         since_snapshot: 0,
         trim,
         ends: Vec::new(),
+        archive_again: None,
         live,
         next_id,
         stage: Stage::Loading,
@@ -623,7 +629,6 @@ pub fn detach(stop: Option<Value>) -> io::Result<()> {
         return Ok(());
     };
     drop(guard);
-    held.ended()?;
     held.snapshotted(stop)
 }
 
@@ -676,7 +681,10 @@ fn meta(job: &Job) -> Meta {
 }
 
 impl Held {
+    /// A snapshot replaces the entries before it, so it is written only when no ended Job waits for the
+    /// archive.
     fn snapshotted(&mut self, stop: Option<Value>) -> io::Result<()> {
+        self.ended()?;
         let live: Vec<Value> = self
             .live
             .values()
@@ -958,7 +966,7 @@ impl Held {
     }
 
     fn waited(&mut self) -> io::Result<()> {
-        let (waiter, ticket) = self.settled()?;
+        let (waiter, ticket) = self.settled();
         waiter
             .wait(ticket)
             .map_err(|_| io::Error::other("the state log has stopped"))
@@ -1021,7 +1029,7 @@ impl Held {
         if self.since_snapshot < self.trim || !matches!(self.stage, Stage::Ready) {
             return;
         }
-        if let Err(error) = self.ended().and_then(|()| self.snapshotted(None)) {
+        if let Err(error) = self.snapshotted(None) {
             crate::service::log::warning(&format!(
                 "job daemon: the state log could not be trimmed and grows until the next try: {error}"
             ));
@@ -1029,13 +1037,52 @@ impl Held {
         }
     }
 
+    /// Moves the ended Jobs into the archive. If that fails they stay in `ends`, where they are read and
+    /// tried again.
+    ///
     fn ended(&mut self) -> io::Result<()> {
-        let mut ends = std::mem::take(&mut self.ends);
-        let mut fresh: Vec<(Meta, Vec<u8>)> = Vec::new();
+        if self.ends.is_empty() {
+            return Ok(());
+        }
+        let ends = std::mem::take(&mut self.ends);
+        let done = self.archive(&ends);
+        if done.is_err() {
+            self.ends = ends;
+        }
+        done
+    }
+
+    /// Tries the archive for a request that does not depend on it, and says whether nothing waits any more.
+    ///
+    fn tried(&mut self) -> bool {
+        if self.archive_again.is_some_and(|at| Instant::now() < at) {
+            return self.ends.is_empty();
+        }
+        match self.ended() {
+            Ok(()) => {
+                self.archive_again = None;
+                true
+            }
+            Err(error) => {
+                if self.archive_again.is_none() {
+                    crate::service::log::warning(&format!(
+                        "job daemon: ended Jobs cannot be archived; they are kept in the state log and tried again: {error}"
+                    ));
+                }
+                self.archive_again = Some(Instant::now() + ARCHIVE_AGAIN);
+                false
+            }
+        }
+    }
+
+    fn archive(&mut self, ends: &[(Meta, Vec<u8>)]) -> io::Result<()> {
+        let mut fresh: Vec<(Meta, &[u8])> = Vec::new();
         let mut rewritten: Vec<Meta> = Vec::new();
-        for (meta, mut record) in ends.drain(..) {
+        for (meta, record) in ends {
+            let meta = *meta;
             if self.log.archived(meta.id, meta.attempt) {
-                let mut new: Value = serde_json::from_slice(&record)?;
+                let mut merged = None;
+                let mut new: Value = serde_json::from_slice(record)?;
                 if (new["env"].is_null() || new["submitted"].is_null())
                     && let Some(old) = self.log.record(meta.id, meta.attempt).map_err(refused)?
                     && let Ok(old) = serde_json::from_slice::<Value>(&old)
@@ -1045,9 +1092,11 @@ impl Held {
                             new[name] = old[name].clone();
                         }
                     }
-                    record = serde_json::to_vec(&new)?;
+                    merged = Some(serde_json::to_vec(&new)?);
                 }
-                self.log.rewrite(meta, &record).map_err(refused)?;
+                self.log
+                    .rewrite(meta, merged.as_deref().unwrap_or(record))
+                    .map_err(refused)?;
                 rewritten.push(meta);
             } else if let Some(earlier) = fresh
                 .iter_mut()
@@ -1078,9 +1127,9 @@ impl Held {
         Ok(())
     }
 
-    fn settled(&mut self) -> io::Result<(Waiter, u64)> {
-        self.ended()?;
-        Ok((self.log.waiter(), self.newest))
+    fn settled(&mut self) -> (Waiter, u64) {
+        self.tried();
+        (self.log.waiter(), self.newest)
     }
 }
 
@@ -1107,7 +1156,7 @@ fn with(ended: bool, work: impl FnOnce(&mut Held) -> io::Result<bool>) -> io::Re
         match guard.as_mut() {
             Some(held) => {
                 let done = match work(held) {
-                    Ok(true) => held.settled().map(Some),
+                    Ok(true) => Ok(Some(held.settled())),
                     Ok(false) => Ok(None),
                     Err(error) => Err(error),
                 };
@@ -1125,16 +1174,21 @@ fn with(ended: bool, work: impl FnOnce(&mut Held) -> io::Result<bool>) -> io::Re
 pub fn record(job: &Job, synced: bool) -> io::Result<()> {
     with(job.state.terminal(), |held| {
         if job.state.terminal() {
+            let meta = meta(job);
             let keys = held
                 .live
                 .remove(&job.id)
                 .map(|(_, keys)| keys)
+                .or_else(|| held.waiting(meta.id, meta.attempt))
                 .unwrap_or_default();
             let record = envelope(&serde_json::to_value(job)?, &keys);
             if !synced {
                 held.appended(Kind::Job, &record)?;
             }
-            held.ends.push((meta(job), serde_json::to_vec(&record)?));
+            held.ends.push((meta, serde_json::to_vec(&record)?));
+            if synced && !held.tried() {
+                held.appended(Kind::Job, &record)?;
+            }
         } else {
             let value = serde_json::to_value(job)?;
             held.appended(Kind::Job, &json!({"job": value}))?;
@@ -1390,10 +1444,21 @@ impl Held {
             std::fs::remove_file(&path)?;
         }
         std::fs::remove_dir(&directory)?;
-        let (waiter, ticket) = self.settled()?;
+        let (waiter, ticket) = self.settled();
         waiter
             .wait(ticket)
             .map_err(|_| io::Error::other("the state log has stopped"))
+    }
+
+    fn waiting(&self, id: u64, attempt: u32) -> Option<Keys> {
+        let (_, record) = self
+            .ends
+            .iter()
+            .rev()
+            .find(|(meta, _)| (meta.id, meta.attempt) == (id, attempt))?;
+        serde_json::from_slice(record)
+            .ok()
+            .map(|kept: Value| Keys::of(&kept))
     }
 
     fn kept_record(&mut self, id: u64) -> io::Result<Option<Value>> {

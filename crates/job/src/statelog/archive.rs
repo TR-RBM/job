@@ -699,6 +699,19 @@ impl<D: Disk> Archive<D> {
         newest
     }
 
+    /// The Jobs with an attempt that was not removed, by Job ID.
+    ///
+    pub fn ids(&self) -> Vec<u64> {
+        let mut ids: Vec<u64> = self
+            .records
+            .iter()
+            .filter(|(_, (_, removed))| !removed)
+            .map(|((id, _), _)| *id)
+            .collect();
+        ids.dedup();
+        ids
+    }
+
     pub fn attempts(&self, id: u64) -> Vec<u32> {
         self.records
             .range((id, 0)..=(id, u32::MAX))
@@ -1004,6 +1017,22 @@ mod tests {
     }
 
     #[test]
+    fn a_job_is_named_once_while_one_of_its_attempts_is_kept() {
+        let disk = Arc::new(Simulated::default());
+        let mut archive = filled(&disk, 1..=3);
+        let second = Meta {
+            attempt: 2,
+            ..meta(2)
+        };
+        archive.append(&[(second, b"second attempt")]).unwrap();
+        assert_eq!(archive.ids(), [1, 2, 3]);
+        assert!(archive.remove(2, 1).unwrap());
+        assert_eq!(archive.ids(), [1, 2, 3]);
+        assert!(archive.remove(2, 2).unwrap());
+        assert_eq!(archive.ids(), [1, 3]);
+    }
+
+    #[test]
     fn a_removed_record_stays_removed_through_scans_and_hints() {
         let disk = Arc::new(Simulated::default());
         let mut archive = filled(&disk, 1..=8);
@@ -1012,6 +1041,7 @@ mod tests {
         assert!(!archive.remove(99, 1).unwrap());
         assert_eq!(archive.found(2, 1), None);
         let kept: Vec<u64> = [1, 3, 4, 5, 6, 7, 8].to_vec();
+        assert_eq!(archive.ids(), kept);
         assert_eq!(
             contents(&opened(disk.crash(Crash::Unsynced, 1))),
             expected(kept.iter().copied())

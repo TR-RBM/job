@@ -285,6 +285,13 @@ pub fn io_written_bytes(io_stat: &str) -> u64 {
         .sum()
 }
 
+/// The bytes written back and those still dirty. The dirty ones are read first, so that a page written back
+/// in between is counted twice rather than missed.
+fn written_parts(path: &Path) -> (u64, u64) {
+    let dirty = keyed_value(&read(path, "memory.stat"), "file_dirty");
+    (io_written_bytes(&read(path, "io.stat")), dirty)
+}
+
 fn read(path: &Path, file: &str) -> String {
     fs::read_to_string(path.join(file)).unwrap_or_default()
 }
@@ -434,10 +441,42 @@ impl Tree {
         })
     }
 
+    /// The counters a running Job is watched by, without those that only its end is told by.
+    ///
+    pub fn sampled(path: &Path) -> Counters {
+        let (written_back, dirty) = written_parts(path);
+        Counters {
+            memory_current: read_number(path, "memory.current"),
+            memory_peak: read_number(path, "memory.peak"),
+            pids_current: read_number(path, "pids.current"),
+            pids_peak: read_number(path, "pids.peak"),
+            pids_max_events: Self::own_refused_forks(path),
+            written_back,
+            dirty,
+            ..Counters::default()
+        }
+    }
+
+    /// Forks refused at the limit of this cgroup itself. `pids.events` also counts those refused at a limit
+    /// further inside, for example of a Job that a job service inside this Job runs.
+    pub fn own_refused_forks(path: &Path) -> u64 {
+        let events = fs::read_to_string(path.join("pids.events.local"))
+            .unwrap_or_else(|_| read(path, "pids.events"));
+        keyed_value(&events, "max")
+    }
+
+    pub fn memory_current(path: &Path) -> u64 {
+        read_number(path, "memory.current")
+    }
+
+    pub fn written(path: &Path) -> u64 {
+        let (written_back, dirty) = written_parts(path);
+        written_back + dirty
+    }
+
     pub fn counters(path: &Path) -> Counters {
         let memory_events = read(path, "memory.events");
         let own_events = fs::read_to_string(path.join("memory.events.local")).ok();
-        let pids_events = read(path, "pids.events");
         let cpu_stat = read(path, "cpu.stat");
         let memory_stat = read(path, "memory.stat");
         Counters {
@@ -451,7 +490,7 @@ impl Tree {
                 .map(|text| keyed_value(text, "oom_kill")),
             pids_current: read_number(path, "pids.current"),
             pids_peak: read_number(path, "pids.peak"),
-            pids_max_events: keyed_value(&pids_events, "max"),
+            pids_max_events: Self::own_refused_forks(path),
             cpu_usage_us: keyed_value(&cpu_stat, "usage_usec"),
             cpu_throttled_us: keyed_value(&cpu_stat, "throttled_usec"),
             written_back: io_written_bytes(&read(path, "io.stat")),
@@ -574,6 +613,18 @@ mod tests {
         assert_eq!(keyed_value(events, "oom_group_kill"), 1);
         assert_eq!(keyed_value(events, "max"), 3);
         assert_eq!(keyed_value(events, "absent"), 0);
+    }
+
+    #[test]
+    fn a_fork_refused_further_inside_is_not_counted_as_one_at_the_own_limit() {
+        let cgroup = std::env::temp_dir().join(format!("job-pids-events-{}", std::process::id()));
+        fs::create_dir_all(&cgroup).unwrap();
+        fs::write(cgroup.join("pids.events"), "max 3\n").unwrap();
+        assert_eq!(Tree::sampled(&cgroup).pids_max_events, 3);
+        fs::write(cgroup.join("pids.events.local"), "max 0\n").unwrap();
+        assert_eq!(Tree::sampled(&cgroup).pids_max_events, 0);
+        assert_eq!(Tree::counters(&cgroup).pids_max_events, 0);
+        fs::remove_dir_all(&cgroup).unwrap();
     }
 
     #[test]
