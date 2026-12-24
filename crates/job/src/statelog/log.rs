@@ -545,13 +545,21 @@ impl<D: Disk + Clone + Send + 'static> Log<D> {
         &mut self.blobs
     }
 
-    pub fn compact(&mut self) -> Result<usize, Refusal> {
+    /// Takes one step in clearing the archive of removed records. False when there is nothing to do. A
+    /// segment that refuses, for example because a kept record in it is damaged, does not hold up the
+    /// others.
+    ///
+    pub fn compact(&mut self) -> Result<bool, Refusal> {
         let back = self.back_mut()?;
-        let sparse = back.archive.sparse();
-        for segment in &sparse {
-            back.archive.compact(*segment)?;
+        let mut refused = None;
+        for segment in back.archive.sparse() {
+            match back.archive.step(segment).map_err(Refusal::from) {
+                Ok(_) => return Ok(true),
+                Err(refusal) if refusal.full() => return Err(refusal),
+                Err(refusal) => refused = refused.or(Some(refusal)),
+            }
         }
-        Ok(sparse.len())
+        refused.map_or(Ok(false), Err)
     }
 }
 
@@ -753,7 +761,7 @@ mod tests {
                         .map(|(id, _)| *id),
                 );
                 let before = model.unsure.len();
-                log.compact().map_err(drop)?;
+                while log.compact().map_err(drop)? {}
                 model.unsure.truncate(before);
             }
         }

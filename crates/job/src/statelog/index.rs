@@ -2,6 +2,9 @@ use std::collections::HashMap;
 
 use roaring::RoaringBitmap;
 
+/// Fewer removed entries are not worth new ordinals.
+const REBUILT_FROM: u64 = 1024;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub id: u64,
@@ -53,9 +56,24 @@ impl Index {
     }
 
     pub fn remove(&mut self, id: u64, attempt: u32) -> bool {
-        match self.ordinals.get(&(id, attempt)) {
+        let removed = match self.ordinals.get(&(id, attempt)) {
             Some(ordinal) => self.removed.insert(*ordinal),
             None => false,
+        };
+        if self.removed.len() >= REBUILT_FROM && self.removed.len() * 2 > self.entries.len() as u64
+        {
+            self.rebuilt();
+        }
+        removed
+    }
+
+    /// Lets go of the entries that were removed. The others get new ordinals in the same order.
+    fn rebuilt(&mut self) {
+        let old = std::mem::take(self);
+        for (ordinal, entry) in old.entries.into_iter().enumerate() {
+            if !old.removed.contains(ordinal as u32) {
+                self.push(entry);
+            }
         }
     }
 
@@ -169,6 +187,23 @@ mod tests {
             found.reverse();
         }
         found
+    }
+
+    #[test]
+    fn an_index_lets_go_of_removed_entries_once_they_are_most_of_it() {
+        let mut index = Index::default();
+        let count = 2 * REBUILT_FROM;
+        for id in 1..=count {
+            index.push(entry(id, 6, 1, 1));
+        }
+        for id in 1..=REBUILT_FROM + 1 {
+            assert!(index.remove(id, 1));
+        }
+        assert_eq!(index.entries.len() as u64, REBUILT_FROM - 1);
+        assert_eq!(index.len(), REBUILT_FROM - 1);
+        assert_eq!(index.ordinal(REBUILT_FROM + 2, 1), Some(0));
+        assert_eq!(index.ordinal(1, 1), None);
+        assert!(!index.remove(1, 1));
     }
 
     fn paged(index: &Index, mut query: Query) -> Vec<u32> {

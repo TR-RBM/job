@@ -82,8 +82,8 @@ impl Rotation {
     }
 }
 
-/// Removes the oldest files of a journal once their going is on record. What stays goes with the next
-/// rotation.
+/// Removes the oldest files of a journal, the oldest first, once their going is on record. It stops at
+/// one that stays, so that no file is missing in the middle; the rest goes with the next rotation.
 ///
 pub fn removed(directory: &Path, names: impl Iterator<Item = String>) {
     for name in names {
@@ -92,6 +92,7 @@ pub fn removed(directory: &Path, names: impl Iterator<Item = String>) {
             && error.kind() != std::io::ErrorKind::NotFound
         {
             crate::service::log::warning(&format!("cannot remove {}: {error}", path.display()));
+            return;
         }
     }
 }

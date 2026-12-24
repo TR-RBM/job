@@ -2,6 +2,8 @@
 
 ## Since 0.1.0
 
+- **Which process started which is recorded only on request**: from the start with `--history`, or from the first `job history ID` while the Job runs, beginning with the processes that live then. Before, it was recorded for every Job on a host where `job-proctrace` reports. See [which process started which](user-guide.md#which-process-started-which).
+- **Ended Jobs are removed by themselves**, with their output: 24 hours after a success, 168 hours after any other end, and beyond 10 000 the oldest first. The first start of this version removes what is older, for good. To keep more, stop the service, install this version, set `[retention]` and start the service; an older version refuses a configuration with `[retention]`. See [how long ended Jobs are kept](operations.md#how-long-ended-jobs-are-kept).
 - A full disk no longer ends the service. It keeps 192 MiB for this case and a part of its log ready, records how the running Jobs end, and carries out `job cancel`. New Jobs are refused and queued ones wait until there is space again; before, they were started and failed. A stop of the service does not wait for space. See [reliability](reliability.md#when-the-disk-is-full).
 - A journal whose rotation failed once, for example on a full disk, is written again afterwards.
 - An ended Job is no longer forgotten when the archive cannot take it, for example on a full disk. It stays known, is archived once that is possible again, and no snapshot is written without it. Other requests no longer fail because of it.

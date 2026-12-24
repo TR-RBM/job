@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -63,6 +63,10 @@ pub struct Receipt {
     pub actor_uid: u32,
     pub requested_ms: u64,
     pub selection: Selection,
+    /// The service removed these Jobs because their time was over. Only the receipt with the highest
+    /// ID is kept of these.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub expired: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -77,6 +81,12 @@ struct Transaction {
     graph: Option<Graph>,
     templates: Vec<Template>,
     links: Vec<crate::link::Link>,
+    /// The operation whose receipt this one makes needless.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replaces: Option<String>,
+    /// An earlier receipt names a higher ID, so this removal leaves none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    covered: bool,
 }
 
 pub struct Prepared {
@@ -183,6 +193,8 @@ fn examine(
     Ok((issues, templates))
 }
 
+/// Nobody is shown this preview, so the samples are not counted for it.
+///
 pub fn prepare_set(
     store: &Store,
     jobs: Vec<Job>,
@@ -224,6 +236,7 @@ pub fn prepare_set(
         actor_uid: crate::service::access::actor_uid(),
         requested_ms: crate::shim::now_ms(),
         selection: selection.clone(),
+        expired: false,
     };
     Ok((
         Some(Prepared {
@@ -231,11 +244,7 @@ pub fn prepare_set(
                 schema_version: 1,
                 selection,
                 helpers: Vec::new(),
-                unattributed_history_samples_retained: store
-                    .load_history()
-                    .iter()
-                    .filter(|entry| entry.job_id.is_none())
-                    .count(),
+                unattributed_history_samples_retained: 0,
                 ready: true,
                 issues: Vec::new(),
             },
@@ -244,6 +253,8 @@ pub fn prepare_set(
                 graph: None,
                 templates,
                 links: Vec::new(),
+                replaces: None,
+                covered: false,
             },
         }),
         issues,
@@ -372,6 +383,7 @@ pub fn prepare(
         actor_uid: crate::service::access::actor_uid(),
         requested_ms: crate::shim::now_ms(),
         selection: selection.clone(),
+        expired: false,
     };
     Ok(Prepared {
         preview: Preview {
@@ -391,6 +403,8 @@ pub fn prepare(
             graph: next_graph,
             templates,
             links,
+            replaces: None,
+            covered: false,
         },
     })
 }
@@ -411,7 +425,7 @@ fn check_tree(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn journal(store: &Store) -> std::path::PathBuf {
+fn journal(store: &Store) -> PathBuf {
     store.root.join("removals/pending.json")
 }
 
@@ -494,6 +508,8 @@ pub fn record(entry: &fs::DirEntry) -> io::Result<Option<Receipt>> {
         graph: None,
         templates: Vec::new(),
         links: Vec::new(),
+        replaces: None,
+        covered: false,
     })?;
     Ok(Some(receipt))
 }
@@ -505,6 +521,59 @@ pub fn highest_removed_id(store: &Store) -> io::Result<u64> {
         .map(|job| job.id)
         .max()
         .unwrap_or(0))
+}
+
+impl Receipt {
+    fn highest(&self) -> u64 {
+        self.selection
+            .jobs
+            .iter()
+            .map(|job| job.id)
+            .max()
+            .unwrap_or(0)
+    }
+}
+
+/// Marks a removal as one of Jobs whose time is over, and gives the receipt that is there after it.
+/// Such a receipt is named after its highest ID.
+///
+pub fn expired(prepared: &mut Prepared, previous: Option<Receipt>) -> Receipt {
+    let transaction = &mut prepared.transaction;
+    transaction.receipt.expired = true;
+    let highest = transaction.receipt.highest();
+    transaction.receipt.operation = format!("job-{highest}");
+    match previous {
+        Some(previous) if previous.highest() > highest => {
+            transaction.covered = true;
+            previous
+        }
+        previous => {
+            transaction.replaces = previous.map(|previous| previous.operation);
+            transaction.receipt.clone()
+        }
+    }
+}
+
+/// The receipt that is kept of the removals of Jobs whose time was over.
+///
+pub fn last_expired(store: &Store) -> io::Result<Option<Receipt>> {
+    Ok(receipts(store)?
+        .into_iter()
+        .filter(|receipt| receipt.expired)
+        .max_by_key(Receipt::highest))
+}
+
+/// What removals of Jobs whose time was over moved aside and nobody has deleted yet. Asked while the
+/// service is locked, since a removal in progress still needs its directory.
+///
+pub fn discarded(store: &Store) -> io::Result<Vec<PathBuf>> {
+    let directory = store.root.join(".removed");
+    if pending(store) || !fs::symlink_metadata(&directory).is_ok_and(|found| found.is_dir()) {
+        return Ok(Vec::new());
+    }
+    fs::read_dir(directory)?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect()
 }
 
 pub fn commit(store: &Store, prepared: Prepared) -> io::Result<Receipt> {
@@ -587,7 +656,24 @@ fn retire_jobs(store: &Store, transaction: &Transaction, trash: &Path) -> io::Re
         sync(&store.root.join("jobs"))?;
         sync(trash)?;
     }
-    result
+    result?;
+    let ids: Vec<u64> = transaction
+        .receipt
+        .selection
+        .jobs
+        .iter()
+        .map(|selected| selected.id)
+        .collect();
+    crate::statelog::service::removed(&ids)?;
+    crate::statelog::service::settle()
+}
+
+/// The state log named the removal already, and a loss of power brought the directory back.
+fn removed_already(id: u64) -> bool {
+    matches!(
+        crate::statelog::service::recorded(id),
+        Some(crate::store::Recorded::Absent)
+    )
 }
 
 fn move_jobs(
@@ -602,11 +688,11 @@ fn move_jobs(
         let retired = trash.join(selected.id.to_string());
         match fs::symlink_metadata(&source) {
             Ok(_) => {
-                let job = store
-                    .load_job(selected.id)
-                    .ok_or_else(|| error("invalid Job record"))?;
-                if job.attempt != selected.attempt || !job.state.terminal() {
-                    return Err(error("removal selection changed"));
+                match store.load_job(selected.id) {
+                    Some(job) if job.attempt == selected.attempt && job.state.terminal() => {}
+                    Some(_) => return Err(error("removal selection changed")),
+                    None if removed_already(selected.id) => {}
+                    None => return Err(error("invalid Job record")),
                 }
                 check_tree(&source)?;
                 let source = std::ffi::CString::new(source.as_os_str().as_encoded_bytes())?;
@@ -618,15 +704,7 @@ fn move_jobs(
             Err(error) => return Err(error),
         }
     }
-    let ids: Vec<u64> = transaction
-        .receipt
-        .selection
-        .jobs
-        .iter()
-        .map(|selected| selected.id)
-        .collect();
-    crate::statelog::service::removed(&ids)?;
-    crate::statelog::service::settle()
+    Ok(())
 }
 
 fn prune_history(store: &Store, ids: &BTreeSet<u64>) -> io::Result<()> {
@@ -747,16 +825,18 @@ fn apply(store: &Store, fresh: bool) -> io::Result<bool> {
     if let Some(graph) = &transaction.graph {
         graph.save(store)?;
     }
-    prune_history(
-        store,
-        &transaction
-            .receipt
-            .selection
-            .jobs
-            .iter()
-            .map(|job| job.id)
-            .collect(),
-    )?;
+    if !transaction.receipt.expired {
+        prune_history(
+            store,
+            &transaction
+                .receipt
+                .selection
+                .jobs
+                .iter()
+                .map(|job| job.id)
+                .collect(),
+        )?;
+    }
     let mut changed = BTreeSet::new();
     for template in &transaction.templates {
         let directory = store.root.join("templates").join(&template.hash);
@@ -789,19 +869,30 @@ fn apply(store: &Store, fresh: bool) -> io::Result<bool> {
             return Err(error("unexpected entry in removal data"));
         }
     }
-    fs::remove_dir_all(&trash)?;
-    sync(&store.root.join(".removed"))?;
-    let receipt_path = store
-        .root
-        .join("removals")
-        .join(format!("{}.json", transaction.receipt.operation));
-    if receipt_path.exists() {
+    let receipt = &transaction.receipt;
+    if !receipt.expired {
+        fs::remove_dir_all(&trash)?;
+        sync(&store.root.join(".removed"))?;
+    }
+    let receipt_of = |operation: &str| {
+        store
+            .root
+            .join("removals")
+            .join(format!("{operation}.json"))
+    };
+    let receipt_path = receipt_of(&receipt.operation);
+    if transaction.covered {
+        // The receipt that is there says more.
+    } else if receipt_path.exists() {
         let old: Receipt = serde_json::from_slice(&fs::read(&receipt_path)?)?;
-        if old != transaction.receipt {
+        if old != *receipt {
             return Err(error("removal receipt differs from journal"));
         }
     } else {
-        write_json(&receipt_path, &transaction.receipt)?;
+        write_json(&receipt_path, receipt)?;
+    }
+    if let Some(needless) = &transaction.replaces {
+        remove_file(&receipt_of(needless))?;
     }
     fs::remove_file(path)?;
     sync(&store.root.join("removals"))?;

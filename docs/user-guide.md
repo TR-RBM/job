@@ -159,7 +159,12 @@ job history 42 --attempt 1
 job history 42 --json
 ```
 
-`history` shows the processes of a Job as a tree: each process below the one that started it, also when that one has ended since. On a host where the administrator ran `job-proctrace` for the service, the service records every new process, every change of program and every end while the Job runs; see [administration](administration.md#which-process-started-which-optional).
+`history` shows the processes of a Job as a tree: each process below the one that started it, also when that one has ended since. The service records this only when you ask for it, on a host where the administrator ran `job-proctrace` for it; see [administration](administration.md#which-process-started-which-optional):
+
+- `job run --history -- make` (also `job submit` and `job create`) records from the start, so that you can look at it after the Job has ended.
+- `job history ID` of a running Job that has no record yet begins one. It shows the processes that live now, each below its parent, and from then on the service records every new process, every change of program and every end. What ended before is not in it, and `start not recorded` stands behind the first processes.
+
+A Job that has ended without a record has none, and a retry gets one of its own only with `--history`.
 
 ```
 1 sh, then sleep   pid 4127872   +0.000 s   ran 3.010 s, exit status 0   started by the supervisor

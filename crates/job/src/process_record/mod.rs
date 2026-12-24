@@ -3,6 +3,7 @@ use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use job_proctrace::{Report, Reports, Step};
@@ -22,7 +23,46 @@ const ATTACHED_EVERY: Duration = Duration::from_secs(5);
 pub const LIMIT_BYTES: u64 = 64 << 20;
 const STATE: &str = "process-record.json";
 
+/// How long a request waits for the record it asked for. The recorder looks every `WAIT_MS`.
+const BEGIN_WAIT: Duration = Duration::from_secs(2);
+
 type Attempt = (u64, u64);
+
+/// The attempts whose record a request asked for and that the recorder has not begun yet.
+struct Asked {
+    reports: bool,
+    attempts: BTreeSet<Attempt>,
+}
+
+static ASKED: Mutex<Asked> = Mutex::new(Asked {
+    reports: false,
+    attempts: BTreeSet::new(),
+});
+static BEGUN: Condvar = Condvar::new();
+
+fn asked() -> MutexGuard<'static, Asked> {
+    ASKED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Has the recorder begin the record of a running attempt that has none, and waits for it.
+fn begin(store: &Store, id: u64, attempt: u64) {
+    let runs = store
+        .read_job(id)
+        .is_some_and(|job| job.attempt == attempt && job.state.active());
+    if !runs || store.job_dir(id).join(entries::FILE).exists() {
+        return;
+    }
+    let mut waiting = asked();
+    if !waiting.reports {
+        return;
+    }
+    waiting.attempts.insert((id, attempt));
+    let _ = BEGUN.wait_timeout_while(waiting, BEGIN_WAIT, |asked| {
+        asked.reports && asked.attempts.contains(&(id, attempt))
+    });
+}
 
 struct Recorder {
     store: Store,
@@ -35,6 +75,7 @@ struct Recorder {
     cgroups: HashMap<u64, Attempt>,
     running: BTreeMap<Attempt, Option<u32>>,
     records: BTreeMap<Attempt, Record>,
+    chosen: BTreeMap<Attempt, bool>,
     touched: BTreeSet<Attempt>,
     outside: HashMap<(u32, u64), Report>,
 }
@@ -54,6 +95,20 @@ fn below(directory: &Path, found: &mut Vec<u64>) {
         {
             found.push(metadata.ino());
             below(&entry.path(), found);
+        }
+    }
+}
+
+fn members(directory: &Path, found: &mut Vec<entries::Living>) {
+    let pids = fs::read_to_string(directory.join("cgroup.procs")).unwrap_or_default();
+    found.extend(
+        pids.lines()
+            .filter_map(|pid| pid.parse().ok())
+            .filter_map(entries::Living::of),
+    );
+    for entry in fs::read_dir(directory).into_iter().flatten().flatten() {
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            members(&entry.path(), found);
         }
     }
 }
@@ -101,11 +156,12 @@ pub fn answer(store: &Store, id: u64, attempt: Option<u64>) -> crate::model::Res
         return failed("no such Job".to_owned());
     };
     let attempt = attempt.unwrap_or(current);
-    let Some(text) = place(store, id, attempt, Some(current))
+    begin(store, id, attempt);
+    let Some(text) = place(store, id, attempt, self::current(store, id))
         .and_then(|directory| text(&directory.join(entries::FILE)).ok())
     else {
         return failed(format!(
-            "attempt {attempt} of job {id} has no record of its processes; the service records them while job-proctrace reports the processes of its cgroup tree"
+            "attempt {attempt} of job {id} has no record of its processes; it is kept from the start with --history, and otherwise from the first job history while the Job runs, where job-proctrace reports the processes of the service"
         ));
     };
     crate::model::Response::History {
@@ -140,7 +196,8 @@ pub fn piece(
 ) -> Result<Piece, Absent> {
     let current = current(store, id).ok_or(Absent::Job)?;
     let attempt = attempt.unwrap_or(current);
-    let path = place(store, id, attempt, Some(current))
+    begin(store, id, attempt);
+    let path = place(store, id, attempt, self::current(store, id))
         .ok_or(Absent::Record)?
         .join(entries::FILE);
     let mut file = regular(&path, false).map_err(|_| Absent::Record)?;
@@ -196,13 +253,17 @@ impl Recorder {
             })
             .collect();
         for subject in &running {
+            let attempt = (subject.id, subject.attempt);
+            let store = &self.store;
+            self.chosen.entry(attempt).or_insert_with(|| {
+                subject.history || store.job_dir(subject.id).join(entries::FILE).exists()
+            });
             let Some(cgroup) = &subject.cgroup else {
                 continue;
             };
             let Ok(metadata) = fs::metadata(cgroup) else {
                 continue;
             };
-            let attempt = (subject.id, subject.attempt);
             self.cgroups.insert(metadata.ino(), attempt);
             if deep {
                 let mut inner = Vec::new();
@@ -212,6 +273,39 @@ impl Recorder {
                 }
             }
         }
+    }
+
+    fn recorded(&self, attempt: Attempt) -> bool {
+        self.chosen.get(&attempt).copied().unwrap_or(false)
+    }
+
+    /// Begins the records that were asked for, with the processes that live now.
+    ///
+    fn begin(&mut self, shared: &Shared) {
+        let attempts = asked().attempts.clone();
+        if attempts.is_empty() {
+            return;
+        }
+        let subjects = client_service::seen(shared, |seen| seen.running());
+        self.learn(shared, true);
+        for subject in subjects {
+            let attempt = (subject.id, subject.attempt);
+            if !attempts.contains(&attempt) || self.recorded(attempt) {
+                continue;
+            }
+            self.chosen.insert(attempt, true);
+            let at_ns = clock_ns(libc::CLOCK_BOOTTIME);
+            let mut living = Vec::new();
+            if let Some(cgroup) = &subject.cgroup {
+                members(cgroup, &mut living);
+            }
+            self.record(attempt).found(at_ns, &living);
+        }
+        self.write(shared);
+        asked()
+            .attempts
+            .retain(|attempt| !attempts.contains(attempt));
+        BEGUN.notify_all();
     }
 
     fn record(&mut self, attempt: Attempt) -> &mut Record {
@@ -241,6 +335,9 @@ impl Recorder {
             let Some(&attempt) = self.cgroups.get(&report.cgroup) else {
                 continue;
             };
+            if !self.recorded(attempt) {
+                continue;
+            }
             let supervisor = self.running.get(&attempt).copied().flatten();
             self.touched.insert(attempt);
             self.record(attempt)
@@ -280,7 +377,12 @@ impl Recorder {
             } else {
                 self.last_ns
             };
-            let running: Vec<Attempt> = self.running.keys().copied().collect();
+            let running: Vec<Attempt> = self
+                .running
+                .keys()
+                .copied()
+                .filter(|attempt| self.recorded(*attempt))
+                .collect();
             for attempt in running {
                 self.record(attempt);
             }
@@ -318,6 +420,7 @@ impl Recorder {
                 self.records.remove(&(id, attempt));
                 continue;
             };
+            let store = &self.store;
             let Some(record) = self.records.get_mut(&(id, attempt)) else {
                 continue;
             };
@@ -326,6 +429,13 @@ impl Recorder {
             let written = (|| -> io::Result<bool> {
                 let mut file = regular(&directory.join(entries::FILE), true)?;
                 let size = file.metadata()?.len();
+                if size == 0
+                    && place(store, id, attempt, current(store, id)).as_ref() != Some(&directory)
+                {
+                    // A retry moved the files of this attempt after the directory was looked up.
+                    fs::remove_file(directory.join(entries::FILE))?;
+                    return Err(io::ErrorKind::NotFound.into());
+                }
                 let head = if size == 0 {
                     entries::head(boot, unix_ms_at_boot, id, attempt)
                 } else {
@@ -354,6 +464,8 @@ impl Recorder {
             running.contains_key(attempt) || touched.contains(attempt) || record.pending()
         });
         let records = &self.records;
+        self.chosen
+            .retain(|attempt, _| running.contains_key(attempt) || records.contains_key(attempt));
         self.cgroups
             .retain(|_, attempt| running.contains_key(attempt) || records.contains_key(attempt));
         let supervisors: BTreeSet<u32> = running.values().flatten().copied().collect();
@@ -385,6 +497,7 @@ fn read(shared: &Shared, mut reports: Reports, store: Store) {
         cgroups: HashMap::new(),
         running: BTreeMap::new(),
         records: BTreeMap::new(),
+        chosen: BTreeMap::new(),
         touched: BTreeSet::new(),
         outside: HashMap::new(),
     };
@@ -404,6 +517,7 @@ fn read(shared: &Shared, mut reports: Reports, store: Store) {
         };
         recorder.gaps(lost);
         recorder.write(shared);
+        recorder.begin(shared);
         if checked.elapsed() >= ATTACHED_EVERY {
             if !reports.attached() {
                 return;
@@ -414,12 +528,26 @@ fn read(shared: &Shared, mut reports: Reports, store: Store) {
     }
 }
 
+/// Nobody waits for a record once no reports come, also when the recorder panicked.
+struct Reporting;
+
+impl Drop for Reporting {
+    fn drop(&mut self) {
+        let mut asked = asked();
+        asked.reports = false;
+        asked.attempts.clear();
+        BEGUN.notify_all();
+    }
+}
+
 pub fn run(shared: &Shared) {
     loop {
         let (store, tree) = client_service::seen(shared, |seen| {
             (seen.store.clone(), seen.tree.map(|tree| tree.root.clone()))
         });
         if let Some(reports) = tree.and_then(|tree| Reports::open(&tree).ok()) {
+            asked().reports = true;
+            let _reporting = Reporting;
             read(shared, reports, store);
         }
         std::thread::sleep(ATTACHED_EVERY);

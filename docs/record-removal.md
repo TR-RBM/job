@@ -8,7 +8,7 @@ job queue remove builds --recursive
 job group remove projects --recursive --dry-run --json
 ```
 
-`job remove` deletes the records of Jobs that have ended, and only on its own command. It stops nothing: a process keeps running when its record is chosen for removal, and a held or queued Job has to be cancelled first, with `job cancel` or `job queue cancel --recursive PATH` ([cancellation](cancellation.md)). What a cancellation recorded stays after the Jobs are removed: the Jobs and attempts, their states, the caller, the time and errors, without command, environment or output.
+`job remove` deletes the records of Jobs that have ended. The service also removes ended Jobs by itself after some time, see [how long ended Jobs are kept](operations.md#how-long-ended-jobs-are-kept). It stops nothing: a process keeps running when its record is chosen for removal, and a held or queued Job has to be cancelled first, with `job cancel` or `job queue cancel --recursive PATH` ([cancellation](cancellation.md)). What a cancellation recorded stays after the Jobs are removed: the Jobs and attempts, their states, the caller, the time and errors, without command, environment or output.
 
 ## What is removed
 
@@ -27,7 +27,7 @@ The service deletes the whole directory of each removed Job, with its archived a
 What stays:
 
 - Files the Job wrote in its working directory: removal does not touch them.
-- A receipt in `removals/job-ID.json` or `removals/object-ID.json`: the Unix user ID of the caller, the time, the removed IDs, attempts, outcomes and paths, without command, environment or output. The receipts also keep removed IDs from being used again.
+- A receipt in `removals/job-ID.json` or `removals/object-ID.json`: the Unix user ID of the caller, the time, the removed IDs, attempts, outcomes and paths, without command, environment or output. The receipts also keep removed IDs from being used again. Of the Jobs the service removed by itself only one receipt is kept, the one with the highest ID, and it is named after that.
 - The names and settings that removed Queues and Groups had, where other records still refer to them.
 
 Removing a Queue or Group also ends the network helpers it kept, after checking that each process is still the one it started.

@@ -9,6 +9,31 @@ pub const VERSION: u64 = 1;
 const SIGNAL: u32 = 0x7f;
 const CORE: u32 = 0x80;
 
+/// `/proc` gives the start of a process in hundredths of a second, the kernel's reports in ns.
+const TICK_NS: u64 = 10_000_000;
+
+/// A process that lives when its record begins.
+///
+pub struct Living {
+    pub pid: u32,
+    pub parent: u32,
+    pub start_ticks: u64,
+    pub name: String,
+}
+
+impl Living {
+    pub fn of(pid: i32) -> Option<Living> {
+        let stat = crate::procs::stat_of(pid)?;
+        let name = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+        Some(Living {
+            pid: u32::try_from(stat.pid).ok()?,
+            parent: u32::try_from(stat.parent).unwrap_or(0),
+            start_ticks: stat.start_ticks,
+            name: name.trim_end_matches('\n').to_owned(),
+        })
+    }
+}
+
 #[derive(Default)]
 pub struct Record {
     entries: u64,
@@ -16,6 +41,8 @@ pub struct Record {
     live: BTreeMap<(u32, u64), u64>,
     lines: String,
     full: bool,
+    /// When the record began with processes that lived already, and how many these were.
+    found: (u64, u64),
 }
 
 pub fn head(boot: &str, unix_ms_at_boot: u64, job: u64, attempt: u64) -> String {
@@ -149,13 +176,74 @@ impl Record {
         process
     }
 
+    /// The number of a living process. One that was found through `/proc` has a rounded start until the
+    /// first report about it.
+    fn known(&mut self, pid: u32, start_ns: u64) -> Option<u64> {
+        if let Some(&process) = self.live.get(&(pid, start_ns)) {
+            return Some(process);
+        }
+        let process = self.live.remove(&(pid, start_ns / TICK_NS * TICK_NS))?;
+        self.live.insert((pid, start_ns), process);
+        Some(process)
+    }
+
+    /// Takes the processes that live when the record begins, each parent before its children.
+    ///
+    pub fn found(&mut self, at_ns: u64, living: &[Living]) {
+        let mut waiting: BTreeMap<u32, &Living> = BTreeMap::new();
+        for process in living {
+            waiting.insert(process.pid, process);
+        }
+        let mut numbers: BTreeMap<u32, u64> = BTreeMap::new();
+        while !waiting.is_empty() {
+            let mut ready: Vec<&Living> = waiting
+                .values()
+                .copied()
+                .filter(|process| !waiting.contains_key(&process.parent))
+                .collect();
+            if ready.is_empty() {
+                // The parents were read at different times and name each other.
+                ready = waiting.values().copied().collect();
+            }
+            ready.sort_by_key(|process| (process.start_ticks, process.pid));
+            for process in ready {
+                waiting.remove(&process.pid);
+                let by = numbers.get(&process.parent).copied();
+                numbers.insert(process.pid, self.seen(at_ns, process, by));
+            }
+        }
+        self.found = (at_ns, self.processes);
+    }
+
+    fn seen(&mut self, at_ns: u64, process: &Living, by: Option<u64>) -> u64 {
+        let start_ns = process.start_ticks * TICK_NS;
+        self.processes += 1;
+        let number = self.processes;
+        self.live.insert((process.pid, start_ns), number);
+        let mut entry = json!({
+            "kind": "seen",
+            "process": number,
+            "pid": process.pid,
+            "start_ns": start_ns,
+        });
+        if let Some(by) = by {
+            entry["by"] = json!(by);
+        }
+        self.entry(at_ns, entry);
+        self.entry(
+            at_ns,
+            json!({"kind": "runs", "process": number, "name": process.name}),
+        );
+        number
+    }
+
     fn process(
         &mut self,
         report: &Report,
         outside: Option<&Report>,
         supervisor: Option<u32>,
     ) -> u64 {
-        if let Some(&process) = self.live.get(&(report.pid, report.start_ns)) {
+        if let Some(process) = self.known(report.pid, report.start_ns) {
             return process;
         }
         match outside.map(|start| (start.at_ns, start.step)) {
@@ -176,7 +264,10 @@ impl Record {
                 by_pid,
                 by_start_ns,
             } => {
-                let by = self.live.get(&(by_pid, by_start_ns)).copied();
+                if self.known(report.pid, report.start_ns).is_some() {
+                    return;
+                }
+                let by = self.known(by_pid, by_start_ns);
                 self.begin(
                     report.at_ns,
                     report.pid,
@@ -187,6 +278,11 @@ impl Record {
             }
             Step::Runs => {
                 let process = self.process(report, outside, supervisor);
+                let (found_ns, found) = self.found;
+                if process <= found && report.at_ns < found_ns {
+                    // What the process ran by then is what it was found with.
+                    return;
+                }
                 self.entry(
                     report.at_ns,
                     json!({"kind": "runs", "process": process, "name": name(report)}),
@@ -322,6 +418,42 @@ mod tests {
         assert_eq!(found[3]["exit"], 3);
         assert_eq!(found[4]["by"], Value::Null);
         assert_eq!(found[4]["by_pid"], 10);
+    }
+
+    #[test]
+    fn a_record_that_begins_later_knows_the_living_processes_and_goes_on_with_them() {
+        let living = |pid, parent, start_ticks| Living {
+            pid,
+            parent,
+            start_ticks,
+            name: "sh".to_owned(),
+        };
+        let mut record = Record::default();
+        record.found(50 * TICK_NS, &[living(9, 10, 1), living(10, 5, 1)]);
+        record.take(
+            &report(49 * TICK_NS, 9, TICK_NS + 3, Step::Runs),
+            None,
+            None,
+        );
+        let child = Step::Started {
+            by_pid: 10,
+            by_start_ns: TICK_NS + 7,
+        };
+        record.take(&report(1, 9, TICK_NS + 3, child), None, None);
+        record.take(&report(2, 12, 60 * TICK_NS, child), None, None);
+        let ended = Step::Ended { status: 0 };
+        record.take(&report(3, 9, TICK_NS + 3, ended), None, None);
+        let found = lines(&mut record);
+        let kinds: Vec<_> = found.iter().map(|entry| entry["kind"].as_str()).collect();
+        let expected = ["seen", "runs", "seen", "runs", "started", "ended"].map(Some);
+        assert_eq!(kinds, expected);
+        assert_eq!(found[0]["by"], Value::Null);
+        assert_eq!(found[2]["by"], 1);
+        assert_eq!(
+            (&found[4]["process"], &found[4]["by"]),
+            (&json!(3), &json!(1))
+        );
+        assert_eq!(found[5]["process"], 2);
     }
 
     #[test]

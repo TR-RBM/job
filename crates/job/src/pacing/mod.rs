@@ -514,6 +514,10 @@ impl Restarts {
             .map(|(_, _, at)| *at)
     }
 
+    pub fn ids(&self) -> impl Iterator<Item = u64> {
+        self.waiting.iter().map(|(id, _, _)| *id)
+    }
+
     pub fn waiting(&self) -> bool {
         !self.waiting.is_empty()
     }

@@ -90,6 +90,38 @@ fn parsed(entry: &Replayed, wanted: &[Kind]) -> Option<Value> {
     serde_json::from_slice(&entry.body).ok()
 }
 
+/// The Jobs whose removal is in these entries.
+pub(super) fn removals(entries: &[Replayed]) -> std::collections::BTreeSet<u64> {
+    entries
+        .iter()
+        .filter_map(|entry| parsed(entry, &[Kind::Removed])?["id"].as_u64())
+        .collect()
+}
+
+/// When the service learned of the ends that were long past by then.
+fn learned(snapshot: &Snapshot, entries: &[Replayed]) -> BTreeMap<u64, u64> {
+    let mut found: BTreeMap<u64, u64> = snapshot.value()["learned"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(id, at)| Some((id.parse().ok()?, at.as_u64()?)))
+        .collect();
+    for entry in entries {
+        let Some(body) = parsed(entry, &[Kind::Ended, Kind::Removed]) else {
+            continue;
+        };
+        let Some(id) = body["id"].as_u64() else {
+            continue;
+        };
+        if let Some(at) = body["learned"].as_u64() {
+            found.insert(id, at);
+        } else if entry.kind == Kind::Removed {
+            found.remove(&id);
+        }
+    }
+    found
+}
+
 pub(super) fn reservations(snapshot: &Snapshot, entries: &[Replayed]) -> Reservations {
     let mut found = Reservations::new();
     for held in snapshot.value()["idempotency"]
@@ -155,6 +187,11 @@ struct Held {
     ends: Vec<(Meta, Vec<u8>)>,
     /// When the archive is tried again after it refused the ended Jobs.
     archive_again: Option<Instant>,
+    /// The Jobs whose removal is in the state log and whose records are still in the archive, with the
+    /// stored environments they let go.
+    gone: Vec<(u64, Vec<String>)>,
+    /// When the service learned of an end that was long past by then.
+    learned: BTreeMap<u64, u64>,
     live: Live,
     next_id: u64,
     stage: Stage,
@@ -275,6 +312,17 @@ fn held() -> MutexGuard<'static, Option<Held>> {
 
 fn refused(what: impl Debug) -> io::Error {
     io::Error::other(format!("the state log refused: {what:?}"))
+}
+
+fn refused_or_full(refusal: super::log::Refusal) -> io::Error {
+    if refusal.full() {
+        io::Error::new(
+            io::ErrorKind::StorageFull,
+            format!("the state log refused: {refusal:?}"),
+        )
+    } else {
+        refused(refusal)
+    }
 }
 
 fn place(root: &Path, name: &str) -> io::Result<Arc<Directory>> {
@@ -580,6 +628,7 @@ pub fn attach(root: &Path, mark: &Value, files: bool) -> io::Result<Stop> {
         && pending.untouched().map_err(refused)?;
     let mut snapshot = Snapshot::of(&opened);
     let reservations = reservations(&snapshot, &opened.entries);
+    let learned = learned(&snapshot, &opened.entries);
     let stop = stopped(&snapshot, &opened.entries, Some(mark));
     let counts = counted(&snapshot, &opened.entries);
     let (live, next_id) = replayed(&mut snapshot, &opened.entries);
@@ -593,6 +642,8 @@ pub fn attach(root: &Path, mark: &Value, files: bool) -> io::Result<Stop> {
         trim,
         ends: Vec::new(),
         archive_again: None,
+        gone: Vec::new(),
+        learned,
         live,
         next_id,
         stage: Stage::Loading,
@@ -609,6 +660,9 @@ pub fn attach(root: &Path, mark: &Value, files: bool) -> io::Result<Stop> {
         }
         held.snapshotted(None)?;
     } else {
+        if matches!(held.stage, Stage::Ready) {
+            held.removed_before(&opened.entries)?;
+        }
         held.recounted(counts)?;
     }
     if clean {
@@ -732,9 +786,16 @@ impl Held {
     }
 
     /// A snapshot replaces the entries before it, so it is written only when no ended Job waits for the
-    /// archive.
+    /// archive, and no removed one is still in it.
     fn snapshotted(&mut self, stop: Option<Value>) -> io::Result<()> {
         self.ended()?;
+        if !self.gone.is_empty() {
+            self.log
+                .waiter()
+                .wait(self.newest)
+                .map_err(|_| io::Error::other("the state log has stopped"))?;
+            self.entombed()?;
+        }
         self.faded();
         let live: Vec<Value> = self
             .live
@@ -767,12 +828,42 @@ impl Held {
             "next_id": self.next_id,
             "blobs": blobs,
             "idempotency": idempotency,
+            "learned": self.learned,
             "stop": stop,
         }))?;
         self.appended(Kind::Checkpoint, &json!({"stop": !body.is_empty()}))?;
         self.log.snapshot(&body).map_err(refused)?;
         self.since_snapshot = 0;
         Ok(())
+    }
+
+    /// Takes the records of the removed Jobs out of the archive. Their removal has to be durable in the
+    /// state log before, because only it tells which stored environments they let go.
+    ///
+    fn entombed(&mut self) -> io::Result<()> {
+        if self.gone.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<u64> = self.gone.iter().map(|(id, _)| *id).collect();
+        super::reserve::used_for(|| self.log.remove_jobs(&ids).map_err(refused_or_full))?;
+        let keys: Vec<_> = std::mem::take(&mut self.gone)
+            .iter()
+            .flat_map(|(_, keys)| keys)
+            .filter_map(|key| unhex(key))
+            .collect();
+        self.log.blobs().release_all(&keys).map_err(refused)?;
+        Ok(())
+    }
+
+    /// Finishes the removals that are in the entries read at the start. The counts of the stored
+    /// environments are read from the same entries.
+    fn removed_before(&mut self, entries: &[Replayed]) -> io::Result<()> {
+        for id in removals(entries) {
+            if !self.log.attempts(id).map_err(refused)?.is_empty() {
+                self.gone.push((id, Vec::new()));
+            }
+        }
+        self.entombed()
     }
 
     fn references(&mut self) -> io::Result<(Counts, bool)> {
@@ -913,6 +1004,7 @@ impl Held {
             };
             match serde_json::from_value::<Job>(value.clone()) {
                 Ok(job) => {
+                    self.learns(&meta(&job));
                     let record = envelope(&value, &keys);
                     self.ends
                         .push((meta(&job), serde_json::to_vec(&record).unwrap_or_default()));
@@ -923,6 +1015,22 @@ impl Held {
             }
         }
         self.stage = Stage::Ready;
+    }
+
+    /// Remembers when an end that is long past becomes known, so that the Job is kept from then on.
+    ///
+    fn learns(&mut self, meta: &Meta) {
+        let now = crate::shim::now_ms();
+        if now.saturating_sub(meta.finished_ms) >= crate::retention::SPARED_MS {
+            self.learned.insert(meta.id, now);
+        }
+    }
+
+    fn end(&self, meta: &Meta) -> Value {
+        match self.learned.get(&meta.id) {
+            Some(at) => json!({"id": meta.id, "attempt": meta.attempt, "learned": at}),
+            None => json!({"id": meta.id, "attempt": meta.attempt}),
+        }
     }
 
     fn imported(&mut self, root: &Path) -> io::Result<()> {
@@ -1147,7 +1255,7 @@ impl Held {
                 }
                 self.log
                     .rewrite(meta, merged.as_deref().unwrap_or(record))
-                    .map_err(refused)?;
+                    .map_err(refused_or_full)?;
                 rewritten.push(meta);
             } else if let Some(earlier) = fresh
                 .iter_mut()
@@ -1159,30 +1267,17 @@ impl Held {
             }
         }
         for meta in &rewritten {
-            self.appended(
-                Kind::Ended,
-                &json!({"id": meta.id, "attempt": meta.attempt}),
-            )?;
+            let end = self.end(meta);
+            self.appended(Kind::Ended, &end)?;
         }
         if fresh.is_empty() {
             return Ok(());
         }
-        self.log.archive_all(&fresh).map_err(|refusal| {
-            if refusal.full() {
-                io::Error::new(
-                    io::ErrorKind::StorageFull,
-                    format!("the state log refused: {refusal:?}"),
-                )
-            } else {
-                refused(refusal)
-            }
-        })?;
+        self.log.archive_all(&fresh).map_err(refused_or_full)?;
         crate::durability::failpoint("end-after-archive");
         for (meta, _) in &fresh {
-            self.appended(
-                Kind::Ended,
-                &json!({"id": meta.id, "attempt": meta.attempt}),
-            )?;
+            let end = self.end(meta);
+            self.appended(Kind::Ended, &end)?;
         }
         Ok(())
     }
@@ -1235,6 +1330,9 @@ pub fn record(job: &Job, synced: bool) -> io::Result<()> {
     with(job.state.terminal(), |held| {
         if job.state.terminal() {
             let meta = meta(job);
+            if held.live.contains_key(&job.id) {
+                held.learns(&meta);
+            }
             let keys = held
                 .live
                 .remove(&job.id)
@@ -1388,25 +1486,39 @@ pub fn reservation(owner: u32, key: &str) -> Option<Option<Reserved>> {
 
 pub fn removed(ids: &[u64]) -> io::Result<()> {
     with(true, |held| {
-        held.ended()?;
-        let mut released = Vec::with_capacity(ids.len());
+        super::reserve::used_for(|| held.ended())?;
         for id in ids {
-            released.push(held.released(*id)?);
-        }
-        held.log.remove_jobs(ids).map_err(refused)?;
-        for (id, keys) in ids.iter().zip(&released) {
-            held.live.remove(id);
-            held.reservations.retain(|_, reserved| reserved.id != *id);
+            if held.gone.iter().any(|(gone, _)| gone == id) {
+                continue;
+            }
+            let keys = held.released(*id)?;
             held.appended(Kind::Removed, &json!({"id": id, "released": keys}))?;
+            held.live.remove(id);
+            held.learned.remove(id);
+            held.gone.push((*id, keys));
         }
-        let keys: Vec<_> = released
-            .iter()
-            .flatten()
-            .filter_map(|key| unhex(key))
-            .collect();
-        held.log.blobs().release_all(&keys).map_err(refused)?;
+        let removed: std::collections::BTreeSet<u64> = ids.iter().copied().collect();
+        held.reservations
+            .retain(|_, reserved| !removed.contains(&reserved.id));
+        Ok(true)
+    })?;
+    crate::durability::failpoint("removal-after-release");
+    with(true, |held| {
+        held.entombed()?;
         Ok(false)
     })
+}
+
+/// Writes one segment of the archive anew in which removed records take more room than kept ones. False
+/// when there is none.
+///
+pub fn compacted() -> io::Result<bool> {
+    let mut found = false;
+    with(true, |held| {
+        found = held.log.compact().map_err(refused_or_full)?;
+        Ok(false)
+    })?;
+    Ok(found)
 }
 
 fn read<T>(unfinished: Option<u64>, work: impl FnOnce(&mut Held) -> T) -> Option<T> {
@@ -1625,6 +1737,27 @@ pub fn ended() -> Option<Vec<Ended>> {
     })
 }
 
+/// The ended Jobs in the archive with what decides how long they are kept.
+///
+pub fn aging() -> Option<Vec<crate::retention::Aging>> {
+    read(None, |held| {
+        held.log
+            .newest()
+            .into_iter()
+            .filter(|meta| !held.live.contains_key(&meta.id))
+            .map(|meta| crate::retention::Aging {
+                id: meta.id,
+                attempt: u64::from(meta.attempt),
+                ended_ms: held
+                    .learned
+                    .get(&meta.id)
+                    .map_or(meta.finished_ms, |learned| meta.finished_ms.max(*learned)),
+                succeeded: ended_as(meta.state) == Some(State::Succeeded),
+            })
+            .collect()
+    })
+}
+
 /// Whether the state holds a record of the Job, without reading it.
 ///
 pub fn holds(id: u64) -> Option<bool> {
@@ -1706,6 +1839,24 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn a_late_end_is_known_after_a_start_until_its_job_is_removed() {
+        let mut later = opened(Some(r#"{"learned":{"1":10,"2":20}}"#), 0);
+        for (kind, body) in [
+            (Kind::Ended, json!({"id": 3, "attempt": 1, "learned": 30})),
+            (Kind::Ended, json!({"id": 4, "attempt": 1})),
+            (Kind::Removed, json!({"id": 1, "released": []})),
+        ] {
+            later.entries.push(super::super::log::Replayed {
+                lsn: later.entries.len() as u64 + 1,
+                kind,
+                body: serde_json::to_vec(&body).unwrap(),
+            });
+        }
+        let found = learned(&Snapshot::of(&later), &later.entries);
+        assert_eq!(found, BTreeMap::from([(2, 20), (3, 30)]));
     }
 
     #[test]

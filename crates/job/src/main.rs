@@ -80,6 +80,7 @@ mod report;
 mod resource_policy;
 mod resource_update;
 mod resources;
+mod retention;
 mod schedule;
 mod security;
 mod service;
@@ -276,6 +277,11 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
         }
         if flag == "--lasting" {
             options.declared.lasting = true;
+            i += 1;
+            continue;
+        }
+        if flag == "--history" {
+            options.declared.history = true;
             i += 1;
             continue;
         }

@@ -490,6 +490,10 @@ const PLACE: Group = group(
             "--lasting",
             "keep the Job running until its last process ends, not only its command, as a program that forks or a launcher needs",
         ),
+        flag(
+            "--history",
+            "record from the start which process of the Job starts which, for job history",
+        ),
         many(
             "--allow-write",
             "PATH",

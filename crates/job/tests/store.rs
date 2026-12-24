@@ -817,6 +817,25 @@ fn store_a_crash_after_the_jobs_were_moved_away_finishes_the_removal_at_the_next
 }
 
 #[test]
+fn store_a_directory_that_comes_back_after_its_removal_was_logged_does_not_stop_a_start() {
+    let mut bench = Bench::new("removal-comes-back", "");
+    bench.start_with("removal-after-release");
+    for _ in 0..2 {
+        bench.ok(&["run", "--", "true"]);
+    }
+    assert!(!bench.job(&["remove", "1-2"]).status.success());
+    bench.died();
+    let retired = bench.state().join(".removed/job-1");
+    for id in ["1", "2"] {
+        fs::rename(retired.join(id), bench.state().join("jobs").join(id)).unwrap();
+    }
+    bench.start();
+    assert_eq!(job_directories(&bench), Vec::<u64>::new());
+    assert!(!bench.state().join("removals/pending.json").exists());
+    assert_eq!(bench.submit(&["true"]), 3);
+}
+
+#[test]
 fn store_a_crash_before_the_template_directories_were_synced_finishes_the_removal() {
     removal_interrupted("removal-after-templates");
 }
@@ -843,4 +862,183 @@ fn store_an_environment_whose_submission_never_reached_the_log_is_deleted_at_the
     bench.start();
     assert_eq!(stored_environments(&bench), 0);
     assert_eq!(bench.submit(&["true"]), 2);
+}
+
+fn job_directories(bench: &Bench) -> Vec<u64> {
+    let mut ids: Vec<u64> = fs::read_dir(bench.state().join("jobs"))
+        .unwrap()
+        .filter_map(|entry| entry.unwrap().file_name().to_str()?.parse().ok())
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+fn until_left(bench: &Bench, wanted: &[u64]) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while job_directories(bench) != wanted {
+        assert!(
+            Instant::now() < deadline,
+            "{:?}: {}",
+            job_directories(bench),
+            bench.errors()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn keeping(bench: &Bench, retention: &str) {
+    fs::write(
+        bench.base.join("config.toml"),
+        format!(
+            "schema_version = 1\nprofile = 'ordinary'\n[service]\nlevel = 'user'\n[retention]\n{retention}"
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn store_retention_removes_what_is_over_and_keeps_what_is_needed() {
+    let mut bench = Bench::new("retention", "");
+    bench.start();
+    let gone: Vec<u64> = (0..40).map(|_| bench.ran(&["true"])).collect();
+    let failed = bench.ran(&["false"]);
+    let named = bench.ran(&["true"]);
+    let waiting = submitted(&bench.ok(&["create", "--after", &named.to_string(), "--", "true"]));
+    assert_eq!(job_directories(&bench).len(), 43);
+    bench.terminate();
+    let samples = fs::read(bench.state().join("history.jsonl")).unwrap_or_default();
+
+    keeping(&bench, "succeeded = '0s'\n");
+    bench.start();
+    until_left(&bench, &[failed, named, waiting]);
+    assert!(
+        !bench
+            .job(&["status", &gone[0].to_string()])
+            .status
+            .success()
+    );
+    assert_eq!(bench.state_of(failed), "failed");
+    assert_eq!(
+        fs::read(bench.state().join("history.jsonl")).unwrap_or_default(),
+        samples
+    );
+    let last = bench.ran(&["true"]);
+    assert_eq!(last, waiting + 1);
+    bench.ok(&["release", &waiting.to_string()]);
+    bench.until(waiting, &["succeeded"]);
+
+    bench.terminate();
+    bench.start();
+    until_left(&bench, &[failed]);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while bench.counted_by_service() != BTreeMap::from([("failed".to_owned(), 1)]) {
+        assert!(
+            Instant::now() < deadline,
+            "{:?}",
+            bench.counted_by_service()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    bench.terminate();
+    let receipts: Vec<_> = fs::read_dir(bench.state().join("removals"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(receipts, [format!("job-{last}.json")]);
+    assert_eq!(
+        bench.counted_on_disk(),
+        BTreeMap::from([("failed".to_owned(), 1)])
+    );
+}
+
+#[test]
+fn store_retention_goes_on_after_a_crash_in_the_middle() {
+    for failpoint in [
+        "removal-after-release",
+        "removal-after-move",
+        "removal-after-templates",
+    ] {
+        let mut bench = Bench::new(&format!("retention-{failpoint}"), "");
+        bench.start();
+        for _ in 0..3 {
+            bench.ran(&["true"]);
+        }
+        let failed = bench.ran(&["false"]);
+        bench.terminate();
+        keeping(&bench, "succeeded = '0s'\n");
+        bench.spawn(failpoint);
+        bench.died();
+        bench.start();
+        until_left(&bench, &[failed]);
+        assert_eq!(bench.ran(&["true"]), failed + 1);
+        bench.terminate();
+    }
+}
+
+#[test]
+fn store_retention_lets_a_job_run_again_whose_dependency_is_gone() {
+    let mut bench = Bench::new("retention-dependency", "");
+    bench.start();
+    let first = bench.ran(&["true"]);
+    let after = submitted(&bench.ok(&["submit", "--after", &first.to_string(), "--", "false"]));
+    bench.until(after, &["failed"]);
+    bench.terminate();
+    keeping(&bench, "succeeded = '0s'\n");
+    bench.start();
+    until_left(&bench, &[after]);
+    bench.ok(&["retry", &after.to_string()]);
+    bench.until(after, &["failed"]);
+    let status: Value =
+        serde_json::from_slice(&bench.job(&["status", &after.to_string(), "--json"]).stdout)
+            .unwrap();
+    assert_eq!(status["attempt"], 2, "{status}");
+    bench.terminate();
+}
+
+fn holds_in(directory: &Path, text: &str) -> bool {
+    fs::read_dir(directory).unwrap().flatten().any(|entry| {
+        fs::read(entry.path()).is_ok_and(|bytes| {
+            bytes
+                .windows(text.len())
+                .any(|part| part == text.as_bytes())
+        })
+    })
+}
+
+#[test]
+fn store_retention_leaves_no_record_and_no_number_that_is_given_again() {
+    let mut bench = Bench::new("retention-traces", "");
+    bench.start();
+    let secret = "argument-nobody-should-find";
+    let failed = bench.ran(&["sh", "-c", "exit 1", secret]);
+    for _ in 0..3 {
+        bench.ran(&["true"]);
+    }
+    let highest = bench.ran(&["true"]);
+    bench.terminate();
+    assert!(holds_in(&bench.state().join("archive"), secret));
+    keeping(&bench, "succeeded = '0s'\n");
+    bench.start();
+    until_left(&bench, &[failed]);
+    bench.terminate();
+    keeping(&bench, "succeeded = '0s'\nothers = '0s'\n");
+    bench.start();
+    until_left(&bench, &[]);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while holds_in(&bench.state().join("archive"), secret) {
+        assert!(Instant::now() < deadline, "{}", bench.errors());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    bench.terminate();
+    let receipts: Vec<_> = fs::read_dir(bench.state().join("removals"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(receipts, [format!("job-{highest}.json")]);
+    assert_eq!(
+        fs::read_dir(bench.state().join(".removed"))
+            .unwrap()
+            .count(),
+        0
+    );
 }

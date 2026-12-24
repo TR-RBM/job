@@ -2,7 +2,7 @@ use std::io;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub const NAMES: [&str; 42] = [
+pub const NAMES: [&str; 43] = [
     "launch-confirm-delay",
     "audit-partial-write",
     "audit-before-end",
@@ -37,6 +37,7 @@ pub const NAMES: [&str; 42] = [
     "recovery-hold",
     "state-hold",
     "request-crash",
+    "removal-after-release",
     "removal-after-move",
     "removal-after-templates",
     "state-records",

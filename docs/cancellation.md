@@ -8,7 +8,7 @@ job group cancel --recursive production --json
 job wait 42
 ```
 
-Cancelling stops work and keeps its records; `job remove` deletes records, and only on its own command. To cancel everything in a Queue or a Group, name it with `--recursive`, also for a single Queue; the service then takes every Queue and Group below the path. It cancels each Job there that has not ended: held, queued, starting, running, suspended or stopping. The `default` Queue and the root Group can be cancelled this way too.
+Cancelling stops work and keeps its records; `job remove` deletes records, and so does the service some time after the end ([how long ended Jobs are kept](operations.md#how-long-ended-jobs-are-kept)). To cancel everything in a Queue or a Group, name it with `--recursive`, also for a single Queue; the service then takes every Queue and Group below the path. It cancels each Job there that has not ended: held, queued, starting, running, suspended or stopping. The `default` Queue and the root Group can be cancelled this way too.
 
 ## What happens, step by step
 

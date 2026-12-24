@@ -316,6 +316,7 @@ complete -c job -n '__job_in run submit create edit' -l fetch -r -F -d 'copy PAT
 complete -c job -n '__job_in run submit create edit' -l confine -d 'let the Job write only in its own tree'
 complete -c job -n '__job_in run submit create edit' -l preemptible -d 'let a waiting Job of the same Queue with a higher priority stop it; it is then retried'
 complete -c job -n '__job_in run submit create edit' -l lasting -d 'keep the Job running until its last process ends, not only its command, as a program that forks or a launcher needs'
+complete -c job -n '__job_in run submit create edit' -l history -d 'record from the start which process of the Job starts which, for job history'
 complete -c job -n '__job_in run submit create edit' -l allow-write -r -F -d 'also allow writing under PATH; implies --confine'
 complete -c job -n '__job_in run submit create edit' -l cpu-request -x -d 'N: CPUs counted at admission'
 complete -c job -n '__job_in run submit create edit' -l memory-request -x -d 'SIZE: memory counted at admission, for example 4G'

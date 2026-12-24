@@ -89,6 +89,7 @@ impl Reserve {
             counted: None,
             failed: None,
         };
+        reserve.replaced();
         reserve.count();
         if reserve.free().is_some_and(|free| free < piece) {
             reserve.given(1);
@@ -129,6 +130,22 @@ impl Reserve {
             return std::fs::set_permissions(&path, Permissions::from_mode(0o700));
         }
         DirBuilder::new().mode(0o700).create(&path)
+    }
+
+    /// A state that was copied or restored can bring the pieces in a plain directory. They are given up
+    /// here, when there is room to take them again in a subvolume.
+    fn replaced(&self) {
+        let path = self.root.join(NAME);
+        let plain = std::fs::symlink_metadata(&path)
+            .is_ok_and(|found| found.is_dir() && found.ino() != SUBVOLUME);
+        let btrfs = File::open(&self.root)
+            .and_then(|root| job_sys::fs::is_btrfs(root.as_raw_fd()))
+            .unwrap_or(false);
+        if plain && btrfs && self.free().is_some_and(|free| free >= 2 * self.size()) {
+            for piece in 0..PIECES {
+                let _ = std::fs::remove_file(place(&self.root, piece));
+            }
+        }
     }
 
     /// Looks which pieces are there and removes what is not whole.
@@ -226,13 +243,16 @@ impl Reserve {
 
     fn filled(&mut self) -> io::Result<()> {
         self.directory()?;
-        for piece in (0..PIECES).filter(|piece| self.kept & (1 << piece) == 0) {
+        for piece in 0..PIECES {
+            if self.kept & (1 << piece) != 0 {
+                continue;
+            }
             if let Err(error) = self.taken(piece) {
                 let _ = std::fs::remove_file(place(&self.root, piece));
                 return Err(error);
             }
+            self.kept |= 1 << piece;
         }
-        self.kept = WHOLE;
         Ok(())
     }
 

@@ -40,7 +40,7 @@ a Job is in one of ten states: held, queued, starting, running, suspended, stopp
 succeeded, failed, cancelled and lost do not change; job retry starts a new attempt under the same number
 every admitted client of a service has the same control over every Job of that service
 the service starts nothing on its own; every Job comes from a request
-removal deletes records only on job remove; cancelling keeps them
+job remove deletes records, and the service deletes those of ended Jobs after a time ([retention]); cancelling keeps them
 run, submit and create send a key of their own when none is given, and ask again with it after an answer was lost, for up to 15 seconds and until three were lost
 the report of a Job lives in the service's memory and is gone after a restart
 ```

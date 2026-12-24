@@ -67,6 +67,7 @@ execute a command and wait for it.
 | `--confine` | let the Job write only in its own tree |
 | `--preemptible` | let a waiting Job of the same Queue with a higher priority stop it; it is then retried |
 | `--lasting` | keep the Job running until its last process ends, not only its command, as a program that forks or a launcher needs |
+| `--history` | record from the start which process of the Job starts which, for job history |
 | `--allow-write PATH` | also allow writing under PATH; implies --confine |
 | `--cpu-request N` | CPUs counted at admission |
 | `--memory-request SIZE` | memory counted at admission |
@@ -156,6 +157,7 @@ submit a command and print the Job ID.
 | `--confine` | let the Job write only in its own tree |
 | `--preemptible` | let a waiting Job of the same Queue with a higher priority stop it; it is then retried |
 | `--lasting` | keep the Job running until its last process ends, not only its command, as a program that forks or a launcher needs |
+| `--history` | record from the start which process of the Job starts which, for job history |
 | `--allow-write PATH` | also allow writing under PATH; implies --confine |
 | `--cpu-request N` | CPUs counted at admission |
 | `--memory-request SIZE` | memory counted at admission |
@@ -242,6 +244,7 @@ create held work without starting it.
 | `--confine` | let the Job write only in its own tree |
 | `--preemptible` | let a waiting Job of the same Queue with a higher priority stop it; it is then retried |
 | `--lasting` | keep the Job running until its last process ends, not only its command, as a program that forks or a launcher needs |
+| `--history` | record from the start which process of the Job starts which, for job history |
 | `--allow-write PATH` | also allow writing under PATH; implies --confine |
 | `--cpu-request N` | CPUs counted at admission |
 | `--memory-request SIZE` | memory counted at admission |
@@ -328,6 +331,7 @@ replace the command and environment of held or queued work.
 | `--confine` | let the Job write only in its own tree |
 | `--preemptible` | let a waiting Job of the same Queue with a higher priority stop it; it is then retried |
 | `--lasting` | keep the Job running until its last process ends, not only its command, as a program that forks or a launcher needs |
+| `--history` | record from the start which process of the Job starts which, for job history |
 | `--allow-write PATH` | also allow writing under PATH; implies --confine |
 | `--cpu-request N` | CPUs counted at admission |
 | `--memory-request SIZE` | memory counted at admission |

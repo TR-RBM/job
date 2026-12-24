@@ -34,6 +34,12 @@ const ORDERING_WRITE_EVERY: Duration = Duration::from_secs(1);
 const REMOTE_PIDS: u64 = 64;
 const OWN_IMAGE: &str = "/proc/self/exe";
 const ENDED_PER_LOCK: usize = 64;
+
+/// How many ended Jobs are removed while the lock of the service is held.
+const REMOVED_PER_LOCK: usize = 32;
+
+/// How often the service looks for ended Jobs whose time is over.
+const RETENTION_EVERY: Duration = Duration::from_secs(60);
 const COUNTED_PER_LOCK: usize = 4096;
 
 #[derive(Default)]
@@ -1228,6 +1234,14 @@ impl Daemon {
                     }
                 },
             };
+            let ran = previous.started_ms.is_some()
+                || crate::attempts::list(&self.store, id)
+                    .is_ok_and(|all| all.iter().any(|attempt| attempt.started_ms.is_some()));
+            if ran {
+                spec.declared.after.retain(|after| {
+                    self.jobs.contains_key(&after.id) || self.load(after.id).is_some()
+                });
+            }
             Ok(self.put_job(spec, env, Some(id), held, true, None))
         })();
         result.unwrap_or_else(|message| Response::Error { message })
@@ -2092,6 +2106,18 @@ impl Daemon {
                 _ => {}
             }
         }
+    }
+
+    /// The ended Jobs that unfinished work still refers to.
+    ///
+    fn needed_ended(&self) -> std::collections::BTreeSet<u64> {
+        self.jobs
+            .values()
+            .filter(|job| !job.state.terminal())
+            .flat_map(|job| job.spec.declared.after.iter().map(|after| after.id))
+            .chain(self.launches.retries.iter().map(|(id, _)| *id))
+            .chain(self.restarts.ids())
+            .collect()
     }
 
     fn restart_ended(&mut self, now: u64) {
@@ -7232,6 +7258,16 @@ pub fn serve(
         .spawn(move || {
             crate::service::access::enter_service();
             caught_up(&reader);
+            let keeper = Arc::clone(&reader);
+            let started = std::thread::Builder::new()
+                .name("retention".to_owned())
+                .spawn(move || {
+                    crate::service::access::enter_service();
+                    remove_ended(&keeper);
+                });
+            if let Err(error) = started {
+                crate::service::log::warning(&format!("no ended Job is removed: {error}"));
+            }
             keep_budget(&reader);
         })?;
     if let Some(signal) = crate::service::stop::received(&signals)
@@ -7820,6 +7856,167 @@ fn divided(
         .chain(ended.iter().map(|ended| ended.id))
         .collect();
     (counted, read)
+}
+
+/// Removes the ended Jobs whose time is over.
+///
+fn remove_ended(shared: &Shared) {
+    let mut keeper = Keeper::default();
+    loop {
+        let mut removed = 0;
+        let pass = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            keeper.pass(shared, now_ms(), &mut removed)
+        }));
+        if removed > 0 {
+            crate::service::log::info(&format!(
+                "job daemon: removed {removed} ended Jobs whose time was over"
+            ));
+        }
+        let failure = match pass {
+            Ok(Ok(())) => None,
+            Ok(Err(error)) => Some(error.to_string()),
+            Err(_) => Some("the pass ended in a panic".to_owned()),
+        };
+        if let Some(error) = &failure
+            && keeper.failure != failure
+        {
+            crate::service::log::warning(&format!(
+                "job daemon: ended Jobs whose time is over cannot be removed: {error}"
+            ));
+        }
+        keeper.failure = failure;
+        std::thread::sleep(RETENTION_EVERY);
+    }
+}
+
+/// What the removal of ended Jobs has said already, so that the log names each cause once.
+#[derive(Default)]
+struct Keeper {
+    failure: Option<String>,
+    stuck: std::collections::BTreeSet<u64>,
+    undeleted: std::collections::BTreeSet<PathBuf>,
+}
+
+impl Keeper {
+    fn pass(&mut self, shared: &Shared, now: u64, removed: &mut usize) -> io::Result<()> {
+        let locked = || shared.daemon.lock().unwrap_or_else(|p| p.into_inner());
+        let (limits, store, discarded) = {
+            let mut daemon = locked();
+            daemon.reconcile_removal()?;
+            let limits = daemon.config.retention.limits().map_err(io::Error::other)?;
+            let store = daemon.store.clone();
+            let discarded = crate::removal::discarded(&store)?;
+            (limits, store, discarded)
+        };
+        self.delete(discarded);
+        let ended = crate::statelog::service::aging().unwrap_or_default();
+        let over = crate::retention::over(ended, limits, now);
+        if !over.is_empty() {
+            let mut receipt = crate::removal::last_expired(&store)?;
+            for chosen in over.chunks(REMOVED_PER_LOCK) {
+                crate::pacing::TURNS.give_way();
+                if crate::service::stop::stopping() {
+                    return Ok(());
+                }
+                let mut daemon = locked();
+                let began = Instant::now();
+                if daemon.config.retention.limits() != Ok(limits) {
+                    return Ok(());
+                }
+                daemon.reconcile_removal()?;
+                let gone = self.remove(&daemon, chosen, (limits, now), &mut receipt)?;
+                drop(daemon);
+                let held = began.elapsed();
+                if gone > 0 {
+                    *removed += gone;
+                    shared.changed.notify_all();
+                    let trash = {
+                        let _daemon = locked();
+                        crate::removal::discarded(&store)?
+                    };
+                    self.delete(trash);
+                }
+                std::thread::sleep(held);
+            }
+        }
+        while !crate::service::stop::stopping() {
+            let began = Instant::now();
+            if !crate::statelog::service::compacted()? {
+                break;
+            }
+            std::thread::sleep(began.elapsed());
+        }
+        Ok(())
+    }
+
+    /// Removes the chosen Jobs that are still what they were when they were chosen.
+    fn remove(
+        &mut self,
+        daemon: &Daemon,
+        chosen: &[crate::retention::Aging],
+        (limits, now): (crate::retention::Limits, u64),
+        receipt: &mut Option<crate::removal::Receipt>,
+    ) -> io::Result<usize> {
+        let store = &daemon.store;
+        let needed = daemon.needed_ended();
+        let mut jobs = Vec::with_capacity(chosen.len());
+        for aging in chosen {
+            if needed.contains(&aging.id) || daemon.jobs.contains_key(&aging.id) {
+                continue;
+            }
+            match store.read_job(aging.id) {
+                Some(job)
+                    if job.state.terminal()
+                        && job.attempt == aging.attempt
+                        && (aging.succeeded
+                            || !job.succeeded()
+                            || limits.succeeded_ms.is_some_and(|kept| {
+                                now.saturating_sub(aging.ended_ms) >= kept
+                            })) =>
+                {
+                    jobs.push(job);
+                }
+                Some(_) => {}
+                None => self.stays(aging.id, "its record cannot be read"),
+            }
+        }
+        let (prepared, issues) = crate::removal::prepare_set(store, jobs, true)?;
+        for issue in issues {
+            if let Some(id) = issue.job_id.filter(|_| !issue.pending) {
+                self.stays(id, &issue.message);
+            }
+        }
+        let Some(mut prepared) = prepared else {
+            return Ok(0);
+        };
+        let kept = crate::removal::expired(&mut prepared, receipt.clone());
+        let done = crate::removal::commit(store, prepared)?;
+        *receipt = Some(kept);
+        Ok(done.selection.jobs.len())
+    }
+
+    /// What cannot be deleted is tried again with the next pass and holds nothing up.
+    fn delete(&mut self, directories: Vec<PathBuf>) {
+        for directory in directories {
+            if let Err(error) = std::fs::remove_dir_all(&directory)
+                && error.kind() != io::ErrorKind::NotFound
+                && self.undeleted.insert(directory.clone())
+            {
+                crate::service::log::warning(&format!(
+                    "job daemon: {} is left of removed Jobs and cannot be deleted: {error}",
+                    directory.display()
+                ));
+            }
+        }
+    }
+
+    fn stays(&mut self, id: u64, why: &str) {
+        if self.stuck.insert(id) {
+            crate::service::log::warning(&format!(
+                "job {id}: its time is over, but it cannot be removed: {why}"
+            ));
+        }
+    }
 }
 
 fn keep_budget(shared: &Shared) {

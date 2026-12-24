@@ -210,6 +210,7 @@ pub struct Subject {
     pub cgroup: Option<std::path::PathBuf>,
     pub supervisor: Option<i32>,
     pub sample: Option<Sample>,
+    pub history: bool,
 }
 
 pub(super) fn subject(daemon: &super::Daemon, job: &crate::model::Job) -> Subject {
@@ -230,6 +231,7 @@ pub(super) fn subject(daemon: &super::Daemon, job: &crate::model::Job) -> Subjec
             peak_pids: watched.peak_pids,
             written: watched.written,
         }),
+        history: job.spec.declared.history,
     }
 }
 

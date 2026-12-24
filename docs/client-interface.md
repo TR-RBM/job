@@ -601,7 +601,7 @@ The list is sorted by `pid`. It is never part of a subscription.
 
 ### history
 
-The record of which process of a Job started which, for one attempt, from a position. The entries are those the service appends as the kernel reports each step; `job history ID` shows the same record as a tree.
+The record of which process of a Job started which, for one attempt, from a position. The entries are those the service appends as the kernel reports each step; `job history ID` shows the same record as a tree. A Job given with `--history` has a record from its start. For any other the first request for the current attempt while it runs begins the record, with the processes that live then; the answer can take a quarter of a second longer.
 
 | Argument | Type | Meaning |
 |---|---|---|
@@ -616,7 +616,7 @@ The record of which process of a Job started which, for one attempt, from a posi
 
 | Field | Type | Meaning |
 |---|---|---|
-| `missing` | string | only when there is nothing to give: `job` when there is no such Job; `record` when a directory of that ID exists and its record cannot be read; `history` when the attempt has no record of its processes, which is the case for every attempt on a host where `job-proctrace` does not report |
+| `missing` | string | only when there is nothing to give: `job` when there is no such Job; `record` when a directory of that ID exists and its record cannot be read; `history` when the attempt has no record of its processes: it has ended and was not given with `--history`, or `job-proctrace` does not report on this host |
 | `attempt` | number | the attempt the entries belong to |
 | `active` | boolean | true while this is the current attempt of a Job that is starting, running, suspended or stopping |
 | `position` | number | where the next request goes on. A client passes it back unchanged and computes nothing from it. |
@@ -631,7 +631,7 @@ Every entry has `kind`. Every entry but the first has `at_ns`, the kernel's time
 |---|---|---|
 | `record` | `version`, `job`, `attempt`, `boot`, `unix_ms_at_boot`, `source` | the first entry. `boot` names the start of the machine the times count from, `source` where the entries come from, `kernel`. `unix_ms_at_boot` is the wall clock at the start of the machine in milliseconds; added to `at_ns` it gives the time of an entry. |
 | `started` | `process`, `pid`, `start_ns`, `by`, and `by_pid`, `by_supervisor` | a process started. `process` is its number in this record, 1 for the first seen. `by` is the number of the process that started it, or null when that process is not in the record; `by_pid` then names its process ID, and `by_supervisor` is true when it is the supervisor of the attempt. |
-| `seen` | `process`, `pid`, `start_ns` | a process whose start was not reported; nothing is known about who started it |
+| `seen` | `process`, `pid`, `start_ns`, and `by` | a process whose start was not reported. `by` is there only for a process that lived when the record began: the number of its parent at that time, when that is in the record. `start_ns` is then rounded down to 10 ms. |
 | `runs` | `process`, `name` | the process executes a program; `name` is the command name the kernel keeps, at most 15 bytes |
 | `ended` | `process`, and `exit` or `signal`, `core` | the process ended with that exit status or by that signal; `core` is true when it left a core dump |
 | `gap` | `lost` | the kernel could not send that many reports; processes and ends can be missing around this entry |

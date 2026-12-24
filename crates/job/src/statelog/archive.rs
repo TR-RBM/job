@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 
 use super::disk::{self, Disk};
@@ -18,6 +18,26 @@ const HINT_ENTRY: usize = 61;
 const GROUP_ENTRIES: usize = 256;
 
 pub const ARCHIVE_SEGMENT: u64 = 64 << 20;
+
+/// Every request that needs the state log waits while a segment is written anew, so one step moves at
+/// most this much.
+const MOVED_PER_STEP: u64 = 4 << 20;
+
+/// About what a tombstone takes in its segment, to weigh it against the records.
+const TOMBSTONE_LENGTH: u64 = 32;
+
+/// A segment is small below this part of a full one, and more than so many small ones are merged.
+const SMALL: u64 = 64;
+const SMALL_MOST: usize = 16;
+
+#[derive(Default)]
+struct Holders {
+    /// The first segment with a copy of the record.
+    record: Option<u32>,
+    several: bool,
+    /// The last segment with a mark of its removal.
+    removal: Option<u32>,
+}
 
 pub type Salt = Box<dyn FnMut() -> u64 + Send>;
 
@@ -776,104 +796,182 @@ impl<D: Disk> Archive<D> {
         self.records.get(&key) == Some(&(*located, false))
     }
 
+    /// The closed segments worth a step: those in which removed records take more room than kept ones,
+    /// the oldest first, and the oldest small one when there are too many of these.
+    ///
     pub fn sparse(&self) -> Vec<u32> {
+        let holders = self.holders();
         let mut found = Vec::new();
+        let mut small = Vec::new();
         for (number, part) in self.parts.iter().filter(|(_, part)| part.closed) {
             let (mut all, mut live) = (0u64, 0u64);
             for hint in &part.hints {
-                if let Hint::Record(located) = hint {
-                    all += u64::from(located.length);
-                    if self.here(located) {
-                        live += u64::from(located.length);
+                let length = match hint {
+                    Hint::Record(located) => u64::from(located.length),
+                    Hint::Tombstone { .. } => TOMBSTONE_LENGTH,
+                };
+                all += length;
+                live += if self.needed(&holders, *number, hint) {
+                    length
+                } else {
+                    0
+                };
+            }
+            if live * 2 < all || all == 0 && self.marked(*number) {
+                found.push(*number);
+            } else if all > 0 && all <= self.size / SMALL {
+                small.push(*number);
+            }
+        }
+        if small.len() > SMALL_MOST {
+            found.extend(small.first());
+        }
+        found
+    }
+
+    /// Where the copies of each record and the marks of its removal are.
+    fn holders(&self) -> HashMap<(u64, u32), Holders> {
+        let mut found: HashMap<(u64, u32), Holders> = HashMap::new();
+        for (number, part) in &self.parts {
+            for hint in &part.hints {
+                match hint {
+                    Hint::Record(located) => {
+                        let holders = found
+                            .entry((located.meta.id, located.meta.attempt))
+                            .or_default();
+                        let first = *holders.record.get_or_insert(*number);
+                        holders.several |= first != *number;
+                    }
+                    Hint::Tombstone { id, attempt } => {
+                        found.entry((*id, *attempt)).or_default().removal = Some(*number);
                     }
                 }
-            }
-            if live * 2 < all {
-                found.push(*number);
             }
         }
         found
     }
 
-    pub fn compact(&mut self, number: u32) -> Result<(), Refusal> {
-        self.close()?;
-        let Some(part) = self.parts.get(&number) else {
-            return Err(Refusal::Open { segment: number });
-        };
-        let mut kept: Vec<(u8, Vec<u8>, Hint)> = Vec::new();
-        for hint in &part.hints {
-            match hint {
-                Hint::Record(located) if self.here(located) => {
-                    kept.push((RECORD, self.body(located)?, *hint));
-                }
-                Hint::Record(_) => {}
-                Hint::Tombstone { id, attempt } => {
-                    let elsewhere = self
-                        .records
-                        .get(&(*id, *attempt))
-                        .is_some_and(|(located, _)| located.segment != number);
-                    if elsewhere {
-                        kept.push((TOMBSTONE, tombstone_body(*id, *attempt), *hint));
-                    }
-                }
+    /// Whether an entry of this segment still says something that no other segment says: the newest copy
+    /// of a record, or the last mark of a removal while another segment holds a copy of the record.
+    fn needed(&self, holders: &HashMap<(u64, u32), Holders>, number: u32, hint: &Hint) -> bool {
+        match hint {
+            Hint::Record(located) => self.here(located),
+            Hint::Tombstone { id, attempt } => {
+                holders.get(&(*id, *attempt)).is_some_and(|holders| {
+                    holders.removal == Some(number)
+                        && (holders.several
+                            || holders.record.is_some_and(|record| record != number))
+                })
             }
         }
-        let target = self.parts.keys().next_back().map_or(1, |last| last + 1);
-        let marked = self
-            .parts
+    }
+
+    /// Whether another segment keeps the number of ordinals that were given.
+    fn marked(&self, number: u32) -> bool {
+        self.parts
             .iter()
-            .any(|(other, part)| *other != number && part.closed && part.mark >= self.next_ordinal);
-        if !kept.is_empty() || !marked {
-            let mut hints = Vec::with_capacity(kept.len());
-            let salt = (self.salt)();
-            let header = Segment {
-                number: u64::from(target),
-                salt,
-                first_lsn: 1,
+            .any(|(other, part)| *other != number && part.closed && part.mark >= self.next_ordinal)
+    }
+
+    /// Moves everything that is needed out of a segment and removes it.
+    ///
+    #[cfg(test)]
+    pub fn compact(&mut self, number: u32) -> Result<(), Refusal> {
+        while !self.step(number)? {}
+        Ok(())
+    }
+
+    /// Moves at most `MOVED_PER_STEP` of what is needed out of a segment, or removes the segment when
+    /// nothing in it is needed. True once it is removed.
+    ///
+    pub fn step(&mut self, number: u32) -> Result<bool, Refusal> {
+        self.closed(number)?;
+        let part = self
+            .parts
+            .get(&number)
+            .ok_or(Refusal::Open { segment: number })?;
+        let holders = self.holders();
+        let mut hints = Vec::new();
+        let mut entries: Vec<(u8, Vec<u8>)> = Vec::new();
+        let mut length = 0;
+        for hint in &part.hints {
+            if !self.needed(&holders, number, hint) {
+                continue;
+            }
+            let entry = match hint {
+                Hint::Record(located) => (RECORD, self.body(located)?),
+                Hint::Tombstone { id, attempt } => (TOMBSTONE, tombstone_body(*id, *attempt)),
             };
-            let mut bytes = header.encode().to_vec();
-            let mut next = 1;
-            for group in kept.chunks(GROUP_ENTRIES) {
-                let mut at = (bytes.len() + GROUP_HEADER) as u64;
-                let borrowed: Vec<(u8, &[u8])> = group
-                    .iter()
-                    .map(|(kind, body, _)| (*kind, body.as_slice()))
-                    .collect();
-                next = frame::encode(salt, next, &borrowed, &mut bytes)
-                    .map_err(|_| Refusal::Long { id: 0, length: 0 })?;
-                for (_, body, hint) in group {
-                    hints.push(match hint {
-                        Hint::Record(located) => Hint::Record(Located {
-                            segment: target,
-                            offset: at,
+            length += entry.1.len() as u64;
+            hints.push(*hint);
+            entries.push(entry);
+            if length >= MOVED_PER_STEP {
+                break;
+            }
+        }
+        if entries.is_empty() {
+            self.dropped(number)?;
+            return Ok(true);
+        }
+        let mut start = 0;
+        while start < entries.len() {
+            let mut end = start + 1;
+            while end < entries.len()
+                && end - start < GROUP_ENTRIES
+                && frame::group_size(entries[start..=end].iter().map(|(_, body)| body.len()))
+                    .is_some_and(|size| size <= GROUP_BUDGET)
+            {
+                end += 1;
+            }
+            let places = self.written(&entries[start..end])?;
+            for (hint, (segment, offset)) in hints[start..end].iter().zip(places) {
+                let moved = match hint {
+                    Hint::Record(located) => {
+                        let located = Located {
+                            segment,
+                            offset,
                             ..*located
-                        }),
-                        tombstone => *tombstone,
-                    });
-                    at += frame::entry_size(body.len()).unwrap_or(0) as u64;
+                        };
+                        self.records
+                            .insert((located.meta.id, located.meta.attempt), (located, false));
+                        Hint::Record(located)
+                    }
+                    tombstone => *tombstone,
+                };
+                if let Some(part) = self.parts.get_mut(&segment) {
+                    part.hints.push(moved);
                 }
             }
-            placed(&self.disk, &data(target), &bytes)?;
-            self.unsynced = true;
-            self.parts.insert(
-                target,
-                Part {
-                    salt,
-                    mark: 0,
-                    closed: false,
-                    end: bytes.len() as u64,
-                    next,
-                    hints,
-                },
-            );
-            self.closed(target)?;
+            start = end;
         }
-        self.disk.remove(&hint(number))?;
-        self.disk.remove(&data(number))?;
-        self.disk.sync_directory()?;
+        Ok(false)
+    }
+
+    fn dropped(&mut self, number: u32) -> Result<(), Refusal> {
+        if !self.marked(number) {
+            self.close()?;
+        }
+        if !self.marked(number) {
+            let empty = self.active(0)?;
+            self.closed(empty)?;
+        }
+        for name in [hint(number), data(number)] {
+            match self.disk.remove(&name) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
+                _ => self.disk.sync_directory()?,
+            }
+        }
         self.parts.remove(&number);
         self.indexed();
         Ok(())
+    }
+
+    /// Lets a removal count that the state log names and that is not marked here yet, without writing it.
+    ///
+    pub fn hidden(&mut self, id: u64) {
+        for (_, (_, removed)) in self.records.range_mut((id, 0)..=(id, u32::MAX)) {
+            *removed = true;
+        }
     }
 }
 
@@ -1170,7 +1268,9 @@ mod tests {
         let before: Vec<u8> = disk.read(&data(1)).unwrap();
         assert!(holds(&before, &record(1)) && holds(&before, &record(2)));
         archive.compact(1).unwrap();
-        assert_eq!(archive.sparse(), Vec::<u32>::new());
+        while let Some(segment) = archive.sparse().first().copied() {
+            archive.compact(segment).unwrap();
+        }
         assert_eq!(contents(&archive), expected(3..=8));
         let mut kept = false;
         for name in disk.list().unwrap() {
@@ -1228,6 +1328,60 @@ mod tests {
 
     fn second(id: u64) -> Vec<u8> {
         format!("rewritten-record-{id:04}-").repeat(35).into_bytes()
+    }
+
+    #[test]
+    fn a_removed_record_does_not_come_back_through_an_older_copy() {
+        let disk = Arc::new(Simulated::default());
+        let mut archive = filled(&disk, 1..=8);
+        let old = archive.found(2, 1).unwrap().segment;
+        archive.rewrite(&meta(2), &second(2)).unwrap();
+        let new = archive.found(2, 1).unwrap().segment;
+        assert_ne!(old, new);
+        archive.remove(2, 1).unwrap();
+        archive.compact(new).unwrap();
+        let mut again = opened(Arc::new(disk.crash(Crash::Unsynced, 1)));
+        assert_eq!(again.found(2, 1), None);
+        again.compact(old).unwrap();
+        assert_eq!(again.found(2, 1), None);
+    }
+
+    #[test]
+    fn many_small_segments_become_few_and_keep_their_records() {
+        let disk = Arc::new(Simulated::default());
+        let open = |disk| Archive::open(disk, 1 << 20, salts()).unwrap();
+        let mut archive = open(Arc::clone(&disk));
+        for id in 1..=3 * SMALL_MOST as u64 {
+            archive.append(&[(meta(id), &record(id))]).unwrap();
+            archive.close().unwrap();
+        }
+        while let Some(segment) = archive.sparse().first().copied() {
+            archive.compact(segment).unwrap();
+        }
+        assert!(archive.parts.len() <= SMALL_MOST + 1);
+        let kept = expected(1..=3 * SMALL_MOST as u64);
+        assert_eq!(contents(&archive), kept);
+        let again = open(Arc::new(disk.crash(Crash::Unsynced, 1)));
+        assert_eq!(contents(&again), kept);
+    }
+
+    #[test]
+    fn nothing_is_left_of_an_archive_whose_records_were_all_removed() {
+        let disk = Arc::new(Simulated::default());
+        let mut archive = filled(&disk, 1..=8);
+        let keys: Vec<(u64, u32)> = (1..=8).map(|id| (id, 1)).collect();
+        archive.remove_all(&keys).unwrap();
+        archive.close().unwrap();
+        while let Some(segment) = archive.sparse().first().copied() {
+            archive.compact(segment).unwrap();
+        }
+        assert!(archive.parts.values().all(|part| part.hints.is_empty()));
+        assert_eq!(archive.parts.len(), 1);
+        let mut again = opened(Arc::new(disk.crash(Crash::Unsynced, 1)));
+        assert_eq!(
+            again.append(&[(meta(9), &record(9))]).unwrap()[0].ordinal,
+            8
+        );
     }
 
     #[test]

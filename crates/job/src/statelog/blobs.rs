@@ -571,8 +571,11 @@ impl<D: Disk> Blobs<D> {
         Ok(true)
     }
 
+    /// Counts every key, also when a file cannot be deleted; the next start deletes what is left.
+    ///
     pub fn release_all(&mut self, keys: &[Key]) -> Result<usize, Refusal> {
         let mut dropped = 0;
+        let mut refused = None;
         for key in keys {
             self.forgotten(key);
             let Some(held) = self.held.get_mut(key) else {
@@ -580,14 +583,16 @@ impl<D: Disk> Blobs<D> {
             };
             held.references = held.references.saturating_sub(1);
             if held.references == 0 {
-                self.dropped(key)?;
-                dropped += 1;
+                match self.dropped(key) {
+                    Ok(()) => dropped += 1,
+                    Err(refusal) => refused = refused.or(Some(refusal)),
+                }
             }
         }
         if dropped > 0 {
             self.disk.sync_directory()?;
         }
-        Ok(dropped)
+        refused.map_or(Ok(dropped), Err)
     }
 
     pub fn sweep(&mut self) -> Result<usize, Refusal> {

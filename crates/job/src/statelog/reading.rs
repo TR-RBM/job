@@ -13,8 +13,8 @@ use super::disk::{Directory, Frozen};
 use super::log::{Kind, Opened, Replayed};
 use super::recover::recover;
 use super::service::{
-    Live, Reservations, Snapshot, Stop, attempt_of, envelope, replayed, reservations, revision_of,
-    stopped,
+    Live, Reservations, Snapshot, Stop, attempt_of, envelope, removals, replayed, reservations,
+    revision_of, stopped,
 };
 use crate::model::{Env, Job};
 
@@ -61,12 +61,15 @@ fn read(root: &Path) -> io::Result<Reading> {
     let reservations = reservations(&snapshot, &opened.entries);
     let stop = stopped(&snapshot, &opened.entries, None);
     let (mut live, next_id) = replayed(&mut snapshot, &opened.entries);
-    let archive = Archive::open(
+    let mut archive = Archive::open(
         place(&root.join("archive"))?,
         ARCHIVE_SEGMENT,
         Box::new(|| 0),
     )
     .map_err(refused)?;
+    for id in removals(&opened.entries) {
+        archive.hidden(id);
+    }
     live.retain(|id, (job, _)| {
         let Some(located) = archive.found(*id, u32::try_from(attempt_of(job)).unwrap_or(u32::MAX))
         else {

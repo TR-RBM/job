@@ -38,6 +38,8 @@ pub struct Declared {
     pub preemptible: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub lasting: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub history: bool,
     #[serde(default)]
     pub allow_write: Vec<PathBuf>,
     #[serde(default)]

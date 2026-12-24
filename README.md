@@ -28,12 +28,12 @@ flowchart BT
     j42 --> p3(["ld"])
 ```
 
-The tree grows upwards. Groups and Queues are the branches you name. Jobs grow on the Queues, and the processes of a Job grow on the Job. An ended Job stays on its branch with its outcome until you remove it.
+The tree grows upwards. Groups and Queues are the branches you name. Jobs grow on the Queues, and the processes of a Job grow on the Job. An ended Job stays on its branch with its outcome for a day after a success and a week after anything else, unless you set other times.
 
 Four rules follow from this:
 
 - **Every process belongs to a Job.** A process that a Job starts is part of that Job, and a signal, a limit or a cancellation reaches all of them.
-- **A Job keeps its history.** What a Job printed, how it ended, every new attempt and every change stay with the Job until you remove it, also after a crash of the service.
+- **A Job keeps its history.** What a Job printed, how it ended, every new attempt and every change stay with the Job as long as it is kept, also after a crash of the service.
 - **You decide, job adds nothing unasked.** `job run -- make` runs `make` with no limit, no sandbox and no reservation. Each control is an option on the Job or a setting on its Queue or Group.
 - **One service for people and for programs.** A person at the terminal, a script, a desktop program and a language model use the same commands and get the same answers.
 

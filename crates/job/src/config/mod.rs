@@ -51,6 +51,8 @@ pub struct Config {
         skip_serializing_if = "crate::operations::journal::Settings::is_default"
     )]
     pub events: crate::operations::journal::Settings,
+    #[serde(default, skip_serializing_if = "crate::retention::Settings::unset")]
+    pub retention: crate::retention::Settings,
     #[serde(default, skip_serializing_if = "crate::netpolicy::Network::unset")]
     pub network: crate::netpolicy::Network,
     #[serde(default, skip_serializing_if = "crate::metrics::Settings::unset")]
@@ -79,6 +81,7 @@ impl Default for Config {
             cgroup: Default::default(),
             audit: Default::default(),
             events: Default::default(),
+            retention: Default::default(),
             network: Default::default(),
             metrics: Default::default(),
             service: Default::default(),
@@ -114,6 +117,7 @@ impl Config {
         config.output.validate().map_err(io::Error::other)?;
         config.audit.validate().map_err(io::Error::other)?;
         config.events.validate().map_err(io::Error::other)?;
+        config.retention.limits().map_err(io::Error::other)?;
         config.network.validate().map_err(io::Error::other)?;
         config.metrics.validate().map_err(io::Error::other)?;
         config.service.validate().map_err(io::Error::other)?;

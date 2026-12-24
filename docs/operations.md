@@ -51,6 +51,21 @@ A record is written after the state it describes is on disk, so the journal neve
 
 The journal is read by the service user. A member of a socket group cannot read it.
 
+## How long ended Jobs are kept
+
+An ended Job is there to be looked at shortly afterwards, so the service removes it by itself: record, output, process record and idempotency key. A Job that succeeded goes 24 hours after its end, every other one after 168 hours. Beyond 10 000 ended Jobs the ones that ended first go, but none within ten minutes of its end. If the service did not run when a Job ended, the time counts from when it learned of the end. Change that in the configuration:
+
+```toml
+[retention]
+succeeded = "24h"
+others = "168h"
+most = 10000
+```
+
+`never` keeps Jobs of that kind for any time, also beyond `most`, and `most = 0` removes none because of the number. `job config reload` applies a change; the service looks once a minute. What it removes is gone for good, also at the first start of a version that has this setting.
+
+A Job stays while an unfinished Job names it in `--after` or while it is due to be started again. A Job that has run can be retried also when the Jobs it waited for are gone. The event journal and the audit journal have limits of their own and name a removed Job until their files are rotated out.
+
 ## Queue depth and waiting time
 
 `job queue show PATH` and `job group show PATH` report the subtree below the path. `job group show /` covers the whole service.
