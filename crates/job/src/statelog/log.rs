@@ -427,6 +427,15 @@ impl<D: Disk + Clone + Send + 'static> Log<D> {
         ids
     }
 
+    /// The newest archived attempt of every Job, from the index in memory, by Job ID.
+    ///
+    pub fn newest(&self) -> Vec<Meta> {
+        self.back
+            .as_ref()
+            .map(|back| back.archive.newest())
+            .unwrap_or_default()
+    }
+
     pub fn index(&self) -> &Index {
         self.back.as_ref().map_or(&self.empty, |back| &back.index)
     }

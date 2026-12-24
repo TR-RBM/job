@@ -1313,7 +1313,9 @@ also carries
 sync_calls and job_record_writes of the service process since it started,
 starts_pending while admitted Jobs wait for their turn to be started, and
 last_change with what the last changing request itself wrote. health counts
-starter_failures, cancellations_failing and cancellation_retries.
+starter_failures, cancellations_failing and cancellation_retries, and
+ended_pending is true while the service still reads the records of ended
+Jobs after its start; until then the counts of ended Jobs are not complete.
 .Pp
 The service starts one Job at a time and answers other requests between two
 starts.

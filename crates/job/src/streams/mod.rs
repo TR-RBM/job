@@ -17,6 +17,8 @@ pub mod reader;
 mod split;
 pub use messages::{message, text};
 
+/// `job run` does not ask for this number: a change of it also raises the request protocol, which
+/// every request names and the service checks.
 pub const PROTOCOL: u32 = 1;
 pub const CHUNK: usize = 65_536;
 pub const HEADER: usize = 32;

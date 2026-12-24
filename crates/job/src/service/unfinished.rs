@@ -2,7 +2,9 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io;
 use std::os::unix::fs::MetadataExt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -10,6 +12,7 @@ use crate::store::Store;
 
 const FILE: &str = "unfinished.json";
 const VERSION: u32 = 1;
+const WAIT: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Mark {
@@ -131,6 +134,9 @@ enum Phase {
 
 static PHASE: Mutex<Phase> = Mutex::new(Phase::Complete);
 static READ: Condvar = Condvar::new();
+/// One more than the last change before the ended Jobs were read; 0 when no client could have
+/// taken a snapshot before that.
+static READ_AT: AtomicU64 = AtomicU64::new(0);
 
 pub fn defer(read_at_start: BTreeSet<u64>) {
     *PHASE.lock().unwrap_or_else(|p| p.into_inner()) = Phase::Pending(read_at_start);
@@ -153,6 +159,37 @@ pub fn claim() -> Option<BTreeSet<u64>> {
 }
 
 pub fn complete() {
+    if crate::clientif::changes::wanted() {
+        READ_AT.store(crate::clientif::changes::last() + 1, Ordering::Release);
+    }
     *PHASE.lock().unwrap_or_else(|p| p.into_inner()) = Phase::Complete;
     READ.notify_all();
+}
+
+/// Whether a client that has seen the changes up to `seq` may hold a snapshot taken before the
+/// ended Jobs were read.
+///
+pub fn seen_before(seq: u64) -> bool {
+    !ended_read() || seq < READ_AT.load(Ordering::Acquire)
+}
+
+pub fn ended_read() -> bool {
+    matches!(
+        *PHASE.lock().unwrap_or_else(|p| p.into_inner()),
+        Phase::Complete
+    )
+}
+
+pub fn awaited() {
+    let began = Instant::now();
+    let mut phase = PHASE.lock().unwrap_or_else(|p| p.into_inner());
+    while !matches!(*phase, Phase::Complete) {
+        let Some(left) = WAIT.checked_sub(began.elapsed()) else {
+            return;
+        };
+        phase = READ
+            .wait_timeout(phase, left)
+            .unwrap_or_else(|p| p.into_inner())
+            .0;
+    }
 }

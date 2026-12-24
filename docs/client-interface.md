@@ -1230,6 +1230,7 @@ When the service has sent nothing on a subscription for `limits.heartbeat_ms`, 5
 | `supervisors_adopted`, `last_recovery_ms`, `recovery_changed_records` | number, number or null, number | the same | what the last start found |
 | `audit_writable`, `events_writable` | boolean | the same | whether the two journals can be written |
 | `starter_failures`, `cancellations_failing`, `cancellation_retries` | number | the same | counts since the service started |
+| `ended_pending` | boolean | the same | true while the service is still reading the records of ended Jobs after its start; until then listings, counts and the tree hold only the ended Jobs read so far |
 | `unreadable_records` | array of numbers | `unreadable_records` of the host answer | the IDs of the Job directories whose record cannot be read. Such a directory is counted in `capacity.output.recorded_bytes` with everything recorded in it and is never trimmed by the output budget; the Job is in no listing and `job` answers for it with `{"missing":"record"}`, which is told apart from `{"missing":"job"}` for an ID that never existed or was removed. |
 
 Uptime is the service's clock less `started_ms`. Counts per state and free space are in `totals`.
@@ -1242,7 +1243,9 @@ Uptime is the service's clock less `started_ms`. Counts per state and free space
 {"push":"resync","reason":"slow"}
 ```
 
-`reason` is `slow` when the subscriber fell behind, and the list is open.
+`reason` is `slow` when the subscriber fell behind, and `caught_up` when the subscription began while the service was still reading the records of ended Jobs after its start and that reading has now ended, so the snapshot lacked ended Jobs. A subscription resumed with `after` gets it too when the snapshot it goes on from may be from before that. The list is open.
+
+After a start the service answers `subscribe`, `jobs`, `tree` and `totals` within half a second, also while it still reads the records of ended Jobs; such an answer holds the ended Jobs read so far. The snapshot of `subscribe` then carries `health.ended_pending` as true, and `job host --json` says the same.
 
 On `resync` a client must:
 

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::io;
 
 use super::disk::Disk;
@@ -314,7 +314,7 @@ pub struct Archive<D> {
     size: u64,
     salt: Salt,
     parts: BTreeMap<u32, Part>,
-    records: HashMap<(u64, u32), (Located, bool)>,
+    records: BTreeMap<(u64, u32), (Located, bool)>,
     next_ordinal: u64,
 }
 
@@ -333,7 +333,7 @@ impl<D: Disk> Archive<D> {
             size,
             salt,
             parts: BTreeMap::new(),
-            records: HashMap::new(),
+            records: BTreeMap::new(),
             next_ordinal: 0,
         };
         for (at, number) in segments.iter().copied().enumerate() {
@@ -686,15 +686,25 @@ impl<D: Disk> Archive<D> {
         Ok(!turned.is_empty())
     }
 
+    /// The newest attempt of every Job that was not removed, by Job ID.
+    ///
+    pub fn newest(&self) -> Vec<Meta> {
+        let mut newest: Vec<Meta> = Vec::new();
+        for (located, _) in self.records.values().filter(|(_, removed)| !removed) {
+            match newest.last_mut() {
+                Some(last) if last.id == located.meta.id => *last = located.meta,
+                _ => newest.push(located.meta),
+            }
+        }
+        newest
+    }
+
     pub fn attempts(&self, id: u64) -> Vec<u32> {
-        let mut attempts: Vec<u32> = self
-            .records
-            .iter()
-            .filter(|((found, _), (_, removed))| *found == id && !removed)
+        self.records
+            .range((id, 0)..=(id, u32::MAX))
+            .filter(|(_, (_, removed))| !removed)
             .map(|((_, attempt), _)| *attempt)
-            .collect();
-        attempts.sort_unstable();
-        attempts
+            .collect()
     }
 
     pub fn live(&self) -> Vec<Located> {

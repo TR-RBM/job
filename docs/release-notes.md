@@ -2,6 +2,10 @@
 
 ## Since 0.1.0
 
+- After a start, a request that needs the ended Jobs (`job host`, `job queue show`, `job group show`, `job metrics`, and `subscribe`, `jobs`, `tree` and `totals` of the client and integration interfaces) waits at most half a second for the records of ended Jobs that the service reads in the background, and then answers with those read so far. Before, it waited until every record was read; `job run` asks `job host` first, so with about 277 000 stored Jobs no Job could be started for more than 17 minutes after a start. `job host` says while the reading goes on, `health.ended_pending` and the metric `job_ended_records_pending` show it, and a subscription that began during it gets `resync` with reason `caught_up` when it ends.
+- After a start the service reads the records of the newest 50 000 ended Jobs and counts the others from the index of its archive. Before, it read every record, and the time for that grew with the square of the number of stored Jobs. A damaged record of an older ended Job is therefore no longer named at the start; `job state validate` reads every record. `job host` no longer walks through every known Job for its counts.
+- `job run` and `job submit` no longer ask for `job host` before they submit. The question only compared the version of the live output, which the version of the request protocol, checked with every request, already settles.
+
 - The client interface answers `history`: the record of which process of a Job started which, for one attempt, from a position, so that a program can show the processes of a Job and follow them while it runs. See [history](client-interface.md#history).
 - `job history ID` shows the processes of a Job as a tree, each below the process that started it, with the programs it ran, when it started and how it ended, also after the starting process has ended. The service records this for every attempt on a host where `job-proctrace`, run once as root, has the kernel report every new process, change of program and ended process of the Jobs. Nothing privileged keeps running. The kernel programs of `job-proctrace` declare the licence "Dual MIT/GPL", which the kernel requires for reading its task data; everything else stays under Apache-2.0. See [which process started which](user-guide.md#which-process-started-which).
 - The management channel and the system's images no longer assume one particular system. `portal` under `[management]` names the program that may claim the management channel; without it every claim is refused as `not_portal`, which replaces the condition `not_xsh`. `[system]` names the program behind `system slot` (`program`), the images directory (`images`), the package list (`packages`) and the kernel parameter of the running partition (`slot_parameter`); each left out turns its part off. The crates of the domain protocol and the Rust client are now `job-domain` and `job-client`, the client reads `JOB_SOCKET`, and the service runs only when called `jobd` or `job daemon`. A configuration that used the management channel or `system slot` before needs these settings; `job config check` names a key it does not know.
@@ -235,8 +239,7 @@ This section collects what is open, what was measured and what was never tested 
 - aarch64 was never built or run. The system call filter is written for it.
 - A real reboot and a loss of power were not exercised. A test changes the recorded boot identity and ends the processes instead.
 - A real SSH host was not used. Remote execution is tested against a stand-in on the same machine.
-- There are no release artifacts: no package, no signature, no changelog.
-- `SECURITY.md` names no maintainer contact yet.
+- The packages and archives of a release come with checksums and without a signature.
 - A conversion of the state of a real installed service was not performed. The migration tests use constructed stores.
 - No security review of the whole release is recorded.
 

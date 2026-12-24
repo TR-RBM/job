@@ -133,6 +133,47 @@ pub struct Start {
     pub wait_ms: u64,
 }
 
+/// The last attempt and state of every known Job, and how many Jobs are in each state, so that a
+/// health report does not walk all of them.
+///
+#[derive(Default)]
+struct Known {
+    jobs: HashMap<u64, (u64, State)>,
+    counts: BTreeMap<&'static str, u64>,
+}
+
+impl Known {
+    fn get(&self, id: &u64) -> Option<&(u64, State)> {
+        self.jobs.get(id)
+    }
+
+    fn insert(&mut self, id: u64, last: (u64, State)) {
+        *self.counts.entry(state_name(&last.1)).or_default() += 1;
+        if let Some((_, state)) = self.jobs.insert(id, last) {
+            self.less(&state);
+        }
+    }
+
+    /// Takes what is told of a Job that is not known yet.
+    fn learn(&mut self, id: u64, last: impl FnOnce() -> (u64, State)) {
+        if !self.jobs.contains_key(&id) {
+            self.insert(id, last());
+        }
+    }
+
+    fn remove(&mut self, id: &u64) {
+        if let Some((_, state)) = self.jobs.remove(id) {
+            self.less(&state);
+        }
+    }
+
+    fn less(&mut self, state: &State) {
+        if let Some(count) = self.counts.get_mut(state_name(state)) {
+            *count -= 1;
+        }
+    }
+}
+
 struct Journal {
     directory: PathBuf,
     file: File,
@@ -140,7 +181,7 @@ struct Journal {
     next_seq: u64,
     first_seq: Option<u64>,
     settings: Settings,
-    jobs: HashMap<u64, (u64, State)>,
+    jobs: Known,
     gates: BTreeMap<u64, Gate>,
     holds: BTreeMap<String, (Phase, Option<u64>, String)>,
     starts: VecDeque<Start>,
@@ -314,7 +355,7 @@ impl Journal {
             next_seq: last.map_or(1, |seq| seq + 1),
             first_seq: found.first().map(|record| record.seq),
             settings,
-            jobs: HashMap::new(),
+            jobs: Known::default(),
             gates: BTreeMap::new(),
             holds: BTreeMap::new(),
             starts: VecDeque::new(),
@@ -707,25 +748,32 @@ pub fn prime(job: &Job) {
         return;
     }
     if let Some(journal) = locked().as_mut() {
-        journal
-            .jobs
-            .entry(job.id)
-            .or_insert_with(|| (job.attempt, settled(job)));
+        journal.jobs.learn(job.id, || (job.attempt, settled(job)));
     }
 }
 
 pub fn learn(job: &Job) -> Option<(u64, Start)> {
     let mut journal = locked();
     let journal = journal.as_mut()?;
-    journal
-        .jobs
-        .entry(job.id)
-        .or_insert_with(|| (job.attempt, settled(job)));
+    journal.jobs.learn(job.id, || (job.attempt, settled(job)));
     let replay = journal.replay.as_mut()?;
     if !replay.counted.insert(job.id) {
         return None;
     }
     recent_start(job, replay.opened_ms).map(|start| (job.id, start))
+}
+
+/// Takes the last state of ended Jobs whose records are not read. None of them started within
+/// `WAIT_WINDOW_MS`.
+///
+pub fn note<'a>(ended: impl Iterator<Item = (u64, u64, &'a State)>) {
+    let mut journal = locked();
+    let Some(journal) = journal.as_mut() else {
+        return;
+    };
+    for (id, attempt, state) in ended {
+        journal.jobs.learn(id, || (attempt, state.clone()));
+    }
 }
 
 pub fn learned(mut ended: Vec<(u64, Start)>) {
@@ -765,12 +813,20 @@ pub fn known_state(id: u64) -> Option<State> {
         .and_then(|journal| journal.jobs.get(&id).map(|(_, state)| state.clone()))
 }
 
-pub fn each_known(mut visit: impl FnMut(u64, &State)) {
-    if let Some(journal) = locked().as_ref() {
-        for (id, (_, state)) in &journal.jobs {
-            visit(*id, state);
+/// How many known Jobs are in each state, those in `live` left out.
+///
+pub fn counted<'a>(live: impl Iterator<Item = &'a u64>) -> BTreeMap<&'static str, u64> {
+    let journal = locked();
+    let Some(journal) = journal.as_ref() else {
+        return BTreeMap::new();
+    };
+    let mut counts = journal.jobs.counts.clone();
+    for (_, state) in live.filter_map(|id| journal.jobs.get(id)) {
+        if let Some(count) = counts.get_mut(state_name(state)) {
+            *count -= 1;
         }
     }
+    counts
 }
 
 pub fn forget(ids: impl IntoIterator<Item = u64>) {
@@ -990,5 +1046,30 @@ impl Reader {
         let mut found = Vec::new();
         self.take(&usable, &mut found);
         Ok(found)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_counts_follow_the_known_jobs() {
+        let mut known = Known::default();
+        for id in 1..=3 {
+            known.insert(id, (1, State::Running));
+        }
+        known.insert(1, (1, State::Succeeded));
+        known.insert(2, (2, State::Running));
+        known.learn(3, || (1, State::Lost));
+        known.learn(4, || (1, State::Failed));
+        known.remove(&3);
+        known.remove(&9);
+        let mut walked = BTreeMap::from([("running", 0), ("succeeded", 0), ("failed", 0)]);
+        for (_, state) in known.jobs.values() {
+            *walked.entry(state_name(state)).or_default() += 1;
+        }
+        assert_eq!(known.counts, walked);
+        assert_eq!(known.counts["running"], 1);
     }
 }

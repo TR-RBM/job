@@ -248,10 +248,12 @@ pub fn claimed() -> bool {
     CLAIMED.load(Ordering::Acquire)
 }
 
-pub fn warm() {
-    if let Err(error) = whole(held()) {
-        crate::service::log::error(&format!("job daemon: {error}"));
-    }
+/// Loads the index of the archive; false when it cannot be opened, which the log then says.
+///
+pub fn warm() -> bool {
+    whole(held())
+        .inspect_err(|error| crate::service::log::error(&format!("job daemon: {error}")))
+        .is_ok()
 }
 
 fn held() -> MutexGuard<'static, Option<Held>> {
@@ -643,6 +645,19 @@ fn code(state: &State) -> u8 {
         State::Lost => 9,
         State::Finished => 10,
     }
+}
+
+/// The state a record was archived with. None for `Finished`, whose outcome only the record tells,
+/// and for a code no ended Job has.
+fn ended_as(code: u8) -> Option<State> {
+    [
+        State::Succeeded,
+        State::Failed,
+        State::Cancelled,
+        State::Lost,
+    ]
+    .into_iter()
+    .find(|state| self::code(state) == code)
 }
 
 fn meta(job: &Job) -> Meta {
@@ -1282,6 +1297,10 @@ fn read<T>(unfinished: Option<u64>, work: impl FnOnce(&mut Held) -> T) -> Option
     guard.as_mut().map(work)
 }
 
+/// How many given ended records are archived at once: the search for an earlier record of the same
+/// attempt goes through the whole group.
+const GIVEN_PER_GROUP: usize = 1024;
+
 impl Held {
     fn given(&mut self, root: &Path) -> io::Result<()> {
         let directory = root.join(RECORDS_DIRECTORY);
@@ -1329,6 +1348,9 @@ impl Held {
                             .unwrap_or_default();
                         let record = serde_json::to_vec(&envelope(&value, &keys))?;
                         self.ends.push((meta(&job), record));
+                        if self.ends.len() >= GIVEN_PER_GROUP {
+                            self.ended()?;
+                        }
                     } else {
                         let short = u32::try_from(job.attempt).unwrap_or(u32::MAX);
                         if let Some(archived) = self
@@ -1434,6 +1456,48 @@ pub fn recorded(id: u64) -> Option<crate::store::Recorded> {
             Ok(None) => Recorded::Absent,
             Err(_) => Recorded::Unreadable,
         }
+    })
+}
+
+/// What the archive's index in memory tells about an ended Job without reading its record.
+///
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ended {
+    pub id: u64,
+    pub attempt: u64,
+    pub finished_ms: u64,
+    pub state: State,
+}
+
+/// The Jobs whose newest attempt is in the archive and whose state its index tells.
+///
+pub fn ended() -> Option<Vec<Ended>> {
+    read(None, |held| {
+        let kept: std::collections::BTreeSet<u64> =
+            held.ends.iter().map(|(meta, _)| meta.id).collect();
+        held.log
+            .newest()
+            .into_iter()
+            .filter(|meta| !held.live.contains_key(&meta.id) && !kept.contains(&meta.id))
+            .filter_map(|meta| {
+                Some(Ended {
+                    id: meta.id,
+                    attempt: u64::from(meta.attempt),
+                    finished_ms: meta.finished_ms,
+                    state: ended_as(meta.state)?,
+                })
+            })
+            .collect()
+    })
+}
+
+/// Whether the state holds a record of the Job, without reading it.
+///
+pub fn holds(id: u64) -> Option<bool> {
+    read(Some(id), |held| {
+        held.live.contains_key(&id)
+            || held.ends.iter().any(|(meta, _)| meta.id == id)
+            || held.log.attempts(id).is_ok_and(|found| !found.is_empty())
     })
 }
 

@@ -656,8 +656,9 @@ fn converse(
             };
             let pumped = open.pump(shared, &grants);
             let ended = pumped.is_err();
-            let lines = pumped
-                .unwrap_or_else(|()| vec![json!({"push": "resync", "reason": "slow"}).to_string()]);
+            let lines = pumped.unwrap_or_else(|reason| {
+                vec![json!({"push": "resync", "reason": reason}).to_string()]
+            });
             for pushed in lines {
                 if !send(stream, &bounded_push(pushed)) {
                     return;
@@ -716,19 +717,19 @@ fn answer(
             "this connection has a subscription already; a connection carries one",
         )),
         Some("subscribe") => {
-            crate::daemon::caught_up(shared);
+            crate::service::unfinished::awaited();
             scoped::subscribe(shared, args, &grants).map(|(answer, started)| {
                 *subscription = Some(started);
                 answer
             })
         }
         Some("jobs") => {
-            crate::daemon::caught_up(shared);
+            crate::service::unfinished::awaited();
             scoped::jobs_answer(shared, args, &grants)
         }
         Some("job") => scoped::job_answer(shared, args, &grants),
         Some("tree") => {
-            crate::daemon::caught_up(shared);
+            crate::service::unfinished::awaited();
             scoped::tree_answer(shared, &grants)
         }
         Some("processes") => scoped::processes_answer(shared, args, &grants),

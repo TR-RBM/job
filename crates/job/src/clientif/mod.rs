@@ -441,7 +441,7 @@ struct Talk {
     uid: u32,
     subscription: Option<subscribe::Subscription>,
     stalled: Option<Instant>,
-    owed: Option<Instant>,
+    owed: Option<(Instant, &'static str)>,
 }
 
 fn answered(
@@ -500,7 +500,7 @@ fn answered_in_language(
         Some(_) => return Ok(refused(message("args is not an object"))),
     };
     if matches!(op, "subscribe" | "jobs" | "tree" | "totals") {
-        crate::daemon::caught_up(shared);
+        crate::service::unfinished::awaited();
     }
     let viewer = crate::users::restricted(talk.uid);
     let named = args.get("id").and_then(Value::as_u64);
@@ -713,9 +713,9 @@ pub fn serve(
         owed: None,
     };
     loop {
-        if let Some(since) = talk.owed {
+        if let Some((since, owed)) = talk.owed {
             if room(&talk.writer)? {
-                send(&mut talk.writer, subscribe::SLOW)?;
+                send(&mut talk.writer, owed)?;
                 talk.owed = None;
             } else if since.elapsed() >= IDLE {
                 return Ok(());
@@ -733,7 +733,13 @@ pub fn serve(
                     subscribe::Pumped::Slow => {
                         talk.subscription = None;
                         talk.stalled = None;
-                        talk.owed = Some(Instant::now());
+                        talk.owed = Some((Instant::now(), subscribe::SLOW));
+                        continue;
+                    }
+                    subscribe::Pumped::CaughtUp => {
+                        talk.subscription = None;
+                        talk.stalled = None;
+                        talk.owed = Some((Instant::now(), subscribe::CAUGHT_UP));
                         continue;
                     }
                 }
@@ -756,8 +762,8 @@ pub fn serve(
                 if crate::service::stop::stopping() {
                     return Ok(());
                 }
-                if talk.owed.take().is_some() {
-                    send(&mut talk.writer, subscribe::SLOW)?;
+                if let Some((_, owed)) = talk.owed.take() {
+                    send(&mut talk.writer, owed)?;
                 }
                 match answered(shared, &line, &mut talk, &mut inflight)? {
                     Step::Answer(answer) => send(&mut talk.writer, &answer)?,

@@ -358,10 +358,11 @@ fn subscription_snapshot_then_job_changes_without_a_hole_for_two_subscribers() {
         "starter_failures",
         "cancellations_failing",
         "cancellation_retries",
+        "ended_pending",
     ] {
         assert!(!health[field].is_null(), "{field}: {health}");
     }
-    assert_eq!(health.as_object().unwrap().len(), 14);
+    assert_eq!(health.as_object().unwrap().len(), 15);
     let nodes = snapshot["tree"]["nodes"].as_array().unwrap();
     assert_eq!(nodes[0]["path"], "");
     assert!(nodes[0]["depth"].is_object() && nodes[0]["use"].is_object());

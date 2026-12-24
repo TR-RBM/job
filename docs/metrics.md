@@ -102,6 +102,7 @@ The type of each family is given in its `# TYPE` line. "Since the service starte
 | `job_starter_failures_total` | counter | | passes of the starter that failed, since the service started |
 | `job_cancellations_failing` | gauge | | cancellations the service is still retrying |
 | `job_cancellation_retries_total` | counter | | retries of cancellations, since the service started |
+| `job_ended_records_pending` | gauge | | 1 while the service is still reading the records of ended Jobs after its start; the counts of ended Jobs are then not complete |
 | `job_unreadable_records` | gauge | | Job records the service cannot read |
 | `job_state_free_bytes` | gauge | | free space in the file system of the state directory; absent when it cannot be measured |
 

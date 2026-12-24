@@ -88,6 +88,7 @@ pub fn health(held: &Held) -> String {
         "starter_failures": health.starter_failures,
         "cancellations_failing": health.cancellations_failing,
         "cancellation_retries": health.cancellation_retries,
+        "ended_pending": health.ended_pending,
         "unreadable_records": crate::streams::budget::unreadable(),
     })
     .to_string()

@@ -6,7 +6,7 @@
 use std::fs;
 mod records;
 
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -1116,8 +1116,209 @@ fn the_first_answer_after_a_clean_stop_does_not_grow_with_ended_jobs() {
     let history = fs::read_to_string(full.state().join("history.jsonl")).unwrap();
     assert!(history.lines().count() <= 10, "{}", history.lines().count());
     full.start();
-    let host: Value = serde_json::from_str(&full.ok(&["host", "--json"])).unwrap();
+    let host = read_through(&full);
     assert_eq!(host["health"]["jobs"]["succeeded"], 10_000);
+}
+
+fn read_through(bench: &Bench) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(600);
+    loop {
+        let host: Value = serde_json::from_str(&bench.ok(&["host", "--json"])).unwrap();
+        if host["health"]["ended_pending"] == false {
+            return host;
+        }
+        assert!(Instant::now() < deadline, "{}", host["health"]);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn ended_only(bench: &mut Bench, ended: u64) {
+    ended_before(bench, ended, 0);
+}
+
+fn ended_before(bench: &mut Bench, ended: u64, ago_ms: u64) -> u64 {
+    bench.start();
+    let template = submitted(&bench.ok(&["submit", "--", "true"]));
+    bench.ok(&["wait", &template.to_string()]);
+    bench.kill();
+    let state = bench.state();
+    let mut job: Value = records::record(&state, template);
+    let finished = job["finished_ms"].as_u64().unwrap() - ago_ms;
+    fs::create_dir_all(state.join("failpoint-records")).unwrap();
+    for number in 1..ended {
+        let id = template + number;
+        job["id"] = json!(id);
+        job["finished_ms"] = json!(finished + number);
+        job["result"]["finished_ms"] = json!(finished + number);
+        job["log"] = json!(state.join(format!("jobs/{id}/output.log")));
+        fs::write(
+            state.join(format!("failpoint-records/{id}.json")),
+            job.to_string(),
+        )
+        .unwrap();
+    }
+    fs::write(
+        state.join("failpoint-records/next-id"),
+        (template + ended).to_string(),
+    )
+    .unwrap();
+    bench.start();
+    bench.terminate();
+    template
+}
+
+#[test]
+fn a_start_counts_old_ended_jobs_from_the_index_and_reads_only_the_newest_records() {
+    const ENDED: u64 = 60;
+    const HOURS_2: u64 = 7_200_000;
+    let mut bench = Bench::new("old-ended");
+    let template = ended_before(&mut bench, ENDED, HOURS_2);
+    let (oldest, newest) = (template + 1, template + ENDED - 1);
+    let records = bench.state().join("failpoint-records");
+    fs::create_dir_all(&records).unwrap();
+    for id in [oldest, newest] {
+        fs::write(records.join(format!("{id}.json")), "spoiled").unwrap();
+    }
+    bench.start();
+    bench.terminate();
+    let before = bench.errors().len();
+    let mut command = bench.jobd();
+    command.env("JOB_CLIENT_INDEX_ENDED", "10");
+    bench.ready_on(command);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let health = loop {
+        let host: Value = serde_json::from_str(&bench.ok(&["host", "--json"])).unwrap();
+        if host["health"]["ended_pending"] == false {
+            break host["health"].clone();
+        }
+        assert!(Instant::now() < deadline, "{host}");
+    };
+    assert_eq!(health["jobs"]["succeeded"], ENDED - 1, "{health}");
+    let said = bench.errors().split_off(before);
+    let unreadable = |id: u64| said.contains(&format!("the record of Job {id} in the archive"));
+    assert!(unreadable(newest), "{said}");
+    assert!(!unreadable(oldest), "{said}");
+    let metrics = bench.ok(&["metrics"]);
+    let counted = |line: &str| metrics.lines().any(|found| found == line);
+    assert!(counted("job_ended_records_pending 0"), "{metrics}");
+    let succeeded = format!("job_jobs{{state=\"succeeded\"}} {}", ENDED - 1);
+    assert!(counted(&succeeded), "{metrics}");
+    let known = bench.job(&["status", &(oldest + 1).to_string(), "--json"]);
+    assert!(known.status.success(), "{}", both(&known));
+}
+
+#[test]
+#[ignore = "prints how long a start reads ended Jobs for the evidence and asserts no speed"]
+fn measure_the_reading_of_ended_jobs_after_a_start() {
+    const HOURS_2: u64 = 7_200_000;
+    let sizes = std::env::var("JOB_LEVELS_SIZES").unwrap_or_else(|_| "50000".to_owned());
+    println!("program {}", program().display());
+    for size in sizes.split(',').map(|size| size.parse().unwrap()) {
+        let mut bench = Bench::new(&format!("reading-{size}"));
+        ended_before(&mut bench, size, HOURS_2);
+        bench.start();
+        let started = Instant::now();
+        let mut first = None;
+        loop {
+            let output = bench.job(&["host", "--json"]);
+            if let Ok(host) = serde_json::from_slice::<Value>(&output.stdout) {
+                let answered = started.elapsed().as_millis();
+                first.get_or_insert(answered);
+                if host["health"]["ended_pending"] != true {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        println!(
+            "ended Jobs {size}: first answer of job host {} ms, all known {} ms",
+            first.unwrap_or_default(),
+            started.elapsed().as_millis()
+        );
+    }
+}
+
+const READING: u64 = 50_000;
+
+#[test]
+fn job_host_answers_within_a_second_while_ended_jobs_are_still_read() {
+    let mut bench = Bench::new("host-while-reading");
+    ended_only(&mut bench, READING);
+    bench.start();
+    let asked = Instant::now();
+    let host: Value = serde_json::from_str(&bench.ok(&["host", "--json"])).unwrap();
+    let waited = asked.elapsed();
+    println!(
+        "job host answered {} ms after the first answer with {READING} ended Jobs",
+        waited.as_millis()
+    );
+    assert!(
+        waited < Duration::from_secs(1),
+        "job host waited {waited:?} with {READING} ended Jobs"
+    );
+    assert_eq!(host["health"]["ended_pending"], true, "{}", host["health"]);
+}
+
+#[test]
+fn job_run_ends_while_ended_jobs_are_still_read() {
+    let mut bench = Bench::new("run-while-reading");
+    ended_only(&mut bench, READING);
+    bench.start();
+    let asked = Instant::now();
+    let output = bench.job(&["run", "--", "true"]);
+    println!(
+        "job run -- true ended {} ms after the first answer with {READING} ended Jobs",
+        asked.elapsed().as_millis()
+    );
+    assert!(output.status.success(), "{}", both(&output));
+    let host: Value = serde_json::from_str(&bench.ok(&["host", "--json"])).unwrap();
+    assert_eq!(host["health"]["ended_pending"], true, "{}", host["health"]);
+}
+
+#[test]
+fn a_subscription_made_while_ended_jobs_are_read_gets_resync_caught_up() {
+    let mut bench = Bench::new("subscribe-while-reading");
+    ended_only(&mut bench, READING);
+    bench.start();
+    let stream = UnixStream::connect(bench.socket()).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(120)))
+        .unwrap();
+    let mut writer = stream.try_clone().unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut next = || -> Value {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap_or_else(|error| panic!("{error}: {line}"))
+    };
+    writeln!(
+        writer,
+        "{}",
+        json!({"hello": {"versions": {"min": 1, "max": 1}, "client": "service-levels-test 1"}})
+    )
+    .unwrap();
+    let greeting = next();
+    assert!(greeting.get("hello").is_some(), "{greeting}");
+    writeln!(
+        writer,
+        "{}",
+        json!({"id": 1, "op": "subscribe", "args": {}})
+    )
+    .unwrap();
+    let answer = next();
+    assert_eq!(
+        answer["ok"]["snapshot"]["health"]["ended_pending"], true,
+        "{answer}"
+    );
+    let deadline = Instant::now() + Duration::from_secs(600);
+    loop {
+        let pushed = next();
+        if pushed["push"] == "resync" {
+            assert_eq!(pushed["reason"], "caught_up", "{pushed}");
+            return;
+        }
+        assert!(Instant::now() < deadline, "no resync: {pushed}");
+    }
 }
 
 fn snapshot(state: &Path) -> Option<PathBuf> {

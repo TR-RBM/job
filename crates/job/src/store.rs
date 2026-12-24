@@ -204,6 +204,12 @@ impl Store {
         ids
     }
 
+    /// Whether the state holds a record of the Job; the record itself may be unreadable.
+    ///
+    pub fn holds(&self, id: u64) -> bool {
+        crate::statelog::service::holds(id).unwrap_or_else(|| self.recorded(id) != Recorded::Absent)
+    }
+
     pub fn job_directories(&self) -> Vec<u64> {
         let Ok(entries) = fs::read_dir(self.root.join("jobs")) else {
             return Vec::new();

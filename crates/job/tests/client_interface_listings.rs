@@ -101,6 +101,23 @@ impl Daemon {
         let _ = self.child.wait();
     }
 
+    /// Waits until the service has read the ended Jobs; before that listings hold only a part.
+    fn ended_read(&self) {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            let output = self.job(&["host", "--json"]);
+            let host: Value = serde_json::from_slice(&output.stdout).unwrap_or_default();
+            if host["health"]["ended_pending"] == false {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "ended Jobs still being read: {host}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     fn restart(&mut self) {
         self.stop();
         self.child = Self::spawn(&self.base, self.indexed, self.failpoint);
@@ -783,7 +800,9 @@ fn cloned(daemon: &mut Daemon, template: u64, copies: u64) -> Duration {
     let started = Instant::now();
     daemon.child = Daemon::spawn(&daemon.base, daemon.indexed, daemon.failpoint);
     daemon.ready();
-    started.elapsed()
+    let ready = started.elapsed();
+    daemon.ended_read();
+    ready
 }
 
 #[test]

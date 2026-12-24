@@ -18,6 +18,7 @@ pub const INTEREST: usize = 500;
 pub const HEARTBEAT: Duration = Duration::from_millis(5000);
 const BATCH: usize = 256;
 pub const SLOW: &str = "{\"push\":\"resync\",\"reason\":\"slow\"}";
+pub const CAUGHT_UP: &str = "{\"push\":\"resync\",\"reason\":\"caught_up\"}";
 
 /// What one turn of the pump left behind.
 ///
@@ -28,9 +29,11 @@ pub enum Pumped {
     Full,
     /// The store no longer has the next line; the subscription is over and `SLOW` is owed.
     Slow,
+    CaughtUp,
 }
 
 pub struct Subscription {
+    partial: bool,
     viewer: Option<u32>,
     shared: Arc<Shared>,
     watch: Watch,
@@ -142,6 +145,9 @@ impl Subscription {
     }
 
     pub fn pump(&mut self, out: &mut UnixStream) -> io::Result<Pumped> {
+        if self.partial && crate::service::unfinished::ended_read() {
+            return Ok(Pumped::CaughtUp);
+        }
         loop {
             match changes::since(self.written, BATCH) {
                 Since::Gone => return Ok(Pumped::Slow),
@@ -236,6 +242,7 @@ fn resumed(
             crate::shim::now_ms()
         ),
         Some(Subscription {
+            partial: crate::service::unfinished::seen_before(seq),
             viewer,
             shared: Arc::clone(shared),
             watch,
@@ -278,6 +285,7 @@ pub fn subscribe(
     }
     let count = interest.len();
     let watch = watched(shared, uid, interest)?;
+    let partial = !crate::service::unfinished::ended_read();
     let now = crate::shim::now_ms();
     let gathered = jobs::gathered(shared, |seen, index| {
         changes::begin(seen.objects);
@@ -310,6 +318,7 @@ pub fn subscribe(
     Ok((
         answer,
         Some(Subscription {
+            partial,
             viewer,
             shared: Arc::clone(shared),
             watch,

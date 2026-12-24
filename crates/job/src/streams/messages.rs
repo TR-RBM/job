@@ -37,10 +37,6 @@ const CATALOGUE: &[(&str, &str)] = &[
         "getrennte Streams sind für diese Aufzeichnung nicht verfügbar",
     ),
     (
-        "update the service before requesting live output",
-        "aktualisiere den Dienst, bevor du Live-Ausgabe anforderst",
-    ),
-    (
         "output client disconnected; the Job continues",
         "Ausgabeclient getrennt; der Job läuft weiter",
     ),

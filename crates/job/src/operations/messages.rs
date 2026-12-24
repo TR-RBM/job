@@ -155,6 +155,10 @@ const CATALOGUE: &[(&str, &str)] = &[
         "health: der Starter ist seit dem Start des Dienstes {count}-mal fehlgeschlagen; fehlschlagende Abbrüche {failing}, {retries}-mal erneut versucht",
     ),
     (
+        "health: the service is still reading the records of ended Jobs; the counts of ended Jobs are not complete yet",
+        "Zustand: der Dienst liest noch die Einträge beendeter Jobs; die Zahlen beendeter Jobs sind noch nicht vollständig",
+    ),
+    (
         "the state directory has less than {floor} left",
         "im Zustandsverzeichnis sind weniger als {floor} frei",
     ),

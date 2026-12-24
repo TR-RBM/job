@@ -6,7 +6,7 @@ This repository receives releases as snapshots: each release is one commit that 
 
 ## Build
 
-job is one Rust workspace with one crate, `crates/job`, which builds the single binary `job`. `jobd` is the same binary under another name.
+job is one Rust workspace. The crate `crates/job` builds the binary `job`; `jobd` is the same binary under another name. The other crates are listed in `Cargo.toml`.
 
 ```sh
 cargo build
@@ -78,7 +78,7 @@ Run them when your change touches resource controls, suspension, pressure rules 
 
 ### The unit-test limit
 
-Unit-test source is limited to 6 % of the code. The repository is above that limit, so no new unit tests are added: no new `#[cfg(test)] mod tests` and no new `src/**/tests.rs`. Existing unit tests are corrected when the behaviour they check changes. New behaviour is tested by integration tests.
+Unit-test source is limited to 9 % of the code. New behaviour is tested by integration tests first; a unit test is added only where no integration test can reach the case and the share stays below the limit. Existing unit tests are corrected when the behaviour they check changes.
 
 ## Code rules
 

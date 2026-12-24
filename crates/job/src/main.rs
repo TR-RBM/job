@@ -675,20 +675,6 @@ fn parse_id(text: Option<&String>) -> Result<u64, String> {
 }
 
 fn submit(options: &Options) -> Result<model::Job, String> {
-    if !options.compatibility
-        && !options.summary
-        && !options.json
-        && options.declared.terminal.is_none()
-    {
-        match call(Request::Host)? {
-            Response::Host { info } if info.output_protocol == Some(streams::PROTOCOL) => {}
-            _ => {
-                return Err(streams::message(
-                    "update the service before requesting live output",
-                ));
-            }
-        }
-    }
     if options.declared.terminal.is_some() {
         match call(Request::Host)? {
             Response::Host { info } if info.terminal_protocol == Some(terminal::PROTOCOL) => {}

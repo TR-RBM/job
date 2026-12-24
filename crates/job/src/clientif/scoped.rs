@@ -323,6 +323,7 @@ pub fn processes_answer(shared: &Shared, args: &Args, grants: &[Grant]) -> Resul
 }
 
 pub struct Subscription {
+    partial: bool,
     written: u64,
     jobs: BTreeSet<u64>,
     objects: BTreeSet<u64>,
@@ -338,6 +339,7 @@ pub fn subscribe(
             "an integration subscribes without after and interest; it receives a snapshot and then every change in its scope",
         ));
     }
+    let partial = !crate::service::unfinished::ended_read();
     let seq = {
         let gathered = super::jobs::gathered(shared, |seen, _| super::changes::begin(seen.objects));
         gathered.seq
@@ -388,6 +390,7 @@ pub fn subscribe(
     Ok((
         answer.to_string(),
         Subscription {
+            partial,
             written: seq,
             jobs,
             objects,
@@ -396,15 +399,15 @@ pub fn subscribe(
 }
 
 impl Subscription {
-    pub fn pump(&mut self, shared: &Shared, grants: &[Grant]) -> Result<Vec<String>, ()> {
+    pub fn pump(&mut self, shared: &Shared, grants: &[Grant]) -> Result<Vec<String>, &'static str> {
+        if self.partial && crate::service::unfinished::ended_read() {
+            return Err("caught_up");
+        }
         let mut out = Vec::new();
         let (tree, _, _, _) = tree(shared);
         loop {
             let lines = match super::changes::since(self.written, 256) {
-                super::changes::Since::Gone => {
-                    out.push(json!({"push": "resync", "reason": "slow"}).to_string());
-                    return Err(());
-                }
+                super::changes::Since::Gone => return Err("slow"),
                 super::changes::Since::Lines(lines) if lines.is_empty() => break,
                 super::changes::Since::Lines(lines) => lines,
             };

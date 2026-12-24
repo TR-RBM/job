@@ -34,6 +34,8 @@ pub struct Health {
     pub cancellations_failing: u64,
     #[serde(default)]
     pub cancellation_retries: u64,
+    #[serde(default)]
+    pub ended_pending: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -95,19 +97,12 @@ pub const STATES: [&str; 10] = [
 
 pub fn report(store: &Store, live: &BTreeMap<u64, Job>, backend: Backend) -> Health {
     let mut health = fixed(store, backend);
-    let jobs = &mut health.jobs;
-    let mut count = |state: &crate::model::State| {
-        *jobs
-            .entry(journal::state_name(state).to_owned())
-            .or_default() += 1;
-    };
-    journal::each_known(|id, state| {
-        if !live.contains_key(&id) {
-            count(state);
-        }
-    });
+    for (state, count) in journal::counted(live.keys()) {
+        *health.jobs.entry(state.to_owned()).or_default() += count;
+    }
     for job in live.values() {
-        count(&job.state);
+        let state = journal::state_name(&job.state).to_owned();
+        *health.jobs.entry(state).or_default() += 1;
     }
     health
 }
@@ -140,6 +135,7 @@ pub fn fixed(store: &Store, backend: Backend) -> Health {
         starter_failures: crate::pacing::starter_failures(),
         cancellations_failing: crate::pacing::cancellations_failing().0,
         cancellation_retries: crate::pacing::cancellations_failing().1,
+        ended_pending: !crate::service::unfinished::ended_read(),
     }
 }
 
@@ -212,6 +208,12 @@ pub fn mode_line(health: &Health) -> String {
 
 pub fn render(health: &Health) -> Vec<String> {
     let mut lines = described(health);
+    if health.ended_pending {
+        lines.push(message(
+            "health: the service is still reading the records of ended Jobs; the counts of ended Jobs are not complete yet",
+            &[],
+        ));
+    }
     if health.starter_failures > 0
         || health.cancellations_failing > 0
         || health.cancellation_retries > 0

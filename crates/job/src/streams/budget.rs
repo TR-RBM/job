@@ -99,6 +99,20 @@ fn whole(directory: &Path) -> u64 {
     own.saturating_add(archived)
 }
 
+/// Whether no attempt of the Job has recorded output left, told by its folders alone. Asked only
+/// of a Job whose record or index entry was read, so an unreadable record is still found.
+fn bare(store: &Store, id: u64) -> bool {
+    files(&store.supervised(id)).is_empty()
+        && fs::read_dir(store.job_dir(id).join("attempts")).map_or_else(
+            |error| error.kind() == std::io::ErrorKind::NotFound,
+            |entries| {
+                entries
+                    .flatten()
+                    .all(|entry| files(&entry.path()).is_empty())
+            },
+        )
+}
+
 struct Recording {
     directory: PathBuf,
     files: Vec<(PathBuf, u64)>,
@@ -455,6 +469,10 @@ pub fn measure(store: &Store, live: &BTreeSet<u64>, whole: bool) -> Measured {
             || (known.binary_search(&id).is_err()
                 && crate::operations::journal::known_state(id).is_none());
         if !wanted {
+            continue;
+        }
+        let learned = crate::operations::journal::known_state(id).is_some();
+        if whole && learned && !live.contains(&id) && !unreadable.contains(&id) && bare(store, id) {
             continue;
         }
         let measured = account(store, id, live.contains(&id)).sums();

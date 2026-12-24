@@ -30,7 +30,7 @@ fn single(
     text.sample(name, &[], value);
 }
 
-fn health(text: &mut Exposition, held: &client_service::Held) {
+fn health(text: &mut Exposition, held: &client_service::Held, ended_pending: bool) {
     let health = crate::operations::health::fixed(&held.store, held.backend);
     let backend = match held.backend {
         Backend::Cgroup => "cgroup",
@@ -119,6 +119,13 @@ fn health(text: &mut Exposition, held: &client_service::Held) {
         Kind::Counter,
         "Retries of cancellations since the service started.",
         health.cancellation_retries,
+    );
+    single(
+        text,
+        "job_ended_records_pending",
+        Kind::Gauge,
+        "1 while the service is still reading the records of ended Jobs after its start, so the counts of ended Jobs are not complete yet.",
+        flag(ended_pending),
     );
     single(
         text,
@@ -421,7 +428,9 @@ fn objects(text: &mut Exposition, nodes: &[Value]) {
 }
 
 pub fn render(shared: &Shared) -> String {
-    crate::daemon::caught_up(shared);
+    crate::service::unfinished::awaited();
+    // Asked before the counts are taken, so that incomplete counts are never called complete.
+    let ended_pending = !crate::service::unfinished::ended_read();
     let now = crate::shim::now_ms();
     let (nodes, held, ended, jobs) = client_service::seen(shared, |seen| {
         let index = index::locked();
@@ -433,7 +442,7 @@ pub fn render(shared: &Shared) -> String {
         )
     });
     let mut text = Exposition::default();
-    health(&mut text, &held);
+    health(&mut text, &held, ended_pending);
     counts(&mut text, &held, &ended);
     capacity(&mut text, &held);
     usage(&mut text, jobs.as_deref());

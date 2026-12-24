@@ -82,6 +82,7 @@ The waiting time of a Job runs from the moment it became runnable (submitted, re
 | `audit_writable`, `events_writable` | whether the last write to each journal succeeded |
 | `starter_failures` | how often the thread that starts Jobs failed in a pass since the service started; it goes on after each, and the first is written to the service's output |
 | `cancellations_failing`, `cancellation_retries` | cancellation operations that could not be completed and are being tried again, and how many attempts failed since the service started |
+| `ended_pending` | true while the service is still reading the records of ended Jobs after its start; `jobs` then counts only the ended Jobs read so far, and `job host` says so in a line of its own |
 
 `job host --json` also carries `activity`: `sync_calls`, the `fsync` and `fdatasync` calls the service itself made since it started (its supervisors are separate processes and not counted); `job_record_writes`, the Job records it put in place; `starts_pending`, true while admitted Jobs wait for their turn to be started; and `last_change`, the `action` of the last request that changed something with the `sync_calls` and `job_record_writes` that request itself made before it was answered. A submission shows 6 and 1 there.
 

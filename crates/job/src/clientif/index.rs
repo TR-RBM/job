@@ -75,11 +75,15 @@ pub fn locked() -> Guard {
     Guard(guard)
 }
 
-fn placed(row: &Row) -> usize {
+fn place(state: &str) -> usize {
     STATES
         .iter()
-        .position(|state| *state == row.state)
+        .position(|known| *known == state)
         .unwrap_or(STATES.len())
+}
+
+fn placed(row: &Row) -> usize {
+    place(row.state)
 }
 
 fn unconfirmed(job: &Job) -> bool {
@@ -96,6 +100,12 @@ impl Index {
             Some(started) => (Some(started), revision + 1),
             None => (None, revision),
         }
+    }
+
+    fn holds(&self, id: u64) -> bool {
+        self.live.contains_key(&id)
+            || self.ended.contains_key(&id)
+            || self.outside.contains_key(&id)
     }
 
     fn known(&self, id: u64) -> u64 {
@@ -248,23 +258,39 @@ pub fn observe(store: &Store, job: &Job) {
     }
 }
 
-pub fn learn(store: &Store, job: &Job) {
+/// What a row says about the start of an ended Job, read from the Job's folder.
+///
+pub fn confirmation(store: &Store, job: &Job) -> Value {
+    confirmed::read(&store.supervised(job.id), job)
+        .as_ref()
+        .map_or_else(|| confirmed::absent(job), confirmed::short)
+}
+
+pub fn learn(job: &Job, confirmation: Value) {
     if !job.state.terminal() {
         return;
     }
     let mut index = locked();
-    if index.live.contains_key(&job.id)
-        || index.ended.contains_key(&job.id)
-        || index.outside.contains_key(&job.id)
-    {
+    if index.holds(job.id) {
         return;
     }
     let revision = index.revision(job);
-    let read = confirmed::read(&store.supervised(job.id), job);
-    let short = read
-        .as_ref()
-        .map_or_else(|| confirmed::absent(job), confirmed::short);
-    index.enter(Arc::new(Row::of(job, revision, None, short)));
+    index.enter(Arc::new(Row::of(job, revision, None, confirmation)));
+}
+
+/// Counts ended Jobs by state without keeping a row of them, as `enter` leaves the Jobs that
+/// fall out of its bound.
+///
+pub fn count<'a>(ended: impl Iterator<Item = (u64, &'a crate::model::State)>) {
+    let mut index = locked();
+    for (id, state) in ended {
+        if index.holds(id) {
+            continue;
+        }
+        let state = place(crate::operations::journal::state_name(state));
+        index.outside.insert(id, state);
+        index.counted(state, true);
+    }
 }
 
 pub fn learned(store: &Store, job: &Job) {

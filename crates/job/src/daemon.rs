@@ -21,6 +21,7 @@ use crate::procs;
 use crate::resources::{MILLI, Vector, format_cores};
 use crate::schedule::{self, Candidate, Lane, Occupant, Placement, QueueHold};
 use crate::shim::now_ms;
+use crate::statelog::service::Ended;
 use crate::store::Store;
 use crate::units::{format_bytes, format_duration_ms};
 
@@ -33,6 +34,7 @@ const ORDERING_WRITE_EVERY: Duration = Duration::from_secs(1);
 const REMOTE_PIDS: u64 = 64;
 const OWN_IMAGE: &str = "/proc/self/exe";
 const ENDED_PER_LOCK: usize = 64;
+const COUNTED_PER_LOCK: usize = 4096;
 
 #[derive(Default)]
 struct Watched {
@@ -785,15 +787,24 @@ impl Daemon {
     fn learn_ended(
         &mut self,
         id: u64,
-        read: Option<Job>,
+        read: Option<(Job, serde_json::Value)>,
         starts: &mut Vec<(u64, crate::operations::journal::Start)>,
     ) -> bool {
         if self.jobs.contains_key(&id) {
             return false;
         }
-        let known = self.store.recorded(id);
-        let Some(job) = read.filter(|_| known != crate::store::Recorded::Absent) else {
-            if known != crate::store::Recorded::Absent {
+        let known = self.store.holds(id);
+        let read = read.and_then(|(job, confirmation)| {
+            if job.state.terminal() {
+                return Some((job, confirmation));
+            }
+            // The Job may have ended after its record was read outside the lock.
+            let job = self.store.read_job(id)?;
+            let confirmation = crate::clientif::index::confirmation(&self.store, &job);
+            Some((job, confirmation))
+        });
+        let Some((job, confirmation)) = read.filter(|_| known) else {
+            if known {
                 crate::service::log::warning(&format!(
                     "job daemon: {}",
                     crate::service::message(
@@ -806,7 +817,7 @@ impl Daemon {
         };
         starts.extend(crate::operations::journal::learn(&job));
         if job.state.terminal() {
-            crate::clientif::index::learn(&self.store, &job);
+            crate::clientif::index::learn(&job, confirmation);
             return false;
         }
         crate::service::log::warning(&format!(
@@ -5841,7 +5852,7 @@ fn respond(shared: &Shared, request: Request) -> Response {
     crate::durability::failpoint("request-crash");
     crate::durability::failpoint::panics("request-panic");
     if reads_ended(&request) {
-        caught_up(shared);
+        crate::service::unfinished::awaited();
     }
     let arrival = crate::pacing::TURNS.arrive();
     let mut daemon = shared.daemon.lock().unwrap_or_else(|p| p.into_inner());
@@ -7545,36 +7556,67 @@ fn finish<L>(shared: &Arc<Shared>, deadline: std::time::Instant, lock: L, root: 
     std::process::exit(0);
 }
 
-pub fn caught_up(shared: &Shared) {
-    crate::statelog::service::warm();
+/// Learns the ended Jobs. The records of the newest are read, newest first; of the others the
+/// archive's index tells all that is kept of them.
+///
+fn caught_up(shared: &Shared) {
+    let loaded = crate::statelog::service::warm();
     let Some(read_at_start) = crate::service::unfinished::claim() else {
         return;
     };
-    let ids: Vec<u64> = shared
-        .daemon
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .store
-        .job_ids()
-        .into_iter()
-        .filter(|id| !read_at_start.contains(id))
-        .collect();
-    let mut starts = Vec::new();
-    let mut adopted = false;
+    if !loaded {
+        crate::service::unfinished::complete();
+        return;
+    }
     let store = shared
         .daemon
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .store
         .clone();
+    let ids: Vec<u64> = store
+        .job_ids()
+        .into_iter()
+        .filter(|id| !read_at_start.contains(id))
+        .collect();
+    let (counted, ids) = divided(
+        ids,
+        crate::statelog::service::ended().unwrap_or_default(),
+        crate::clientif::index::bound(),
+        now_ms().saturating_sub(crate::operations::journal::WAIT_WINDOW_MS),
+    );
+    for chunk in counted.chunks(COUNTED_PER_LOCK) {
+        let daemon = shared.daemon.lock().unwrap_or_else(|p| p.into_inner());
+        let present: Vec<_> = chunk
+            .iter()
+            .filter(|ended| !daemon.jobs.contains_key(&ended.id) && store.holds(ended.id))
+            .collect();
+        crate::operations::journal::note(
+            present
+                .iter()
+                .map(|ended| (ended.id, ended.attempt, &ended.state)),
+        );
+        crate::clientif::index::count(present.iter().map(|ended| (ended.id, &ended.state)));
+        drop(daemon);
+        crate::pacing::TURNS.give_way();
+    }
+    let mut starts = Vec::new();
+    let mut adopted = false;
     for chunk in ids.chunks(ENDED_PER_LOCK) {
-        let read: Vec<Option<Job>> = chunk.iter().map(|&id| store.read_job(id)).collect();
+        let read: Vec<Option<(Job, serde_json::Value)>> = chunk
+            .iter()
+            .map(|&id| {
+                let job = store.read_job(id)?;
+                let confirmation = crate::clientif::index::confirmation(&store, &job);
+                Some((job, confirmation))
+            })
+            .collect();
         let mut daemon = shared.daemon.lock().unwrap_or_else(|p| p.into_inner());
         for (&id, job) in chunk.iter().zip(read) {
             adopted |= daemon.learn_ended(id, job, &mut starts);
         }
         drop(daemon);
-        std::thread::yield_now();
+        crate::pacing::TURNS.give_way();
     }
     crate::operations::journal::learned(starts);
     crate::service::unfinished::complete();
@@ -7586,6 +7628,33 @@ pub fn caught_up(shared: &Shared) {
             .admit_later(now_ms());
         shared.changed.notify_all();
     }
+}
+
+/// Splits the Jobs a start has not read into the ended ones that only count and the IDs whose
+/// records are read: every Job the archive's index does not describe, then, newest first, the
+/// `rows` newest ended ones, or more if they finished since `recent_ms` and their starts are kept.
+fn divided(
+    ids: Vec<u64>,
+    mut ended: Vec<Ended>,
+    rows: usize,
+    recent_ms: u64,
+) -> (Vec<Ended>, Vec<u64>) {
+    let wanted: std::collections::HashSet<u64> = ids.iter().copied().collect();
+    ended.retain(|ended| wanted.contains(&ended.id));
+    ended.sort_unstable_by_key(|ended| std::cmp::Reverse((ended.finished_ms, ended.id)));
+    let newest = ended
+        .partition_point(|ended| ended.finished_ms >= recent_ms)
+        .min(crate::operations::journal::WAIT_SAMPLES)
+        .max(rows.min(ended.len()));
+    let counted = ended.split_off(newest);
+    let described: std::collections::HashSet<u64> =
+        ended.iter().chain(&counted).map(|ended| ended.id).collect();
+    let read = ids
+        .into_iter()
+        .filter(|id| !described.contains(id))
+        .chain(ended.iter().map(|ended| ended.id))
+        .collect();
+    (counted, read)
 }
 
 fn keep_budget(shared: &Shared) {
@@ -7837,6 +7906,48 @@ fn identity_account(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ended(id: u64, finished_ms: u64) -> Ended {
+        Ended {
+            id,
+            attempt: 1,
+            finished_ms,
+            state: State::Succeeded,
+        }
+    }
+
+    #[test]
+    fn a_start_reads_the_newest_rows_and_what_ended_within_the_window() {
+        let all = || {
+            vec![
+                ended(1, 999),
+                ended(2, 1000),
+                ended(3, 1001),
+                ended(4, 1002),
+            ]
+        };
+        let (counted, read) = divided(vec![1, 2, 3, 4, 9], all(), 2, 1000);
+        assert_eq!(counted, [ended(1, 999)]);
+        assert_eq!(read, [9, 4, 3, 2]);
+        let (counted, read) = divided(vec![1, 2, 3, 4], all(), 2, 5000);
+        assert_eq!(counted, [ended(2, 1000), ended(1, 999)]);
+        assert_eq!(read, [4, 3]);
+        let (counted, read) = divided(vec![2, 4], all(), 9, 0);
+        assert_eq!((counted.len(), read), (0, vec![4, 2]));
+    }
+
+    #[test]
+    fn a_clock_set_back_does_not_make_a_start_read_every_record() {
+        let many = crate::operations::journal::WAIT_SAMPLES as u64 + 10;
+        let (counted, read) = divided(
+            (1..=many).collect(),
+            (1..=many).map(|id| ended(id, id)).collect(),
+            2,
+            0,
+        );
+        assert_eq!(counted.len(), 10);
+        assert_eq!(read.len(), crate::operations::journal::WAIT_SAMPLES);
+    }
 
     fn roles(uid: u32) -> crate::users::Role {
         match uid {
