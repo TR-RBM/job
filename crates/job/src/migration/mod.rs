@@ -618,8 +618,10 @@ fn inventory_tree(
                 Path::new("daemon.lock"),
                 Path::new(crate::service::startlock::FILE),
                 Path::new(crate::service::record::FILE),
+                Path::new(crate::statelog::reserve::NAME),
             ]
             .contains(&path.as_path()))
+            || path == Path::new("log").join(crate::statelog::segment::SPARE)
             || kind.is_socket()
         {
             continue;

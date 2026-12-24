@@ -636,6 +636,25 @@ fn explicit_kernel_limits_do_not_create_requests_and_cpu_quota_throttles() {
 
 #[test]
 #[ignore = "requires a writable delegated cgroup; run through job"]
+fn a_job_whose_forks_the_kernel_refuses_is_stopped_while_it_runs() {
+    let service = Service::start("refused-forks");
+    let id = service.ok(&[
+        "submit",
+        "--pids",
+        "20",
+        "--",
+        "for i in $(seq 50); do sleep 600 & done; sleep 600",
+    ]);
+    let waited = service.cli(&["wait", &id, "--timeout", "60s"]);
+    let answer = String::from_utf8_lossy(&waited.stdout);
+    assert!(
+        answer.contains("stopped: reached 20 processes, its limit"),
+        "{answer}"
+    );
+}
+
+#[test]
+#[ignore = "requires a writable delegated cgroup; run through job"]
 fn resource_default_overrides_unlimited_unset_and_restart_remain_explicit() {
     let mut service = Service::start("resource-defaults");
     service.ok(&[

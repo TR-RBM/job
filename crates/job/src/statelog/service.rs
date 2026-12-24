@@ -287,13 +287,20 @@ fn place(root: &Path, name: &str) -> io::Result<Arc<Directory>> {
     Ok(Arc::new(Directory::open(&path)?))
 }
 
-fn settings() -> Settings {
-    let mut settings = Settings::default();
-    let asked = std::env::var(SEGMENT_VARIABLE)
+fn segment_asked() -> Option<u64> {
+    std::env::var(SEGMENT_VARIABLE)
         .ok()
         .and_then(|text| text.parse::<u64>().ok())
-        .filter(|size| *size >= 2 * BLOCK as u64 && size.is_multiple_of(BLOCK as u64));
-    if let Some(size) = asked {
+        .filter(|size| *size >= 2 * BLOCK as u64 && size.is_multiple_of(BLOCK as u64))
+}
+
+pub fn keep_space(root: &Path) {
+    super::reserve::open(root, segment_asked().unwrap_or(super::segment::SEGMENT));
+}
+
+fn settings() -> Settings {
+    let mut settings = Settings::default();
+    if let Some(size) = segment_asked() {
         settings.writer.segment = size;
         settings.archive = size;
         crate::service::log::info(&format!(
@@ -639,6 +646,11 @@ pub fn detach(stop: Option<Value>) -> io::Result<()> {
         return Ok(());
     };
     drop(guard);
+    while let Err(error) = held.ended() {
+        if !super::disk::full(&error) || !super::reserve::given(1) {
+            return Err(error);
+        }
+    }
     held.snapshotted(stop)
 }
 
@@ -1155,7 +1167,16 @@ impl Held {
         if fresh.is_empty() {
             return Ok(());
         }
-        self.log.archive_all(&fresh).map_err(refused)?;
+        self.log.archive_all(&fresh).map_err(|refusal| {
+            if refusal.full() {
+                io::Error::new(
+                    io::ErrorKind::StorageFull,
+                    format!("the state log refused: {refusal:?}"),
+                )
+            } else {
+                refused(refusal)
+            }
+        })?;
         crate::durability::failpoint("end-after-archive");
         for (meta, _) in &fresh {
             self.appended(

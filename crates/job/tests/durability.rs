@@ -1259,6 +1259,168 @@ fn durable_outcome_waits_until_a_full_disk_has_space_again() {
     within("the supervisor stayed", || !supervisor.lives());
 }
 
+const STATE_DISK: &str = "mount -t tmpfs -o size=48m,mode=700 tmpfs \"$1\"";
+
+/// The service with its whole state on a small file system of its own, seen from outside through its root.
+fn on_a_small_disk(name: &str, through: &[&str]) -> Option<Daemon> {
+    let mut daemon = Daemon::start(name);
+    daemon.stop();
+    if !mounts(STATE_DISK, &daemon.state) {
+        return None;
+    }
+    let config = daemon.base.join("config.toml");
+    let small = std::fs::read_to_string(&config).unwrap()
+        + "[audit]\nkeep_files = 0\nrotate_bytes = 6000\n[events]\nkeep_files = 3\nrotate_bytes = 6000\n";
+    std::fs::write(&config, small).unwrap();
+    let mut command = behind(STATE_DISK, &daemon.state);
+    command
+        .args(through)
+        .arg(env!("CARGO_BIN_EXE_job"))
+        .current_dir(&daemon.base);
+    if through.is_empty() {
+        command.arg("daemon");
+    }
+    daemon.child = Daemon::spawn_as(command, &daemon.base, "");
+    daemon.state = PathBuf::from(format!(
+        "/proc/{}/root{}",
+        daemon.child.id(),
+        daemon.state.display()
+    ));
+    daemon.ready();
+    Some(daemon)
+}
+
+fn reserve(daemon: &Daemon) -> usize {
+    std::fs::read_dir(daemon.state.join("reserve"))
+        .unwrap()
+        .count()
+}
+
+fn filled(daemon: &Daemon) -> PathBuf {
+    let fill = daemon.state.join("fill");
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&fill)
+        .unwrap();
+    for size in [1 << 20, 4096] {
+        while file.write_all(&vec![1; size]).is_ok() {}
+    }
+    fill
+}
+
+#[test]
+fn durable_state_on_a_full_disk_keeps_the_service_and_the_outcomes() {
+    let Some(mut daemon) = on_a_small_disk("full-state", &[]) else {
+        return;
+    };
+    let ends = "while [ ! -e go ]; do sleep 0.05; done; exit 7";
+    let running = submitted(&daemon, &[], ends);
+    daemon.until(&running, &["Running"]);
+    let twice = format!("echo run >> again; [ $(wc -l < again) = 1 ] || sleep 600; {ends}");
+    let again = submitted(&daemon, &["--restart", "always"], &twice);
+    daemon.until(&again, &["Running"]);
+    let held: Vec<String> = (0..100)
+        .map(|_| daemon.ok(&["create", "--", "true"]))
+        .collect();
+    let fill = filled(&daemon);
+    for id in &held {
+        daemon.ok(&["release", id]);
+        assert!(
+            daemon.child.try_wait().unwrap().is_none(),
+            "the service ended: {}",
+            std::fs::read_to_string(daemon.base.join("daemon.err")).unwrap()
+        );
+    }
+    let waits = daemon.status(&held[0]);
+    assert_eq!(waits["state"], "Queued");
+    let why = waits["waited_for"].as_str().unwrap();
+    assert!(why.contains("the disk of the state directory"), "{why}");
+    std::fs::write(daemon.work.join("go"), "").unwrap();
+    let refused = daemon.job(&["submit", "--", "true"]);
+    let said = String::from_utf8_lossy(&refused.stderr).into_owned();
+    assert_eq!(refused.status.code(), Some(125), "{said}");
+    assert!(said.contains("no new Job is taken"), "{said}");
+    let ended = daemon.until(&again, &["Succeeded", "Failed", "Lost"]);
+    assert_eq!(ended["result"]["exit_code"], 7);
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(daemon.status(&again)["attempt"], 1);
+    std::fs::remove_file(fill).unwrap();
+    let new = daemon.ok(&["submit", "--", "true"]);
+    let ends = ["Succeeded", "Failed", "Lost"];
+    assert_eq!(daemon.until(&running, &ends)["result"]["exit_code"], 7);
+    for id in held.iter().chain([&new]) {
+        assert_eq!(daemon.until(id, &ends)["state"], "Succeeded", "Job {id}");
+    }
+    within("the Job was not started again", || {
+        daemon.status(&again)["attempt"] == 2
+    });
+    within("the reserve was not taken again", || reserve(&daemon) == 64);
+    let errors = std::fs::read_to_string(daemon.base.join("daemon.err")).unwrap();
+    assert!(
+        !errors.contains("cannot write the event record"),
+        "{errors}"
+    );
+    assert!(daemon.job(&["audit", "--verify"]).status.success());
+}
+
+/// Runs the service, and once more after it was killed, in the same process as seen from outside.
+const TWICE: &str = "\"$0\" daemon & echo $! > first; wait; \
+                     while [ -e hold ]; do sleep 0.05; done; exec \"$0\" daemon";
+
+#[test]
+fn durable_start_on_a_full_disk_uses_the_reserve() {
+    let Some(daemon) = on_a_small_disk("full-start", &["sh", "-c", TWICE]) else {
+        return;
+    };
+    let mut daemon = daemon;
+    let held = daemon.ok(&["create", "--", "true"]);
+    let fill = filled(&daemon);
+    let first = std::fs::read_to_string(daemon.base.join("first")).unwrap();
+    job_sys::process::kill(first.trim().parse().unwrap(), libc::SIGKILL).unwrap();
+    std::fs::remove_file(daemon.state.join("daemon.sock")).unwrap();
+    daemon.ready();
+    assert_eq!(daemon.status(&held)["state"], "Held");
+    assert!(reserve(&daemon) < 64);
+    daemon.ok(&["release", &held]);
+    assert_eq!(daemon.status(&held)["state"], "Queued");
+    std::fs::remove_file(fill).unwrap();
+    let ended = daemon.until(&held, &["Succeeded", "Failed", "Lost"]);
+    assert_eq!(ended["state"], "Succeeded");
+    within("the reserve was not taken again", || reserve(&daemon) == 64);
+}
+
+#[test]
+fn durable_stop_on_a_full_disk_without_a_reserve_ends_and_loses_nothing() {
+    let Some(mut daemon) = on_a_small_disk("full-stop", &["sh", "-c", TWICE]) else {
+        return;
+    };
+    let held = daemon.ok(&["create", "--", "true"]);
+    let ran = daemon.ok(&["submit", "--", "true"]);
+    daemon.until(&ran, &["Succeeded"]);
+    let fill = filled(&daemon);
+    for piece in std::fs::read_dir(daemon.state.join("reserve")).unwrap() {
+        let _ = std::fs::remove_file(piece.unwrap().path());
+    }
+    let _ = std::fs::remove_file(daemon.state.join("log/spare"));
+    filled(&daemon);
+    let first = std::fs::read_to_string(daemon.base.join("first")).unwrap();
+    let first: i32 = first.trim().parse().unwrap();
+    std::fs::write(daemon.base.join("hold"), "").unwrap();
+    job_sys::process::kill(first, libc::SIGTERM).unwrap();
+    let begun = Instant::now();
+    while job_sys::process::kill(first, 0).is_ok() {
+        assert!(begun.elapsed() < Duration::from_secs(30), "the stop hangs");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::fs::remove_file(fill).unwrap();
+    std::fs::remove_file(daemon.base.join("hold")).unwrap();
+    daemon.ready();
+    assert_eq!(daemon.status(&held)["state"], "Held");
+    assert_eq!(daemon.status(&ran)["state"], "Succeeded");
+    assert!(daemon.job(&["audit", "--verify"]).status.success());
+}
+
 #[test]
 fn durable_final_record_write_is_retried() {
     let daemon = Daemon::with_failpoint("final-save", "finalize-save@1");

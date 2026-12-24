@@ -1,9 +1,11 @@
 use std::collections::VecDeque;
+use std::io::ErrorKind;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
-use super::disk::Disk;
+use super::disk::{self, Disk};
 use super::frame::{self, BLOCK, MAX_ENTRY, Refused, Segment};
 use super::segment::{self, Active, SEGMENT};
 
@@ -27,6 +29,8 @@ impl Default for Settings {
 pub struct Hooks {
     pub abort: Arc<dyn Fn(&str) + Send + Sync>,
     pub salt: Box<dyn FnMut() -> u64 + Send>,
+    /// Asked for this many bytes when the disk is full. True when it freed them.
+    pub relief: Arc<dyn Fn(u64) -> bool + Send + Sync>,
 }
 
 pub fn random() -> u64 {
@@ -47,6 +51,7 @@ impl Default for Hooks {
                 std::process::abort();
             }),
             salt: Box::new(random),
+            relief: Arc::new(super::reserve::given),
         }
     }
 }
@@ -125,6 +130,31 @@ fn waited(shared: &Shared, ticket: u64) -> Result<(), Stopped> {
     }
 }
 
+struct Failure {
+    /// The bytes that did not fit, when that was the reason.
+    full: Option<u64>,
+    reason: String,
+}
+
+impl From<String> for Failure {
+    fn from(reason: String) -> Failure {
+        Failure { full: None, reason }
+    }
+}
+
+fn failed(what: &str, bytes: u64, error: &std::io::Error) -> Failure {
+    Failure {
+        full: disk::full(error).then_some(bytes),
+        reason: format!("cannot {what}: {error}"),
+    }
+}
+
+/// How long the writer waits for space before it tries again, at first and at most.
+const SPACE_AGAIN: (Duration, Duration) = (Duration::from_millis(500), Duration::from_secs(30));
+
+/// How often it looks meanwhile whether the service stops.
+const LOOK: Duration = Duration::from_millis(100);
+
 struct Flusher<D> {
     disk: D,
     shared: Arc<Shared>,
@@ -132,7 +162,10 @@ struct Flusher<D> {
     next_lsn: u64,
     settings: Settings,
     salt: Box<dyn FnMut() -> u64 + Send>,
+    relief: Arc<dyn Fn(u64) -> bool + Send + Sync>,
     buffer: Vec<u8>,
+    spare: bool,
+    spare_tried: Option<Instant>,
 }
 
 impl<D: Disk> Flusher<D> {
@@ -175,22 +208,63 @@ impl<D: Disk> Flusher<D> {
         Ok(Some(queue.entries.drain(..count).collect()))
     }
 
-    fn flushed(&mut self, entries: &[(u8, Vec<u8>)]) -> Result<(), String> {
+    fn next_segment(&mut self) -> Result<(), Failure> {
+        let header = Segment {
+            number: self.active.header.number + 1,
+            salt: (self.salt)(),
+            first_lsn: self.next_lsn,
+        };
+        let create = |disk: &D| segment::create(disk, header, self.settings.segment);
+        let made = if self.spare {
+            match segment::from_spare(&self.disk, header) {
+                Err(segment::Refusal::Disk(error)) if error.kind() == ErrorKind::NotFound => {
+                    self.spare = false;
+                    create(&self.disk)
+                }
+                done => done,
+            }
+        } else {
+            create(&self.disk)
+        };
+        let bytes = if self.spare {
+            BLOCK as u64
+        } else {
+            self.settings.segment
+        };
+        made.map_err(|refusal| match refusal {
+            segment::Refusal::Disk(error) => failed("create the next segment", bytes, &error),
+            other => Failure::from(format!("cannot create the next segment: {other:?}")),
+        })?;
+        self.spare = false;
+        self.spare_tried = None;
+        self.active = Active {
+            header,
+            offset: BLOCK as u64,
+            size: self.settings.segment,
+        };
+        Ok(())
+    }
+
+    /// Keeps the next segment ready while there is space for it. Without it the log goes on as long as
+    /// a segment can be created when it is needed.
+    fn prepare(&mut self) {
+        if self.spare
+            || self
+                .spare_tried
+                .is_some_and(|tried| tried.elapsed() < SPACE_AGAIN.1)
+        {
+            return;
+        }
+        self.spare_tried = Some(Instant::now());
+        self.spare = segment::spare(&self.disk, self.settings.segment).unwrap_or(false);
+    }
+
+    fn flushed(&mut self, entries: &[(u8, Vec<u8>)]) -> Result<(), Failure> {
         let size = frame::group_size(entries.iter().map(|(_, body)| body.len()))
-            .ok_or("a group too large to measure")? as u64;
+            .ok_or_else(|| Failure::from("a group too large to measure".to_owned()))?
+            as u64;
         if self.active.offset + size > self.active.size {
-            let header = Segment {
-                number: self.active.header.number + 1,
-                salt: (self.salt)(),
-                first_lsn: self.next_lsn,
-            };
-            segment::create(&self.disk, header, self.settings.segment)
-                .map_err(|refusal| format!("cannot create the next segment: {refusal:?}"))?;
-            self.active = Active {
-                header,
-                offset: BLOCK as u64,
-                size: self.settings.segment,
-            };
+            self.next_segment()?;
         }
         let borrowed: Vec<(u8, &[u8])> = entries
             .iter()
@@ -207,29 +281,18 @@ impl<D: Disk> Flusher<D> {
         let name = segment::name(self.active.header.first_lsn);
         self.disk
             .write(&name, self.active.offset, &self.buffer)
-            .map_err(|error| format!("cannot write {name}: {error}"))?;
+            .map_err(|error| failed(&format!("write {name}"), size, &error))?;
         self.disk
             .sync(&name)
-            .map_err(|error| format!("cannot sync {name}: {error}"))?;
+            .map_err(|error| failed(&format!("sync {name}"), size, &error))?;
         self.active.offset += self.buffer.len() as u64;
         self.next_lsn = next;
         Ok(())
     }
 
-    fn rolled(&mut self) -> Result<(), String> {
+    fn rolled(&mut self) -> Result<(), Failure> {
         if self.active.offset > BLOCK as u64 {
-            let header = Segment {
-                number: self.active.header.number + 1,
-                salt: (self.salt)(),
-                first_lsn: self.next_lsn,
-            };
-            segment::create(&self.disk, header, self.settings.segment)
-                .map_err(|refusal| format!("cannot create the next segment: {refusal:?}"))?;
-            self.active = Active {
-                header,
-                offset: BLOCK as u64,
-                size: self.settings.segment,
-            };
+            self.next_segment()?;
         }
         let asked = locked(&self.shared.queue).rolls;
         self.shared
@@ -237,16 +300,83 @@ impl<D: Disk> Flusher<D> {
         Ok(())
     }
 
-    fn run(&mut self) -> Result<(), String> {
-        while let Some(entries) = self.taken()? {
-            if entries.is_empty() {
-                self.rolled()?;
+    /// A write that failed for want of space is done again as a whole: it goes to the same place, and
+    /// nobody was told that it is durable.
+    fn with_space(
+        &mut self,
+        mut work: impl FnMut(&mut Self) -> Result<(), Failure>,
+    ) -> Result<(), String> {
+        let mut wait = None;
+        loop {
+            let failure = match work(self) {
+                Ok(()) => {
+                    if wait.is_some() {
+                        crate::service::log::info(&super::messages::message(
+                            "the state log can be written again",
+                            &[],
+                        ));
+                    }
+                    return Ok(());
+                }
+                Err(failure) => failure,
+            };
+            let Some(bytes) = failure.full else {
+                return Err(failure.reason);
+            };
+            if (self.relief)(bytes) {
                 continue;
             }
-            self.flushed(&entries)?;
+            let pause = match wait {
+                Some(before) => SPACE_AGAIN.1.min(2 * before),
+                None => {
+                    crate::service::log::warning(&super::messages::message(
+                        "the state log cannot be written, because the disk is full; it is tried again until there is space: {reason}",
+                        &[("reason", failure.reason.clone())],
+                    ));
+                    SPACE_AGAIN.0
+                }
+            };
+            wait = Some(pause);
+            if !self.waited(pause) {
+                return Err(failure.reason);
+            }
+        }
+    }
+
+    /// False when the service stops meanwhile.
+    fn waited(&self, pause: Duration) -> bool {
+        let until = Instant::now() + pause;
+        let mut queue = locked(&self.shared.queue);
+        loop {
+            if queue.stopping || !super::reserve::waits() {
+                return false;
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return true;
+            }
+            queue = self
+                .shared
+                .more
+                .wait_timeout(queue, left.min(LOOK))
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .0;
+        }
+    }
+
+    fn run(&mut self) -> Result<(), String> {
+        self.prepare();
+        while let Some(entries) = self.taken()? {
+            if entries.is_empty() {
+                self.with_space(Self::rolled)?;
+                self.prepare();
+                continue;
+            }
+            self.with_space(|flusher| flusher.flushed(&entries))?;
             let durable = self.next_lsn - 1;
             self.shared
                 .published(|| self.shared.durable.store(durable, Ordering::Release));
+            self.prepare();
         }
         Ok(())
     }
@@ -297,7 +427,10 @@ impl Writer {
             next_lsn,
             settings,
             salt: hooks.salt,
+            relief: hooks.relief,
             buffer: Vec::new(),
+            spare: false,
+            spare_tried: None,
         };
         let abort = hooks.abort;
         let thread = std::thread::Builder::new()

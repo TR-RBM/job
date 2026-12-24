@@ -246,6 +246,11 @@ pub fn save_result(store: &Store, id: u64, result: &ShimResult) {
         if dropped(store, id, result.attempt) {
             return;
         }
+        if crate::statelog::disk::full(&error)
+            && crate::statelog::reserve::given_beside(&store.root)
+        {
+            continue;
+        }
         let failed = format!("{}: {error}", super::message("cannot write the result"));
         if store.load_result(id).as_ref() == Some(&held) {
             crate::service::log::warning(&failed);

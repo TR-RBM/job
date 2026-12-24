@@ -225,6 +225,9 @@ fn files(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     fn scan(base: &Path, directory: &Path, files: &mut BTreeMap<PathBuf, Vec<u8>>) {
         for entry in fs::read_dir(directory).unwrap() {
             let entry = entry.unwrap();
+            if entry.file_name() == "reserve" || entry.file_name() == "spare" {
+                continue;
+            }
             if entry.file_type().unwrap().is_dir() {
                 scan(base, &entry.path(), files);
             } else if entry.file_type().unwrap().is_file()

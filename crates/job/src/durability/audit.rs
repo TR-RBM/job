@@ -122,6 +122,7 @@ struct Journal {
     first_seq: Option<u64>,
     settings: Settings,
     torn: bool,
+    rotation: Option<super::Rotation>,
     window_ms: u64,
     events: u32,
     suppressed: u64,
@@ -261,6 +262,10 @@ fn last_line(bytes: &[u8]) -> Option<&[u8]> {
 
 static GROUP: crate::pacing::Group = crate::pacing::Group::new();
 static JOURNAL: Mutex<Option<Journal>> = Mutex::new(None);
+/// Requests that bring new work. They are refused on a full disk, so their lines take nothing from
+/// the reserve.
+const NEW_WORK: &[&str] = &["submit", "create", "edit", "retry"];
+
 static WRITABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 pub fn writable() -> bool {
@@ -375,6 +380,7 @@ impl Journal {
             first_seq: found.first().map(|entry| entry.seq),
             settings,
             torn: false,
+            rotation: None,
             window_ms: 0,
             events: 0,
             suppressed: 0,
@@ -429,8 +435,9 @@ impl Journal {
         }
         let head = head_after(&line);
         line.push(b'\n');
+        let (length, torn) = (self.file.metadata()?.len(), self.torn);
         if let Err(error) = self.put(&line) {
-            self.torn = true;
+            self.torn = !super::taken_back(&self.file, length, &error) || torn;
             return Err(error);
         }
         self.head = head;
@@ -445,31 +452,46 @@ impl Journal {
     }
 
     fn rotate(&mut self) -> io::Result<()> {
-        let first = self.first_seq.unwrap_or(self.next_seq);
-        let closed = format!("{first}.jsonl");
-        crate::pacing::data(&self.file)?;
-        GROUP.covered(self.lines);
-        fs::rename(self.directory.join(CURRENT), self.directory.join(&closed))?;
-        let mut files = rotated(&self.directory)?;
-        let mut dropped = Vec::new();
-        while self.settings.keep_files > 0
-            && files.len() + 1 > self.settings.keep_files as usize
-            && !files.is_empty()
-        {
-            let oldest = files.remove(0);
-            fs::remove_file(self.directory.join(format!("{oldest}.jsonl")))?;
-            dropped.push(oldest);
+        let mut rotation = match self.rotation.take() {
+            Some(begun) => begun,
+            None => {
+                let first = self.first_seq.unwrap_or(self.next_seq);
+                let closed = format!("{first}.jsonl");
+                crate::pacing::data(&self.file)?;
+                GROUP.covered(self.lines);
+                fs::rename(self.directory.join(CURRENT), self.directory.join(&closed))?;
+                super::Rotation::of(closed)
+            }
+        };
+        let done = self.finish_rotation(&mut rotation);
+        if done.is_err() {
+            self.rotation = Some(rotation);
         }
-        self.file = append_only(&self.directory.join(CURRENT))?;
-        self.size = 0;
-        self.first_seq = None;
+        done
+    }
+
+    /// What follows the renaming. It can be done again after a failure.
+    fn finish_rotation(&mut self, rotation: &mut super::Rotation) -> io::Result<()> {
+        if !rotation.opened {
+            self.file = append_only(&self.directory.join(CURRENT))?;
+            self.size = 0;
+            self.first_seq = None;
+            self.torn = false;
+            rotation.opened = true;
+        }
         sync(&self.directory)?;
-        let remaining = files.first().copied().unwrap_or(self.next_seq);
+        let mut dropped = rotated(&self.directory)?;
+        let kept = match self.settings.keep_files {
+            0 => usize::MAX,
+            most => most as usize - 1,
+        };
+        let remaining = dropped.split_off(dropped.len().saturating_sub(kept));
+        let remaining = remaining.first().copied().unwrap_or(self.next_seq);
         let entry = Entry {
             seq: self.next_seq,
             at_ms: crate::shim::now_ms(),
             action: "audit-rotation".to_owned(),
-            target: Some(closed),
+            target: Some(rotation.closed.clone()),
             peer_uid: None,
             peer_pid: None,
             session: None,
@@ -485,7 +507,12 @@ impl Journal {
             phase: None,
             truncated: false,
         };
-        self.write(&entry)
+        self.write(&entry)?;
+        super::removed(
+            &self.directory,
+            dropped.iter().map(|first| format!("{first}.jsonl")),
+        );
+        Ok(())
     }
 
     fn later(&mut self, entry: Entry, seq: Option<u64>) -> io::Result<u64> {
@@ -498,15 +525,25 @@ impl Journal {
     fn append(&mut self, mut entry: Entry, seq: Option<u64>) -> io::Result<u64> {
         entry.seq = seq.unwrap_or(self.next_seq);
         let length = serde_json::to_vec(&entry)?.len() as u64 + 1;
-        if self.size > 0 && self.size + length > self.settings.rotate_bytes {
-            self.rotate()?;
+        let brings_work = NEW_WORK.contains(&entry.action.as_str());
+        let kept = |write: &mut dyn FnMut() -> io::Result<()>| {
+            if brings_work {
+                write()
+            } else {
+                crate::statelog::reserve::used_for(write)
+            }
+        };
+        if self.rotation.is_some()
+            || self.size > 0 && self.size + length > self.settings.rotate_bytes
+        {
+            kept(&mut || self.rotate())?;
             entry.seq = seq.unwrap_or(self.next_seq);
         }
-        let written = self.write(&entry);
+        let written = kept(&mut || self.write(&entry));
         WRITABLE.store(written.is_ok(), std::sync::atomic::Ordering::Relaxed);
         written?;
         if self.since_checkpoint >= CHECKPOINT_EVERY {
-            self.checkpoint()?;
+            let _ = kept(&mut || self.checkpoint()).inspect_err(complain);
         }
         Ok(entry.seq)
     }

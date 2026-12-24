@@ -9,6 +9,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 const SECTOR: u64 = 512;
+const CHUNK: usize = 1 << 20;
 
 pub trait Disk {
     fn create(&self, name: &str) -> io::Result<()>;
@@ -20,9 +21,25 @@ pub trait Disk {
     fn read(&self, name: &str) -> io::Result<Vec<u8>>;
     fn read_at(&self, name: &str, offset: u64, length: usize) -> io::Result<Vec<u8>>;
     fn list(&self) -> io::Result<Vec<String>>;
+
+    /// Extends a file with zeros to this size, on space that later writes to it can use.
+    ///
+    fn fill(&self, name: &str, from: u64, size: u64) -> io::Result<()> {
+        let zeros = vec![0u8; CHUNK];
+        let mut at = from;
+        while at < size {
+            let length = (size - at).min(CHUNK as u64) as usize;
+            self.write(name, at, &zeros[..length])?;
+            at += length as u64;
+        }
+        Ok(())
+    }
 }
 
 impl<D: Disk> Disk for std::sync::Arc<D> {
+    fn fill(&self, name: &str, from: u64, size: u64) -> io::Result<()> {
+        (**self).fill(name, from, size)
+    }
     fn create(&self, name: &str) -> io::Result<()> {
         (**self).create(name)
     }
@@ -85,6 +102,13 @@ pub fn finished(
         let _ = disk.remove(unfinished);
     }
     done
+}
+
+pub fn full(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+    )
 }
 
 fn refused(text: &str) -> io::Error {
@@ -176,6 +200,26 @@ impl Directory {
 }
 
 impl Disk for Directory {
+    /// btrfs writes changed data to a new place, so on a full disk not even a file of zeros can be
+    /// overwritten. Space that was allocated and never written is used in place.
+    fn fill(&self, name: &str, from: u64, size: u64) -> io::Result<()> {
+        let file = self.file(name, libc::O_WRONLY, 0)?;
+        if job_sys::fs::is_btrfs(file.as_raw_fd())? {
+            return job_sys::fs::allocate(file.as_raw_fd(), size);
+        }
+        if job_sys::fs::free(file.as_raw_fd())? < size.saturating_sub(from) {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        let zeros = vec![0u8; CHUNK];
+        let mut at = from;
+        while at < size {
+            let length = (size - at).min(CHUNK as u64) as usize;
+            file.write_all_at(&zeros[..length], at)?;
+            at += length as u64;
+        }
+        Ok(())
+    }
+
     fn create(&self, name: &str) -> io::Result<()> {
         self.file(name, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL, 0o600)
             .map(drop)

@@ -69,6 +69,9 @@ extern "C" fn noted(signal: libc::c_int) {
             unsafe { libc::write(2, line.as_ptr().cast(), line.len()) };
             job_sys::process::exit_now(128 + signal);
         }
+        if signal != libc::SIGHUP {
+            crate::statelog::reserve::leave();
+        }
         let byte = signal as u8;
         // SAFETY: byte is a readable buffer of one byte that lives until the call returns.
         unsafe { libc::write(fd, (&byte as *const u8).cast(), 1) };

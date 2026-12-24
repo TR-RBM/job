@@ -552,6 +552,10 @@ fn temporary(path: &Path, bytes: &[u8]) -> io::Result<(PathBuf, fs::File)> {
 }
 
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    crate::statelog::reserve::used_for(|| replaced(path, bytes))
+}
+
+fn replaced(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let (temporary, file) = temporary(path, bytes)?;
     crate::pacing::file(&file)?;
     drop(file);
@@ -563,9 +567,11 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 pub fn write_unsynced(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let (temporary, file) = temporary(path, bytes)?;
-    drop(file);
-    fs::rename(&temporary, path)
+    crate::statelog::reserve::used_for(|| {
+        let (temporary, file) = temporary(path, bytes)?;
+        drop(file);
+        fs::rename(&temporary, path)
+    })
 }
 
 pub fn write_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {

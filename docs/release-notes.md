@@ -2,6 +2,8 @@
 
 ## Since 0.1.0
 
+- A full disk no longer ends the service. It keeps 192 MiB for this case and a part of its log ready, records how the running Jobs end, and carries out `job cancel`. New Jobs are refused and queued ones wait until there is space again; before, they were started and failed. A stop of the service does not wait for space. See [reliability](reliability.md#when-the-disk-is-full).
+- A journal whose rotation failed once, for example on a full disk, is written again afterwards.
 - An ended Job is no longer forgotten when the archive cannot take it, for example on a full disk. It stays known, is archived once that is possible again, and no snapshot is written without it. Other requests no longer fail because of it.
 - In the `legacy` profile a file system below its floor no longer costs a running Job four times a second, whoever filled it. Only a Job that is seen to fill it since the shortage began is stopped, one at a time, with a TERM signal and ten seconds, and never a Job started with `--lasting`. See [pressure](pressure.md#which-job-is-stopped).
 - After a start, a request that needs the ended Jobs (`job host`, `job queue show`, `job group show`, `job metrics`, and `subscribe`, `jobs`, `tree` and `totals` of the client and integration interfaces) waits at most half a second for the records of ended Jobs that the service reads in the background, and then answers with those read so far. Before, it waited until every record was read; `job run` asks `job host` first, so with about 277 000 stored Jobs no Job could be started for more than 17 minutes after a start. `job host` says while the reading goes on, `health.ended_pending` and the metric `job_ended_records_pending` show it, and a subscription that began during it gets `resync` with reason `caught_up` when it ends.
@@ -278,7 +280,6 @@ The service is for tens of submissions per minute and for Queues of hundreds of 
 - The crash tests end the service or a supervisor with the kernel alive.
 - The crash tests for the exit record run without a cgroup; that path with a cgroup, where the service kills what is left, was not exercised.
 - A command older than the protocol negotiation cannot read the service's refusal.
-- A full disk under the audit or event journal was not provoked; the write failure of the audit journal is injected.
 - `job state backup` refuses a store with held, queued, running or suspended Jobs, so waiting work cannot be backed up.
 
 **Resources and placement**

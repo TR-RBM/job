@@ -49,6 +49,18 @@ Beside the state log and the archive the state directory holds many small files:
 
 A Job whose environment is gone is never started with another one. It ends with a start error that names the damage and `job retry ID --current-env`, which runs it with the environment of the caller. The service also finds this out while it runs. When a new submission brings the same environment, the service writes it anew, and every Job that still waits for it can use it again. An environment that is whole again at a start, because the disk could be read again, gets its name back.
 
+## When the disk is full
+
+The service holds 192 MiB of the state directory's file system for this case, in the directory `reserve` (at most a twentieth of a small file system), and the next segment of its log in `log/spare`. When the disk is full it uses them, so that it goes on, records how the running Jobs end and carries out `job cancel`. As soon as less than the reserve is free beside it, it takes no new Job and starts none; once it had to use a part, until twice as much is free: `job submit` is refused with the figures, and a queued Job stays queued and names the reason. Then the queued Jobs start by themselves. Do not remove them; the service makes them again while there is space. On btrfs `reserve` is a subvolume of its own, so that snapshots of the file system do not hold its space.
+
+This has limits:
+
+- The space is enough for the Jobs that already run in all but extreme cases. When all of it is used and the disk is still full, the service waits and answers no request until there is space.
+- A stop of the service, by `job service stop` or a signal, does not wait for space. When the last state cannot be written, the next start reads the log as after a crash.
+- A service that is started while nothing is free and nothing is left of the reserve ends with an error. Your service manager starts it again, and it runs once there is space.
+- Under the system service a supervisor cannot use the reserve. Its result waits as described under [exit status](#exit-status).
+- The reserve is tested on btrfs and tmpfs. On a file system such as ZFS, which writes changed data to a new place and gives no space in advance, it may not help, nor on a btrfs that has no space for metadata.
+
 A file that could not be written, on a full disk for example, leaves nothing behind that blocks the next attempt: once there is space again, the same submission is accepted without a restart of the service.
 
 Running out of open files or of memory, or an interrupted call, says nothing about the file. Nothing is set aside then, and the start ends with an error, as it does for damage in the state log, in the archive, in `schema.json`, in `removals/pending.json`, in the current file of a journal, in the queue files of earlier versions and in the configuration. `job state validate` stays strict and fails for every damaged file named here.

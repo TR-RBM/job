@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 
+use crate::durability::Rotation;
 use crate::model::{Job, State};
 use crate::objects::{Graph, Kind};
 use crate::pressure::control::{Ledger, Phase};
@@ -188,6 +189,7 @@ struct Journal {
     replay: Option<Replay>,
     transitions: u64,
     unsynced: bool,
+    rotation: Option<Rotation>,
 }
 
 struct Replay {
@@ -362,15 +364,27 @@ impl Journal {
             replay: None,
             transitions: 0,
             unsynced: false,
+            rotation: None,
         })
     }
 
     fn write(&mut self, record: &Record) -> io::Result<()> {
         let mut line = serde_json::to_vec(record)?;
         line.push(b'\n');
-        self.file.write_all(&line)?;
-        if record.kind != "job" {
-            crate::pacing::data(&self.file)?;
+        let synced = record.kind != "job";
+        let length = self.file.metadata()?.len();
+        let written = self.file.write_all(&line).and_then(|()| {
+            if synced {
+                crate::pacing::data(&self.file)
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(error) = written {
+            crate::durability::taken_back(&self.file, length, &error);
+            return Err(error);
+        }
+        if synced {
             self.unsynced = false;
         } else if SYNCED.contains(&record.to.as_str()) {
             self.unsynced = true;
@@ -382,32 +396,48 @@ impl Journal {
     }
 
     fn rotate(&mut self) -> io::Result<()> {
-        let first = self.first_seq.unwrap_or(self.next_seq);
-        let closed = file_name(first);
-        crate::pacing::data(&self.file)?;
-        self.unsynced = false;
-        fs::rename(self.directory.join(CURRENT), self.directory.join(&closed))?;
-        let mut files = rotated(&self.directory)?;
-        let mut dropped = Vec::new();
-        while files.len() + 1 > self.settings.keep_files as usize && !files.is_empty() {
-            let oldest = files.remove(0);
-            fs::remove_file(self.directory.join(file_name(oldest)))?;
-            dropped.push(oldest);
+        let mut rotation = match self.rotation.take() {
+            Some(begun) => begun,
+            None => {
+                let first = self.first_seq.unwrap_or(self.next_seq);
+                let closed = file_name(first);
+                crate::pacing::data(&self.file)?;
+                self.unsynced = false;
+                fs::rename(self.directory.join(CURRENT), self.directory.join(&closed))?;
+                Rotation::of(closed)
+            }
+        };
+        let done = self.finish_rotation(&mut rotation);
+        if done.is_err() {
+            self.rotation = Some(rotation);
         }
-        self.file = append_only(&self.directory.join(CURRENT))?;
-        self.size = 0;
-        self.first_seq = None;
+        done
+    }
+
+    /// What follows the renaming. It can be done again after a failure.
+    fn finish_rotation(&mut self, rotation: &mut Rotation) -> io::Result<()> {
+        if !rotation.opened {
+            self.file = append_only(&self.directory.join(CURRENT))?;
+            self.size = 0;
+            self.first_seq = None;
+            rotation.opened = true;
+        }
         sync(&self.directory)?;
+        let mut dropped = rotated(&self.directory)?;
+        let kept = self.settings.keep_files as usize - 1;
+        dropped.truncate(dropped.len().saturating_sub(kept));
         let mut record = Record::blank("journal", "rotated");
         record.seq = self.next_seq;
-        record.from = Some(closed);
+        record.from = Some(rotation.closed.clone());
         record.reason = Some(format!(
             "dropped {} older files; keep_files {}, rotate_bytes {}",
             dropped.len(),
             self.settings.keep_files,
             self.settings.rotate_bytes
         ));
-        self.write(&record)
+        self.write(&record)?;
+        crate::durability::removed(&self.directory, dropped.into_iter().map(file_name));
+        Ok(())
     }
 
     fn append(&mut self, mut record: Record) {
@@ -417,11 +447,13 @@ impl Journal {
         let result = (|| -> io::Result<()> {
             record.seq = self.next_seq;
             let length = serde_json::to_vec(&record)?.len() as u64 + 1;
-            if self.size > 0 && self.size + length > self.settings.rotate_bytes {
-                self.rotate()?;
+            if self.rotation.is_some()
+                || self.size > 0 && self.size + length > self.settings.rotate_bytes
+            {
+                crate::statelog::reserve::used_for(|| self.rotate())?;
                 record.seq = self.next_seq;
             }
-            self.write(&record)
+            crate::statelog::reserve::used_for(|| self.write(&record))
         })();
         WRITABLE.store(result.is_ok(), Ordering::Relaxed);
         if let Err(error) = result {

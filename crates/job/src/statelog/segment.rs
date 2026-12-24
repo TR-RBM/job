@@ -5,8 +5,6 @@ use super::frame::{BLOCK, HeaderFault, Segment};
 
 pub const SEGMENT: u64 = 64 << 20;
 
-const CHUNK: usize = 1 << 20;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Active {
     pub header: Segment,
@@ -46,6 +44,8 @@ impl From<io::Error> for Refusal {
     }
 }
 
+/// Leaves nothing behind when it fails, so that it can be tried again.
+///
 pub fn create(disk: &impl Disk, header: Segment, size: u64) -> Result<String, Refusal> {
     if size < 2 * BLOCK as u64 || !size.is_multiple_of(BLOCK as u64) {
         return Err(Refusal::Size(size));
@@ -54,15 +54,54 @@ pub fn create(disk: &impl Disk, header: Segment, size: u64) -> Result<String, Re
     let unfinished = unfinished(header.first_lsn);
     disk::finished(disk, &unfinished, &name, || {
         disk.write(&unfinished, 0, &header.encode())?;
-        let zeros = vec![0u8; CHUNK];
-        let mut at = BLOCK as u64;
-        while at < size {
-            let length = (size - at).min(CHUNK as u64) as usize;
-            disk.write(&unfinished, at, &zeros[..length])?;
-            at += length as u64;
-        }
-        Ok(())
+        disk.fill(&unfinished, BLOCK as u64, size)
     })?;
+    if let Err(error) = disk.sync_directory() {
+        let _ = disk.remove(&name);
+        return Err(error.into());
+    }
+    Ok(name)
+}
+
+/// A segment without a header, ready for the time when the disk is full.
+///
+pub const SPARE: &str = "spare";
+
+const UNFINISHED_SPARE: &str = "new-spare.tmp";
+
+/// True when a spare segment of this size is there, made now or before.
+///
+pub fn spare(disk: &impl Disk, size: u64) -> io::Result<bool> {
+    let last = size.saturating_sub(BLOCK as u64);
+    match disk.read_at(SPARE, last, 2 * BLOCK) {
+        Ok(end) if end.len() == BLOCK => return Ok(true),
+        Ok(_) => disk.remove(SPARE)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    disk::finished(disk, UNFINISHED_SPARE, SPARE, || {
+        disk.fill(UNFINISHED_SPARE, 0, size)
+    })?;
+    disk.sync_directory()?;
+    Ok(true)
+}
+
+/// Makes the spare segment the next one. When that fails it can be done again, from whichever of its
+/// two names the segment has by then.
+///
+pub fn from_spare(disk: &impl Disk, header: Segment) -> Result<String, Refusal> {
+    let name = name(header.first_lsn);
+    match disk.write(SPARE, 0, &header.encode()) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            disk.write(&name, 0, &header.encode())?;
+            disk.sync(&name)?;
+        }
+        Err(error) => return Err(error.into()),
+        Ok(()) => {
+            disk.sync(SPARE)?;
+            disk.rename(SPARE, &name)?;
+        }
+    }
     disk.sync_directory()?;
     Ok(name)
 }

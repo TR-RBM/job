@@ -1,3 +1,4 @@
+use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -16,6 +17,8 @@ const MODES: [Crash; 4] = [
     Crash::Entries,
 ];
 const KIND: u8 = 3;
+/// Of the first segment and of the spare one, each with its directory.
+const SYNCS_OF_A_START: u32 = 4;
 
 type Aborts = Arc<Mutex<Vec<String>>>;
 
@@ -25,6 +28,7 @@ fn hooks(aborts: &Aborts) -> Hooks {
     Hooks {
         abort: Arc::new(move |reason| aborts.lock().unwrap().push(reason.to_owned())),
         salt: Box::new(move || salts.fetch_add(1, Ordering::Relaxed)),
+        relief: Arc::new(|_| false),
     }
 }
 
@@ -107,8 +111,13 @@ fn a_crash_at_every_step_keeps_every_acknowledged_entry_and_only_a_prefix() {
                 let stopped = run(appends, allowed, false);
                 let said = format!("{allowed} steps, {mode:?}, seed {seed}");
                 assert!(stopped.aborts.len() <= 1, "{said}");
-                assert_eq!(stopped.acknowledged == appends, allowed == whole, "{said}");
-                assert!(allowed < whole || stopped.aborts.is_empty(), "{said}");
+                assert!(allowed < whole || stopped.acknowledged == appends, "{said}");
+                let all = stopped.acknowledged == appends;
+                assert!(!all || stopped.aborts.is_empty(), "{said}");
+                assert!(
+                    all || stopped.acknowledged == 0 || stopped.aborts.len() == 1,
+                    "{said}"
+                );
                 let after = stopped.disk.crash(mode, seed);
                 let first = recover(&after).unwrap_or_else(|refusal| panic!("{said}: {refusal:?}"));
                 let found = bodies(&first);
@@ -161,7 +170,7 @@ fn a_writer_goes_on_after_every_recovery() {
 
 #[test]
 fn a_failed_sync_reaches_the_abort_hook_and_nothing_is_acknowledged_after_it() {
-    let failed = run(10, 4, true);
+    let failed = run(10, SYNCS_OF_A_START + 2, true);
     assert_eq!(failed.acknowledged, 2);
     assert_eq!(failed.aborts.len(), 1);
     assert!(
@@ -176,7 +185,7 @@ fn a_failed_sync_reaches_the_abort_hook_and_nothing_is_acknowledged_after_it() {
 #[test]
 fn after_the_abort_every_wait_is_refused_and_the_durable_lsn_stands_still() {
     let disk = Arc::new(Simulated::default());
-    let limited = Limited::new(&disk, 3, true);
+    let limited = Limited::new(&disk, SYNCS_OF_A_START + 1, true);
     let aborts = Aborts::default();
     let writer = Writer::start(limited, None, 1, settings(4), hooks(&aborts)).unwrap();
     let first = writer.append(KIND, body(0)).unwrap();
@@ -187,6 +196,132 @@ fn after_the_abort_every_wait_is_refused_and_the_durable_lsn_stands_still() {
     assert_eq!(writer.wait(third), Err(Stopped));
     assert_eq!(writer.wait(first), Ok(()));
     assert_eq!(writer.durable(), 1);
+    assert_eq!(aborts.lock().unwrap().len(), 1);
+}
+
+/// A disk that refuses every change for want of space, from one step on and for a number of steps.
+struct Full {
+    under: Arc<Simulated>,
+    step: AtomicU64,
+    refused: std::ops::Range<u64>,
+}
+
+impl Full {
+    fn new(refused: std::ops::Range<u64>) -> Arc<Full> {
+        Arc::new(Full {
+            under: Arc::new(Simulated::default()),
+            step: AtomicU64::new(0),
+            refused,
+        })
+    }
+
+    fn room(&self) -> io::Result<()> {
+        let step = self.step.fetch_add(1, Ordering::Relaxed);
+        if self.refused.contains(&step) {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        Ok(())
+    }
+}
+
+impl Disk for Full {
+    fn create(&self, name: &str) -> io::Result<()> {
+        self.room().and_then(|()| self.under.create(name))
+    }
+    fn write(&self, name: &str, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        self.room()
+            .and_then(|()| self.under.write(name, offset, bytes))
+    }
+    fn sync(&self, name: &str) -> io::Result<()> {
+        self.room().and_then(|()| self.under.sync(name))
+    }
+    fn sync_directory(&self) -> io::Result<()> {
+        self.room().and_then(|()| self.under.sync_directory())
+    }
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        self.room().and_then(|()| self.under.rename(from, to))
+    }
+    fn remove(&self, name: &str) -> io::Result<()> {
+        self.under.remove(name)
+    }
+    fn read(&self, name: &str) -> io::Result<Vec<u8>> {
+        self.under.read(name)
+    }
+    fn read_at(&self, name: &str, offset: u64, length: usize) -> io::Result<Vec<u8>> {
+        self.under.read_at(name, offset, length)
+    }
+    fn list(&self) -> io::Result<Vec<String>> {
+        self.under.list()
+    }
+}
+
+/// The steps the disk took before the writer wrote its first entry.
+fn steps_of_a_start() -> u64 {
+    let disk = Full::new(0..0);
+    let aborts = Aborts::default();
+    Writer::start(Arc::clone(&disk), None, 1, settings(3), hooks(&aborts))
+        .unwrap()
+        .stop();
+    disk.step.load(Ordering::Relaxed)
+}
+
+#[test]
+fn a_disk_that_is_full_at_any_step_loses_no_entry_once_space_was_freed() {
+    let first = steps_of_a_start();
+    let mut last = first + 1;
+    let mut at = first;
+    while at < last {
+        for steps in 1..=3 {
+            let disk = Full::new(at..at + steps);
+            let aborts = Aborts::default();
+            let mut hooks = hooks(&aborts);
+            hooks.relief = Arc::new(|_| true);
+            let writer = Writer::start(Arc::clone(&disk), None, 1, settings(3), hooks).unwrap();
+            for number in 0..8 {
+                writer
+                    .wait(writer.append(KIND, vec![number; 1500]).unwrap())
+                    .unwrap();
+            }
+            writer.stop();
+            assert_eq!(*aborts.lock().unwrap(), Vec::<String>::new());
+            last = disk.step.load(Ordering::Relaxed);
+            for mode in MODES {
+                let recovered = recover(&disk.under.crash(mode, at)).unwrap();
+                let expected: Vec<Vec<u8>> = (0..8).map(|number| vec![number; 1500]).collect();
+                assert_eq!(
+                    bodies(&recovered),
+                    expected,
+                    "full at step {at} for {steps}"
+                );
+            }
+        }
+        at += 1;
+    }
+    assert!(last > first + 16, "no segment was created: {last}");
+}
+
+#[test]
+fn a_full_disk_without_a_reserve_is_waited_for() {
+    let first = steps_of_a_start();
+    let disk = Full::new(first..first + 2);
+    let aborts = Aborts::default();
+    let writer = Writer::start(Arc::clone(&disk), None, 1, settings(3), hooks(&aborts)).unwrap();
+    writer.wait(writer.append(KIND, body(1)).unwrap()).unwrap();
+    writer.stop();
+    assert!(aborts.lock().unwrap().is_empty());
+    assert_eq!(bodies(&recover(&*disk.under).unwrap()), [body(1)]);
+}
+
+#[test]
+fn a_stop_does_not_wait_for_space() {
+    let first = steps_of_a_start();
+    let disk = Full::new(first..u64::MAX);
+    let aborts = Aborts::default();
+    let writer = Writer::start(Arc::clone(&disk), None, 1, settings(3), hooks(&aborts)).unwrap();
+    writer.append(KIND, body(1)).unwrap();
+    let before = std::time::Instant::now();
+    writer.stop();
+    assert!(before.elapsed() < std::time::Duration::from_secs(5));
     assert_eq!(aborts.lock().unwrap().len(), 1);
 }
 

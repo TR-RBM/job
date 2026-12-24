@@ -54,7 +54,7 @@ fn cleared(disk: &impl Disk, first_lsn: u64, from: u64, length: usize) -> Result
     let mut done = 0;
     while done < length {
         let part = (length - done).min(zeros.len());
-        disk.write(&name, from + done as u64, &zeros[..part])?;
+        super::reserve::used_for(|| disk.write(&name, from + done as u64, &zeros[..part]))?;
         done += part;
     }
     disk.sync(&name)?;
@@ -130,7 +130,11 @@ pub fn recover(disk: &impl Disk) -> Result<Recovered, Refusal> {
                     offset: (BLOCK + end) as u64,
                 });
             }
-            cleared(disk, first_lsn, (BLOCK + end) as u64, rest.len())?;
+            let written = rest
+                .iter()
+                .rposition(|byte| *byte != 0)
+                .map_or(0, |at| at + 1);
+            cleared(disk, first_lsn, (BLOCK + end) as u64, written)?;
         }
         next_lsn = next;
         active = Some(Active {

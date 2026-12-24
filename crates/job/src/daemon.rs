@@ -94,6 +94,7 @@ pub struct Daemon {
     services: crate::services::Manager,
     submitting_service: bool,
     machine_ending: bool,
+    refused_for_space: bool,
     elevating: bool,
 }
 
@@ -597,6 +598,7 @@ impl Daemon {
             domain_candidates: BTreeMap::new(),
             domain_rollbacks: Vec::new(),
             machine_ending: false,
+            refused_for_space: false,
             elevating: false,
         })
     }
@@ -1240,6 +1242,12 @@ impl Daemon {
         retry: bool,
         idempotency: Option<crate::durability::idempotency::Key>,
     ) -> Response {
+        if !self.machine_ending
+            && let Some(message) = crate::statelog::reserve::refusal()
+        {
+            self.refused_for_space = true;
+            return Response::Error { message };
+        }
         let previous = existing_id.and_then(|id| self.load(id));
         let actor = crate::service::access::actor_uid();
         let role = crate::users::role(actor);
@@ -2072,8 +2080,12 @@ impl Daemon {
 
     fn retry_failed(&mut self) {
         for (id, attempt) in std::mem::take(&mut self.launches.retries) {
+            self.refused_for_space = false;
             match self.retry(id, attempt, false, None, None, false) {
                 Response::RetryPending => self.launches.retries.push((id, attempt)),
+                Response::Error { .. } if self.refused_for_space => {
+                    self.launches.retries.push((id, attempt));
+                }
                 Response::Error { message } => crate::service::log::warning(&format!(
                     "job {id}: the automatic retry after attempt {attempt} was not made: {message}"
                 )),
@@ -2088,8 +2100,12 @@ impl Daemon {
                 self.restarts.forget(id);
                 continue;
             }
+            self.refused_for_space = false;
             match self.retry(id, attempt, false, None, None, false) {
                 Response::RetryPending => self.restarts.later(id, attempt, now),
+                Response::Error { .. } if self.refused_for_space => {
+                    self.restarts.later(id, attempt, now);
+                }
                 Response::Error { message } => {
                     self.restarts.forget(id);
                     crate::service::log::warning(&format!(
@@ -2442,8 +2458,11 @@ impl Daemon {
 
     fn admit_pass(&mut self, now: u64) {
         self.drop_unmet_dependencies(now);
-        self.retry_failed();
-        self.restart_ended(now);
+        let no_space = crate::statelog::reserve::refusal();
+        if no_space.is_none() {
+            self.retry_failed();
+            self.restart_ended(now);
+        }
         self.pressure_control.checkpoint(
             &self.store,
             &self.objects,
@@ -2455,15 +2474,21 @@ impl Daemon {
         if self.refresh_ordering().is_err() {
             return;
         }
-        if self.update_pending() {
+        let waits = if self.update_pending() {
+            Some(crate::resource_update::message(
+                "resource update is pending",
+            ))
+        } else {
+            no_space
+        };
+        if let Some(reason) = waits {
             for job in self
                 .jobs
                 .values_mut()
                 .filter(|job| job.state == State::Queued)
             {
-                let reason = crate::resource_update::message("resource update is pending");
                 if job.waited_for.as_ref() != Some(&reason) {
-                    job.waited_for = Some(reason);
+                    job.waited_for = Some(reason.clone());
                 }
                 self.predicted_starts.insert(job.id, None);
             }
@@ -3224,6 +3249,9 @@ impl Daemon {
     }
 
     fn preempt(&mut self, now: u64) {
+        if crate::statelog::reserve::refusal().is_some() {
+            return;
+        }
         let pending = self
             .jobs
             .values()
@@ -4708,6 +4736,10 @@ impl Daemon {
             return;
         }
         self.services.observe(&self.jobs);
+        if crate::statelog::reserve::refusal().is_some() {
+            self.write_services_status(now);
+            return;
+        }
         self.submit_service_cleanups(now);
         let starts = self.services.due(now);
         if !starts.is_empty() {
@@ -6973,6 +7005,7 @@ pub fn serve(
     })?;
     crate::service::idle::hold_store(held);
     crate::statelog::service::claim();
+    crate::statelog::service::keep_space(&store.root);
     crate::durability::failpoint::check().map_err(io::Error::other)?;
     let loaded = crate::config::Config::load()?;
     let config = loaded.0.clone();
@@ -6999,7 +7032,14 @@ pub fn serve(
             level,
             idle.map(|idle| idle.as_millis() as u64),
         ),
-    )?;
+    )
+    .or_else(|error| {
+        if !crate::statelog::disk::full(&error) {
+            return Err(error);
+        }
+        crate::service::log::warning(&format!("cannot write {}: {error}", record::FILE));
+        Ok(())
+    })?;
     crate::durability::failpoint("after-service-record");
     crate::durability::failpoint::hold("recovery-hold", &store.root);
     crate::migration::ensure_schema(&store)?;
@@ -7168,6 +7208,7 @@ pub fn serve(
     crate::service::idle::await_first_launch();
     unbind.disarm();
     crate::service::ready::ready(&mode);
+    crate::statelog::reserve::serve();
     shared
         .daemon
         .lock()
@@ -7613,6 +7654,7 @@ fn clean_up_services_for_shutdown(shared: &Arc<Shared>, ending: &str) {
 
 fn finish<L>(shared: &Arc<Shared>, deadline: std::time::Instant, lock: L, root: &Path) -> ! {
     use crate::service::{log, message, stop};
+    crate::statelog::reserve::leave();
     let locked = loop {
         match shared.daemon.try_lock() {
             Ok(daemon) => break Some(daemon),
@@ -7649,7 +7691,9 @@ fn finish<L>(shared: &Arc<Shared>, deadline: std::time::Instant, lock: L, root: 
         .collect::<std::collections::BTreeSet<u64>>()
         .into_iter()
         .collect();
-    if let Err(error) = daemon.store.compact_history(HISTORY_WINDOW) {
+    if crate::statelog::reserve::refusal().is_none()
+        && let Err(error) = daemon.store.compact_history(HISTORY_WINDOW)
+    {
         log::warning(&format!(
             "job daemon: {}: {error}",
             message("cannot shorten the estimate history", &[])

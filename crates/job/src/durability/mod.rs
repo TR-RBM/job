@@ -58,6 +58,44 @@ pub fn swept(result: io::Result<usize>) {
     }
 }
 
+/// Cuts what a write left in a journal of this size when the disk was full, so that the line can be
+/// written again. False when it is still there.
+///
+pub fn taken_back(journal: &fs::File, size: u64, error: &io::Error) -> bool {
+    crate::statelog::disk::full(error) && journal.set_len(size).is_ok()
+}
+
+/// A rotation of a journal whose current file has its final name already.
+///
+pub struct Rotation {
+    pub closed: String,
+    /// The new current file is there.
+    pub opened: bool,
+}
+
+impl Rotation {
+    pub fn of(closed: String) -> Rotation {
+        Rotation {
+            closed,
+            opened: false,
+        }
+    }
+}
+
+/// Removes the oldest files of a journal once their going is on record. What stays goes with the next
+/// rotation.
+///
+pub fn removed(directory: &Path, names: impl Iterator<Item = String>) {
+    for name in names {
+        let path = directory.join(name);
+        if let Err(error) = std::fs::remove_file(&path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            crate::service::log::warning(&format!("cannot remove {}: {error}", path.display()));
+        }
+    }
+}
+
 pub fn exchange(line: &[u8], handler: impl FnOnce(Request) -> Response) -> Response {
     answered(line, negotiation::receive(line), handler)
 }
@@ -88,6 +126,12 @@ pub fn answered(
     let begun = match audit::begin(audit::describe(&request)) {
         Ok(begun) => begun,
         Err(error) => {
+            if crate::statelog::disk::full(&error)
+                && matches!(request, Request::Submit { .. } | Request::Create { .. })
+                && let Some(message) = crate::statelog::reserve::refusal()
+            {
+                return Response::Error { message };
+            }
             return Response::Error {
                 message: format!(
                     "{}: {error}",

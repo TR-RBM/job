@@ -92,12 +92,15 @@ impl Default for Settings {
 pub struct Hooks {
     pub abort: Arc<dyn Fn(&str) + Send + Sync>,
     pub random: Arc<dyn Fn() -> u64 + Send + Sync>,
+    pub relief: Arc<dyn Fn(u64) -> bool + Send + Sync>,
 }
 
 impl Default for Hooks {
     fn default() -> Hooks {
+        let writer::Hooks { abort, relief, .. } = writer::Hooks::default();
         Hooks {
-            abort: writer::Hooks::default().abort,
+            abort,
+            relief,
             random: Arc::new(writer::random),
         }
     }
@@ -114,6 +117,25 @@ pub enum Refusal {
     Index { id: u64, attempt: u32 },
     Stopped,
     Unloaded,
+}
+
+impl Refusal {
+    /// The disk had no room for it.
+    ///
+    pub fn full(&self) -> bool {
+        match self {
+            Refusal::Archive(
+                archive::Refusal::Disk(error)
+                | archive::Refusal::Segment(segment::Refusal::Disk(error)),
+            )
+            | Refusal::Segment(segment::Refusal::Disk(error))
+            | Refusal::Snapshot(
+                snapshot::Refusal::Disk(error)
+                | snapshot::Refusal::Segment(segment::Refusal::Disk(error)),
+            ) => super::disk::full(error),
+            _ => false,
+        }
+    }
 }
 
 impl From<recover::Refusal> for Refusal {
@@ -365,6 +387,7 @@ impl<D: Disk + Clone + Send + 'static> Log<D> {
             writer::Hooks {
                 abort: Arc::clone(&hooks.abort),
                 salt: salt(&hooks.random),
+                relief: Arc::clone(&hooks.relief),
             },
         )?;
         let log = Log {
@@ -397,7 +420,12 @@ impl<D: Disk + Clone + Send + 'static> Log<D> {
             back.archive.settle()?;
         }
         if !snapshot::listed(&self.disk)?.contains(&lsn) {
-            snapshot::write(&self.disk, lsn, body)?;
+            loop {
+                match snapshot::write(&self.disk, lsn, body).map_err(Refusal::from) {
+                    Err(refusal) if refusal.full() && super::reserve::given(1) => {}
+                    done => break done?,
+                }
+            }
         }
         Ok(lsn)
     }
@@ -563,6 +591,7 @@ mod tests {
         Hooks {
             abort: Arc::new(move |reason| aborts.lock().unwrap().push(reason.to_owned())),
             random: Arc::new(move || next.fetch_add(1, Ordering::Relaxed)),
+            relief: Arc::new(|_| false),
         }
     }
 
@@ -903,6 +932,7 @@ mod tests {
             writer::Hooks {
                 abort: hooks(&aborts).abort,
                 salt: Box::new(|| 5),
+                relief: Arc::new(|_| false),
             },
         )
         .unwrap();

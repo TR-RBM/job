@@ -219,6 +219,60 @@ pub fn accessible(path: &CStr, mode: libc::c_int) -> bool {
     unsafe { libc::access(path.as_ptr(), mode) == 0 }
 }
 
+pub fn is_btrfs(fd: RawFd) -> io::Result<bool> {
+    let mut found = MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: found is room for one statfs, which the call fills; a descriptor that is not open only makes it fail.
+    checked(unsafe { libc::fstatfs(fd, found.as_mut_ptr()) })?;
+    // SAFETY: fstatfs returned 0, so it filled found.
+    Ok(unsafe { found.assume_init() }.f_type == libc::BTRFS_SUPER_MAGIC)
+}
+
+/// The bytes this process can still write to the file system of this file. Root may use the blocks
+/// that some file systems keep back for it; btrfs keeps none, and its other figure counts space that
+/// data cannot use.
+///
+pub fn free(fd: RawFd) -> io::Result<u64> {
+    let mut found = MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: found is room for one statvfs, which the call fills; a descriptor that is not open only makes it fail.
+    checked(unsafe { libc::fstatvfs(fd, found.as_mut_ptr()) })?;
+    // SAFETY: fstatvfs returned 0, so it filled found.
+    let found = unsafe { found.assume_init() };
+    // SAFETY: geteuid takes nothing and cannot fail.
+    let all = unsafe { libc::geteuid() } == 0 && !is_btrfs(fd)?;
+    let blocks = if all { found.f_bfree } else { found.f_bavail };
+    Ok(blocks.saturating_mul(found.f_frsize))
+}
+
+#[repr(C)]
+struct SubvolumeName {
+    fd: i64,
+    name: [u8; 4088],
+}
+
+const SUBVOLUME_CREATE: libc::Ioctl = libc::_IOW::<SubvolumeName>(0x94, 14);
+
+/// Makes an empty btrfs subvolume in this directory. Any user may who may make a directory there.
+///
+pub fn make_subvolume(directory: RawFd, name: &str) -> io::Result<()> {
+    let mut asked = SubvolumeName {
+        fd: 0,
+        name: [0; 4088],
+    };
+    if name.is_empty() || name.contains(['/', '\0']) || name.len() >= asked.name.len() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    asked.name[..name.len()].copy_from_slice(name.as_bytes());
+    // SAFETY: asked is a btrfs_ioctl_vol_args with a NUL-terminated name, which the call only reads.
+    checked(unsafe { libc::ioctl(directory, SUBVOLUME_CREATE, &raw const asked) })
+}
+
+pub fn allocate(fd: RawFd, size: u64) -> io::Result<()> {
+    let size =
+        libc::off_t::try_from(size).map_err(|_| io::Error::from_raw_os_error(libc::EFBIG))?;
+    // SAFETY: fallocate takes numbers and touches no memory of this program.
+    checked(unsafe { libc::fallocate(fd, 0, 0, size) })
+}
+
 pub fn sync_filesystem(fd: RawFd) -> io::Result<()> {
     // SAFETY: syncfs takes a descriptor and touches no memory.
     checked(unsafe { libc::syncfs(fd) })
