@@ -75,6 +75,27 @@ pub struct Link {
     pub egress: Option<crate::model::Net>,
 }
 
+/// The record of one network link, or none for a file that is no record.
+///
+pub fn record(entry: &fs::DirEntry) -> io::Result<Option<Link>> {
+    if entry
+        .path()
+        .extension()
+        .is_none_or(|extension| extension != "json")
+    {
+        return Ok(None);
+    }
+    let link: Link = serde_json::from_slice(&fs::read(entry.path())?)?;
+    let invalid = |text| Err(io::Error::other(crate::migration::message(text)));
+    if entry.file_name() != format!("{}.json", link.name).as_str() {
+        return invalid("network link file and record names differ");
+    }
+    if link.holder.pid <= 0 || link.relay.pid <= 0 {
+        return invalid("network link record names no process");
+    }
+    Ok(Some(link))
+}
+
 impl Link {
     fn exit(&self) -> &'static str {
         match self.egress {

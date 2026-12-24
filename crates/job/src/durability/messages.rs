@@ -49,6 +49,22 @@ const CATALOGUE: &[(&str, &str)] = &[
         "das Ergebnis lässt sich nicht schreiben",
     ),
     (
+        "next attempt in {seconds} s",
+        "nächster Versuch in {seconds} s",
+    ),
+    (
+        "the directory of the Job is gone; its outcome is dropped",
+        "das Verzeichnis des Jobs ist weg; sein Ausgang wird verworfen",
+    ),
+    (
+        "a later attempt has taken the place of this one; its outcome is dropped",
+        "ein späterer Versuch steht an der Stelle von diesem; sein Ausgang wird verworfen",
+    ),
+    (
+        "its outcome cannot be read at the moment and is looked for again",
+        "sein Ausgang lässt sich gerade nicht lesen und wird weiter gesucht",
+    ),
+    (
         "cannot write the final record",
         "der abschließende Datensatz lässt sich nicht schreiben",
     ),

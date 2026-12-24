@@ -165,6 +165,9 @@ fn daemon(request: Request) -> Result<Response, String> {
         .unwrap_or_else(|_| Store::default_root().join(crate::paths::STATE_SOCKET));
     crate::ondemand::quiet();
     crate::client::request(&socket, &request).map_err(|e| {
+        if crate::client::unknown() {
+            return e;
+        }
         format!(
             "the job daemon on {} does not answer ({e}); start it, for example with: systemctl --user start jobd, or: jobd",
             crate::host::hostname()

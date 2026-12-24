@@ -108,6 +108,7 @@ const DEFAULT_BUDGET_MS: u64 = 120_000;
 const ANSWER_MARGIN_MS: u64 = 5_000;
 const EXIT_SERVICE_ERROR: u8 = 125;
 const EXIT_STILL_RUNNING: u8 = 75;
+pub const EXIT_UNKNOWN: u8 = 76;
 const UNLIMITED_BUDGET_MS: u64 = u64::MAX / 4;
 const RECONNECT_WINDOW_MS: u64 = 60_000;
 const RECONNECT_INTERVAL_MS: u64 = 250;
@@ -2423,7 +2424,7 @@ fn main() -> ExitCode {
         Ok(code) => code,
         Err(message) => {
             eprintln!("job: {message}");
-            ExitCode::from(EXIT_SERVICE_ERROR)
+            ExitCode::from(commands::output::failed())
         }
     }
 }

@@ -52,6 +52,41 @@ impl<D: Disk> Disk for std::sync::Arc<D> {
     }
 }
 
+/// Whether the error is about this moment and not about the file.
+///
+pub fn transient(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::EMFILE | libc::ENFILE | libc::ENOMEM | libc::EINTR)
+    ) || matches!(
+        error.kind(),
+        io::ErrorKind::OutOfMemory | io::ErrorKind::Interrupted
+    )
+}
+
+/// Writes a file under its unfinished name and renames it, without the sync of the directory.
+///
+pub fn finished(
+    disk: &impl Disk,
+    unfinished: &str,
+    name: &str,
+    fill: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    match disk.remove(unfinished) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    let done = disk
+        .create(unfinished)
+        .and_then(|()| fill())
+        .and_then(|()| disk.sync(unfinished))
+        .and_then(|()| disk.rename(unfinished, name));
+    if done.is_err() {
+        let _ = disk.remove(unfinished);
+    }
+    done
+}
+
 fn refused(text: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, text.to_owned())
 }

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Debug;
 use std::io;
 use std::os::unix::fs::DirBuilderExt;
@@ -14,6 +14,7 @@ use super::disk::Directory;
 use super::frame::BLOCK;
 use super::log::{Hooks, Kind, Loaded, Log, Opened, Pending, Places, Replayed, Settings};
 use super::writer::Waiter;
+use crate::durability::idempotency::{AUTOMATIC_KEPT, automatic};
 use crate::model::{Env, Job, State};
 
 pub const SEGMENT_VARIABLE: &str = "JOB_STATE_LOG_SEGMENT";
@@ -146,6 +147,7 @@ fn reserved(found: &mut Reservations, body: &Value) {
 
 struct Held {
     reservations: Reservations,
+    fading: VecDeque<Fading>,
     log: Log<Arc<Directory>>,
     newest: u64,
     since_snapshot: u64,
@@ -156,6 +158,12 @@ struct Held {
     live: Live,
     next_id: u64,
     stage: Stage,
+}
+
+struct Fading {
+    since: Instant,
+    place: (u32, String),
+    id: u64,
 }
 
 enum Stage {
@@ -571,6 +579,7 @@ pub fn attach(root: &Path, mark: &Value, files: bool) -> io::Result<Stop> {
     let clean = matches!(stop, Stop::Clean(_)) && counts.is_some();
     let mut held = Held {
         reservations,
+        fading: VecDeque::new(),
         log,
         newest: 0,
         since_snapshot: 0,
@@ -606,6 +615,7 @@ pub fn attach(root: &Path, mark: &Value, files: bool) -> io::Result<Stop> {
         held.given(root)?;
         crate::durability::failpoint("after-state-records");
     }
+    held.fading = held.automatic();
     *self::held() = Some(held);
     Ok(stop)
 }
@@ -681,10 +691,39 @@ fn meta(job: &Job) -> Meta {
 }
 
 impl Held {
+    fn automatic(&self) -> VecDeque<Fading> {
+        let since = Instant::now();
+        self.reservations
+            .iter()
+            .filter(|((_, key), _)| automatic(key))
+            .map(|(place, reserved)| Fading {
+                since,
+                place: place.clone(),
+                id: reserved.id,
+            })
+            .collect()
+    }
+
+    fn faded(&mut self) {
+        while let Some(fading) = self
+            .fading
+            .pop_front_if(|fading| fading.since.elapsed() >= AUTOMATIC_KEPT)
+        {
+            if self
+                .reservations
+                .get(&fading.place)
+                .is_some_and(|reserved| reserved.id == fading.id)
+            {
+                self.reservations.remove(&fading.place);
+            }
+        }
+    }
+
     /// A snapshot replaces the entries before it, so it is written only when no ended Job waits for the
     /// archive.
     fn snapshotted(&mut self, stop: Option<Value>) -> io::Result<()> {
         self.ended()?;
+        self.faded();
         let live: Vec<Value> = self
             .live
             .values()
@@ -1307,7 +1346,16 @@ pub fn idempotency(
             json!({"owner": owner, "key": key, "digest": digest, "version": version, "id": id});
         held.appended(Kind::Idempotency, &body)?;
         reserved(&mut held.reservations, &body);
-        Ok(id.is_some())
+        held.faded();
+        let automatic = automatic(key);
+        if let Some(id) = id.filter(|_| automatic) {
+            held.fading.push_back(Fading {
+                since: Instant::now(),
+                place: (owner, key.to_owned()),
+                id,
+            });
+        }
+        Ok(id.is_some() && !automatic)
     })
 }
 

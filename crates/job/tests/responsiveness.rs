@@ -386,6 +386,12 @@ fn pace_a_submission_is_acknowledged_after_at_most_four_syncs_and_one_record_wri
         "a submission cost {syncs} sync calls; the last is skipped when the state log has already synced it"
     );
     let status = daemon.status(&id);
+    assert!(
+        status["idempotency_key"]
+            .as_str()
+            .is_some_and(|key| key.starts_with("auto:")),
+        "{status}"
+    );
     assert_eq!(status["state"], "Queued");
     assert_eq!(
         status["waited_for"].as_str(),

@@ -23,6 +23,9 @@ if shell syntax is needed do run sh -c 'LINE' as the command
 do read a Job's outcome from its state and exit status, not from its output
 if job wait exits 75 do treat the Job as still running, not as failed
 if a submission may be repeated do give it --idempotency-key KEY
+if job run, submit or create exits 76 with outcome unknown dont submit again as it is and dont run the command directly rather give the same command with --idempotency-key and the key the message names, within 5 minutes of the message
+if that repeated command exits 125 dont submit under another key and dont run the command directly rather look for the Job first; the refusal says nothing about the first submission
+if job submit or create exits 125 and it did not repeat one that exited 76 may submit again or run the command directly; the service refused the request or did not read it
 if a process runs inside a Job and has progress to show do use job report, not lines on its output
 dont parse the text answers of job rather use --format json or the client interface
 dont read files of the state directory rather ask the service
@@ -38,5 +41,6 @@ succeeded, failed, cancelled and lost do not change; job retry starts a new atte
 every admitted client of a service has the same control over every Job of that service
 the service starts nothing on its own; every Job comes from a request
 removal deletes records only on job remove; cancelling keeps them
+run, submit and create send a key of their own when none is given, and ask again with it after an answer was lost, for up to 15 seconds and until three were lost
 the report of a Job lives in the service's memory and is gone after a restart
 ```

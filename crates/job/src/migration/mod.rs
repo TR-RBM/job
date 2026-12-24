@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 use crate::model::Job;
 use crate::objects::{DEFAULT_QUEUE, Graph, Kind};
 use crate::store::{Store, write_json};
+pub mod aside;
 mod messages;
 pub use messages::message;
 
@@ -142,13 +143,15 @@ fn validate(store: &Store) -> io::Result<Validated> {
 fn validate_only(
     store: &Store,
     only: Option<&BTreeSet<u64>>,
-    repair_counter: bool,
+    runtime: bool,
 ) -> io::Result<Validated> {
     let presets = crate::presets::Registry::load(store)?;
     crate::admission::Ledger::load(store)?;
     crate::pressure::control::Ledger::load(store)?;
-    crate::durability::audit::validate(store)?;
-    crate::operations::journal::validate(store)?;
+    if !runtime {
+        crate::durability::audit::validate(store)?;
+        crate::operations::journal::validate(store)?;
+    }
     crate::durability::idempotency::validate(store)?;
     let pending_resource_updates: Vec<_> = crate::resource_update::load(store)?
         .into_values()
@@ -327,7 +330,7 @@ fn validate_only(
         if graph.nodes.contains_key(&id) {
             job.spec.queue = Some(graph.path(id));
         }
-        if job.state.editable() && store.load_env(job.id).is_none() {
+        if !runtime && job.state.editable() && store.load_env(job.id).is_none() {
             return Err(error("invalid environment record"));
         }
         if store.result_file(job.id).exists() {
@@ -345,19 +348,24 @@ fn validate_only(
             executing.push(job);
         }
     }
+    if !runtime
+        && let Some(damage) =
+            crate::statelog::reading::with(&store.root, |reading| reading.damaged_environment())
+                .flatten()
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, damage));
+    }
     active_jobs.sort_unstable();
     executing.sort_by_key(|job| job.id);
     let next = match (logged, fs::read_to_string(store.root.join("next-id"))) {
         (true, _) => store.next_id().unwrap_or(0).max(1),
         (false, Ok(text)) => text.trim().parse::<u64>().map_err(io::Error::other)?,
-        (false, Err(e)) if e.kind() == io::ErrorKind::NotFound && (read == 0 || repair_counter) => {
-            1
-        }
+        (false, Err(e)) if e.kind() == io::ErrorKind::NotFound && (read == 0 || runtime) => 1,
         (false, Err(e)) => return Err(e),
     };
     let removed = crate::removal::highest_removed_id(store)?;
     let lags = highest.is_some_and(|id| id >= next) || removed >= next;
-    if next == u64::MAX || (next == 0 || lags) && !repair_counter {
+    if next == u64::MAX || (next == 0 || lags) && !runtime {
         return Err(error(
             "next Job identity does not exceed all persisted identities",
         ));
@@ -378,16 +386,7 @@ fn validate_only(
     let links = store.root.join("links");
     if links.exists() {
         for entry in fs::read_dir(links)? {
-            let entry = entry?;
-            if entry
-                .path()
-                .extension()
-                .is_some_and(|extension| extension == "json")
-            {
-                let link: crate::link::Link = serde_json::from_slice(&fs::read(entry.path())?)?;
-                if entry.file_name() != format!("{}.json", link.name).as_str() {
-                    return Err(error("network link file and record names differ"));
-                }
+            if let Some(link) = crate::link::record(&entry?)? {
                 for process in [link.holder, link.relay] {
                     if process.boot_id.is_some()
                         && process.boot_id != crate::process::boot_token().ok()

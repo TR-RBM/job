@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::io;
 
-use super::disk::Disk;
+use super::disk::{self, Disk};
 use super::frame::{self, BLOCK, ENTRY_HEADER, Fault, GROUP_HEADER, Reader, Segment};
 use super::segment;
 
@@ -292,12 +292,11 @@ fn scanned(disk: &impl Disk, number: u32) -> Result<Scanned, Refusal> {
     })
 }
 
-fn placed(disk: &impl Disk, name: &str, bytes: &[u8]) -> Result<String, Refusal> {
+fn placed(disk: &impl Disk, name: &str, bytes: &[u8]) -> io::Result<()> {
     let unfinished = format!("new-{name}.tmp");
-    disk.create(&unfinished)?;
-    disk.write(&unfinished, 0, bytes)?;
-    disk.sync(&unfinished)?;
-    Ok(unfinished)
+    disk::finished(disk, &unfinished, name, || {
+        disk.write(&unfinished, 0, bytes)
+    })
 }
 
 struct Part {
@@ -316,6 +315,7 @@ pub struct Archive<D> {
     parts: BTreeMap<u32, Part>,
     records: BTreeMap<(u64, u32), (Located, bool)>,
     next_ordinal: u64,
+    unsynced: bool,
 }
 
 impl<D: Disk> Archive<D> {
@@ -335,6 +335,7 @@ impl<D: Disk> Archive<D> {
             parts: BTreeMap::new(),
             records: BTreeMap::new(),
             next_ordinal: 0,
+            unsynced: false,
         };
         for (at, number) in segments.iter().copied().enumerate() {
             let last = at + 1 == segments.len();
@@ -420,7 +421,16 @@ impl<D: Disk> Archive<D> {
         }
     }
 
+    fn synced(&mut self) -> Result<(), Refusal> {
+        if self.unsynced {
+            self.disk.sync_directory()?;
+            self.unsynced = false;
+        }
+        Ok(())
+    }
+
     fn closed(&mut self, number: u32) -> Result<(), Refusal> {
+        self.synced()?;
         let Some(part) = self.parts.get_mut(&number) else {
             return Ok(());
         };
@@ -429,14 +439,14 @@ impl<D: Disk> Archive<D> {
         }
         part.mark = self.next_ordinal;
         let bytes = hint_bytes(number, part.mark, &part.hints);
-        let unfinished = placed(&self.disk, &hint(number), &bytes)?;
-        self.disk.rename(&unfinished, &hint(number))?;
-        self.disk.sync_directory()?;
+        placed(&self.disk, &hint(number), &bytes)?;
         part.closed = true;
-        Ok(())
+        self.unsynced = true;
+        self.synced()
     }
 
     fn active(&mut self, needed: u64) -> Result<u32, Refusal> {
+        self.synced()?;
         if let Some((number, part)) = self.parts.iter().next_back()
             && !part.closed
         {
@@ -453,9 +463,8 @@ impl<D: Disk> Archive<D> {
             salt,
             first_lsn: 1,
         };
-        let unfinished = placed(&self.disk, &data(number), &header.encode())?;
-        self.disk.rename(&unfinished, &data(number))?;
-        self.disk.sync_directory()?;
+        placed(&self.disk, &data(number), &header.encode())?;
+        self.unsynced = true;
         self.parts.insert(
             number,
             Part {
@@ -467,6 +476,7 @@ impl<D: Disk> Archive<D> {
                 hints: Vec::new(),
             },
         );
+        self.synced()?;
         Ok(number)
     }
 
@@ -843,23 +853,20 @@ impl<D: Disk> Archive<D> {
                     at += frame::entry_size(body.len()).unwrap_or(0) as u64;
                 }
             }
-            let new_data = placed(&self.disk, &data(target), &bytes)?;
-            let mark = self.next_ordinal;
-            let new_hint = placed(&self.disk, &hint(target), &hint_bytes(target, mark, &hints))?;
-            self.disk.rename(&new_data, &data(target))?;
-            self.disk.rename(&new_hint, &hint(target))?;
-            self.disk.sync_directory()?;
+            placed(&self.disk, &data(target), &bytes)?;
+            self.unsynced = true;
             self.parts.insert(
                 target,
                 Part {
                     salt,
-                    mark,
-                    closed: true,
-                    end: 0,
-                    next: 0,
+                    mark: 0,
+                    closed: false,
+                    end: bytes.len() as u64,
+                    next,
                     hints,
                 },
             );
+            self.closed(target)?;
         }
         self.disk.remove(&hint(number))?;
         self.disk.remove(&data(number))?;

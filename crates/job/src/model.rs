@@ -483,6 +483,8 @@ pub struct ShimResult {
     pub output_held_open: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command_ended_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_ms: Option<u64>,
     pub usage: Usage,
     pub oom_group_kill: u64,
     #[serde(default)]

@@ -7,6 +7,7 @@ use serde_json::Value;
 use crate::model::{Queue, Settings};
 use crate::store::Store;
 
+pub const FILE: &str = "objects.json";
 pub const ROOT: u64 = 1;
 pub const DEFAULT_QUEUE: u64 = 2;
 
@@ -38,6 +39,8 @@ pub struct Graph {
     pub nodes: BTreeMap<u64, Node>,
     #[serde(default)]
     pub retired: BTreeMap<u64, View>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovered_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,6 +109,7 @@ impl Graph {
             next_id: 3,
             nodes: BTreeMap::new(),
             retired: BTreeMap::new(),
+            recovered_ms: None,
         };
         for (id, parent, name, kind) in [
             (ROOT, None, "", Kind::Group),
@@ -131,9 +135,7 @@ impl Graph {
     }
 
     pub fn load(store: &Store) -> io::Result<Self> {
-        let path = store.root.join("objects.json");
-        let graph = match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other)?,
+        match Self::read(&store.root.join(FILE)) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 let mut graph = Self::fresh();
                 for queue in store.load_queues()? {
@@ -146,17 +148,56 @@ impl Graph {
                     };
                     graph.update_queue(id, &queue).map_err(io::Error::other)?;
                 }
-                graph
+                graph.validate().map_err(io::Error::other)?;
+                Ok(graph)
             }
-            Err(e) => return Err(e),
-        };
+            read => read,
+        }
+    }
+
+    pub fn read(path: &std::path::Path) -> io::Result<Self> {
+        let graph: Self =
+            serde_json::from_slice(&std::fs::read(path)?).map_err(io::Error::other)?;
         graph.validate().map_err(io::Error::other)?;
         Ok(graph)
     }
 
+    /// Gives a Queue that Jobs name and the graph lost an entry under its own number.
+    ///
+    pub fn recover_queue(&mut self, id: u64, waited_for: bool, created_ms: u64) {
+        let mut name = format!("recovered-{id}");
+        while self
+            .nodes
+            .values()
+            .any(|node| node.parent == Some(ROOT) && node.name == name)
+        {
+            name.push('-');
+        }
+        let node = Node {
+            id,
+            parent: Some(ROOT),
+            name,
+            kind: Kind::Queue,
+            owner_uid: job_sys::ids::uid(),
+            created_ms,
+            paused: true,
+            closed: true,
+            draining: false,
+            config: BTreeMap::new(),
+        };
+        self.next_id = self.next_id.max(id.saturating_add(1));
+        self.retired.remove(&id);
+        self.nodes.insert(id, node);
+        if !waited_for {
+            let view = self.view(id);
+            self.nodes.remove(&id);
+            self.retired.insert(id, view);
+        }
+    }
+
     pub fn save(&self, store: &Store) -> io::Result<()> {
         self.validate().map_err(io::Error::other)?;
-        crate::store::write_json(&store.root.join("objects.json"), self)?;
+        crate::migration::aside::save_with_copy(&store.root.join(FILE), self)?;
         crate::operations::journal::observe_objects(self);
         crate::clientif::changes::objects(self);
         Ok(())

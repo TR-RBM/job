@@ -1446,14 +1446,24 @@ pub fn unknown(name: &str) {
 }
 
 pub fn validate(store: &Store) -> io::Result<()> {
+    if foreign(store)?.is_empty() {
+        return Ok(());
+    }
+    Err(io::Error::other(super::message("invalid audit journal")))
+}
+
+/// The entries of the journal's directory that are not its own.
+///
+pub fn foreign(store: &Store) -> io::Result<Vec<PathBuf>> {
     let directory = directory(store);
     match fs::symlink_metadata(&directory) {
         Ok(metadata) if metadata.is_dir() => {}
         Ok(_) => return Err(io::Error::other(super::message("invalid audit journal"))),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error),
     }
     let known = rotated(&directory)?;
+    let mut found = Vec::new();
     for entry in fs::read_dir(&directory)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -1462,10 +1472,10 @@ pub fn validate(store: &Store) -> io::Result<()> {
                 .iter()
                 .any(|first| name.to_str() == Some(format!("{first}.jsonl").as_str()));
         if !listed || !entry.file_type()?.is_file() {
-            return Err(io::Error::other(super::message("invalid audit journal")));
+            found.push(entry.path());
         }
     }
-    Ok(())
+    Ok(found)
 }
 
 #[derive(Debug, PartialEq, Eq)]

@@ -9,6 +9,7 @@ use crate::model::{Job, State as JobState};
 use crate::objects::Graph;
 use crate::store::{Store, write_json};
 
+pub const FILE: &str = "pressure.json";
 pub const SAMPLE_MS: u64 = 1000;
 const EVENT_LIMIT: usize = 256;
 
@@ -282,7 +283,7 @@ impl Default for Ledger {
 
 impl Ledger {
     pub fn load(store: &Store) -> io::Result<Self> {
-        match std::fs::read(store.root.join("pressure.json")) {
+        match std::fs::read(store.root.join(FILE)) {
             Ok(bytes) => {
                 let ledger: Self = serde_json::from_slice(&bytes)?;
                 if ledger.schema_version != 1 || ledger.events.len() > EVENT_LIMIT {
@@ -699,7 +700,7 @@ impl Controller {
             }
             next.views.insert(key, view);
         }
-        write_json(&store.root.join("pressure.json"), &next)?;
+        write_json(&store.root.join(FILE), &next)?;
         self.ledger = next;
         crate::operations::journal::observe_pressure(&self.ledger, graph);
         self.last_sample = Some(now);

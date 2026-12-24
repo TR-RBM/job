@@ -97,6 +97,42 @@ const CATALOGUE: &[(&str, &str)] = &[
         "the service closed {count} connections in a row without an answer; nothing was repeated beyond that",
         "der Dienst hat {count} Verbindungen nacheinander ohne Antwort geschlossen; darüber hinaus wurde nichts wiederholt",
     ),
+    (
+        "the service closed the connection before it had read the request, so nothing was carried out; give the command again",
+        "der Dienst hat die Verbindung geschlossen, bevor er die Anfrage gelesen hatte, also wurde nichts ausgeführt; gib den Befehl noch einmal",
+    ),
+    (
+        "the submission may have been carried out: the service read it, but no answer arrived ({reason}); do not submit it again as it is: the same command with --idempotency-key {key}, given within {minutes} minutes from now, never runs twice",
+        "die Einreichung wurde vielleicht ausgeführt: der Dienst hat sie gelesen, aber es kam keine Antwort an ({reason}); reiche nicht unverändert noch einmal ein: derselbe Befehl mit --idempotency-key {key}, ab jetzt binnen {minutes} Minuten gegeben, läuft nie zweimal",
+    ),
+    (
+        "the submission may have been carried out: the service read it, but no answer arrived ({reason}); it was sent more than {minutes} minutes ago, so the service may soon forget its key {key}: look with `job list --all` whether the Job is there before you submit it again",
+        "die Einreichung wurde vielleicht ausgeführt: der Dienst hat sie gelesen, aber es kam keine Antwort an ({reason}); sie wurde vor mehr als {minutes} Minuten gesendet, also vergisst der Dienst ihren Schlüssel {key} vielleicht bald: sieh mit `job list --all` nach, ob der Job da ist, bevor du sie noch einmal einreichst",
+    ),
+    (
+        "too much time has passed to ask again",
+        "es ist zu viel Zeit vergangen, um noch einmal zu fragen",
+    ),
+    (
+        "it ended {count} times after it had read the submission",
+        "er endete {count} Mal, nachdem er die Einreichung gelesen hatte",
+    ),
+    (
+        "Job {id} belongs to this idempotency key and its record cannot be read; nothing was added",
+        "Job {id} gehört zu diesem Idempotenz-Schlüssel, und sein Datensatz lässt sich nicht lesen; es wurde nichts angelegt",
+    ),
+    (
+        "the submission may have been carried out: the service read it, but no answer arrived ({reason}); do not submit it again under another key: the same command with --idempotency-key {key} never runs twice",
+        "die Einreichung wurde vielleicht ausgeführt: der Dienst hat sie gelesen, aber es kam keine Antwort an ({reason}); reiche nicht unter einem anderen Schlüssel noch einmal ein: derselbe Befehl mit --idempotency-key {key} läuft nie zweimal",
+    ),
+    (
+        "none came within {seconds} s",
+        "binnen {seconds} s kam keine",
+    ),
+    (
+        "asked again, it refused: {error}",
+        "noch einmal gefragt, lehnte er ab: {error}",
+    ),
     ("usage: job service stop", "Aufruf: job service stop"),
     (
         "no service runs on {state}; there is nothing to stop",

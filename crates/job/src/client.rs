@@ -3,6 +3,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
 use crate::model::{Declared, Env, Request, Response, Spec};
+use crate::ondemand::again::{Asking, Ended};
 
 const PING_TIMEOUT_S: u64 = 2;
 
@@ -10,11 +11,12 @@ pub fn call(socket: &Path, request: &Request) -> io::Result<Response> {
     crate::commands::output::contacted();
     let mut stream = UnixStream::connect(socket)?;
     send(&mut stream, request)?;
-    receive(stream)?.ok_or_else(|| {
-        io::Error::new(
+    receive(stream).map_err(|ended| match ended {
+        Ended::Failed(error) => error,
+        Ended::Unread | Ended::Unanswered => io::Error::new(
             io::ErrorKind::UnexpectedEof,
             "the service closed the connection without an answer",
-        )
+        ),
     })
 }
 
@@ -34,21 +36,21 @@ fn send(stream: &mut UnixStream, request: &Request) -> io::Result<()> {
     stream.write_all(&bytes)
 }
 
-fn receive(stream: UnixStream) -> io::Result<Option<Response>> {
-    let mut line = String::new();
-    match BufReader::new(stream).read_line(&mut line) {
-        Ok(0) => return Ok(None),
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::ConnectionReset => return Ok(None),
-        Err(error) => return Err(error),
+fn receive(stream: UnixStream) -> Result<Response, Ended> {
+    let mut line = Vec::new();
+    match BufReader::new(stream).read_until(b'\n', &mut line) {
+        Err(error) if error.kind() != io::ErrorKind::ConnectionReset => {
+            return Err(Ended::Failed(error));
+        }
+        Err(_) if line.is_empty() => return Err(Ended::Unread),
+        _ => {}
     }
-    serde_json::from_str(&line)
-        .map(crate::durability::negotiation::understood)
-        .map(Some)
-        .map_err(io::Error::other)
+    match serde_json::from_slice(&line) {
+        Ok(response) => Ok(crate::durability::negotiation::understood(response)),
+        Err(_) if !line.ends_with(b"\n") => Err(Ended::Unanswered),
+        Err(error) => Err(Ended::Failed(error.into())),
+    }
 }
-
-const ATTEMPTS: usize = 5;
 
 pub fn reads_only(request: &Request) -> bool {
     match request {
@@ -77,20 +79,15 @@ pub fn reads_only(request: &Request) -> bool {
     }
 }
 
-fn keyed(request: &mut Request) -> bool {
+fn keyed(request: &mut Request) -> Option<String> {
     match request {
         Request::Submit {
             idempotency_key, ..
         }
         | Request::Create {
             idempotency_key, ..
-        } => {
-            if idempotency_key.is_none() {
-                *idempotency_key = Some(automatic_key());
-            }
-            true
-        }
-        _ => false,
+        } => Some(idempotency_key.get_or_insert_with(automatic_key).clone()),
+        _ => None,
     }
 }
 
@@ -112,51 +109,43 @@ fn automatic_key() -> String {
 pub fn request(socket: &Path, request: &Request) -> Result<Response, String> {
     crate::commands::output::contacted();
     let mut request = request.clone();
-    let on_demand = matches!(
-        crate::ondemand::reach(),
-        crate::ondemand::Reach::OnDemand(_)
-    );
-    let keyed = if on_demand {
-        keyed(&mut request)
-    } else {
-        matches!(
-            &request,
-            Request::Submit {
-                idempotency_key: Some(_),
-                ..
-            } | Request::Create {
-                idempotency_key: Some(_),
-                ..
+    let key = keyed(&mut request);
+    let mut asking = Asking::new(key, reads_only(&request));
+    loop {
+        let (mut stream, started) = match crate::ondemand::connect(socket) {
+            Ok(connected) => connected,
+            Err(reason) => {
+                asking.unreachable(reason)?;
+                continue;
             }
-        )
-    };
-    let repeatable = keyed || reads_only(&request);
-    for _ in 0..ATTEMPTS {
-        let (mut stream, started) = crate::ondemand::connect(socket)?;
-        let sent = send(&mut stream, &request);
-        if let Some(started) = started {
-            started.confirm()?;
-        }
-        let answer = match sent {
-            Ok(()) => receive(stream).map_err(|error| error.to_string())?,
-            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => None,
-            Err(error) if error.kind() == io::ErrorKind::ConnectionReset => None,
-            Err(error) => return Err(error.to_string()),
         };
-        if let Some(response) = answer {
-            return Ok(response);
+        asking.sending()?;
+        let sent = send(&mut stream, &request);
+        if let Some(started) = started
+            && let Err(reason) = started.confirm()
+        {
+            return Err(asking.unready(reason, &stream));
         }
-        if !repeatable {
-            return Err(crate::ondemand::message(
-                "the service ended before it answered; the request may have been carried out, so it is not repeated; look at the state before asking again",
-                &[],
-            ));
+        let whole = sent.is_ok();
+        if let Err(error) = sent
+            && !matches!(
+                error.kind(),
+                io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+            )
+        {
+            return Err(asking.failed(error.to_string(), false));
+        }
+        match receive(stream) {
+            Ok(response) => return asking.answered(response),
+            Err(Ended::Unread) => asking.closed(false)?,
+            Err(Ended::Unanswered) => asking.closed(whole)?,
+            Err(Ended::Failed(error)) => return Err(asking.failed(error.to_string(), whole)),
         }
     }
-    Err(crate::ondemand::message(
-        "the service closed {count} connections in a row without an answer; nothing was repeated beyond that",
-        &[("count", ATTEMPTS.to_string())],
-    ))
+}
+
+pub fn unknown() -> bool {
+    crate::ondemand::again::unknown()
 }
 
 pub fn argv_of(words: &[String]) -> Vec<String> {

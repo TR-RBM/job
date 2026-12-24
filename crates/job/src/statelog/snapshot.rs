@@ -1,6 +1,6 @@
 use std::io;
 
-use super::disk::Disk;
+use super::disk::{self, Disk};
 use super::segment;
 
 const MAGIC: [u8; 8] = *b"jobsnap\0";
@@ -94,10 +94,9 @@ fn read(disk: &impl Disk, lsn: u64) -> Result<Option<Vec<u8>>, Refusal> {
 
 pub fn write(disk: &impl Disk, lsn: u64, body: &[u8]) -> Result<(), Refusal> {
     let (unfinished, name) = (unfinished(lsn), name(lsn));
-    disk.create(&unfinished)?;
-    disk.write(&unfinished, 0, &framed(lsn, body))?;
-    disk.sync(&unfinished)?;
-    disk.rename(&unfinished, &name)?;
+    disk::finished(disk, &unfinished, &name, || {
+        disk.write(&unfinished, 0, &framed(lsn, body))
+    })?;
     disk.sync_directory()?;
     if read(disk, lsn)?.as_deref() != Some(body) {
         return Err(Refusal::Damaged { lsn });

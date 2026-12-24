@@ -468,6 +468,7 @@ impl Daemon {
     ) -> io::Result<Daemon> {
         crate::process::Handle::open(std::process::id() as i32, None)?.signal(0)?;
         let boot_id = crate::process::boot_id()?;
+        crate::migration::aside::settle(&store, selection)?;
         crate::durability::boot::note(&store, &boot_id);
         let (config, config_source) = loaded;
         for id in selection.ids(&store) {
@@ -683,15 +684,27 @@ impl Daemon {
                     );
                     return Ok(());
                 }
+                let excused = crate::migration::aside::excused(&self.objects, &job);
+                if excused
+                    && job.supervisor_boot_id.as_deref() == Some(self.boot_id.as_str())
+                    && !self.update_pending()
+                    && crate::durability::exit::result(&self.store, &job).is_none()
+                    && let Some(tree) = &self.tree
+                    && crate::migration::aside::adopt(tree, &mut job)?
+                {
+                    self.store.save_job(&job)?;
+                }
                 if job.supervisor_boot_id.as_deref() == Some(self.boot_id.as_str())
                     && crate::durability::exit::result(&self.store, &job).is_none()
                     && (!job.aggregate_domains.is_empty()
                         || job
                             .queue_id
                             .is_some_and(|q| !crate::aggregate::chain(&self.objects, q).is_empty()))
-                    && (job.queue_id.is_none_or(|q| {
-                        crate::aggregate::chain(&self.objects, q) != job.aggregate_domains
-                    }) || job.workload_cgroup != cgroup_of(&self.tree, &job)
+                    && (!excused
+                        && job.queue_id.is_none_or(|q| {
+                            crate::aggregate::chain(&self.objects, q) != job.aggregate_domains
+                        })
+                        || job.workload_cgroup != cgroup_of(&self.tree, &job)
                         || self.tree.as_ref().is_none_or(|tree| {
                             self.changed_domains(tree, &job.aggregate_domains).is_some()
                         }))
@@ -2071,14 +2084,7 @@ impl Daemon {
 
     fn restart_ended(&mut self, now: u64) {
         for (id, attempt) in self.restarts.due(now) {
-            let orphan = self.load(id).is_none_or(|job| {
-                job.spec.declared.bound_to.is_some_and(|bound| {
-                    self.jobs
-                        .get(&bound)
-                        .is_none_or(|other| other.state.terminal())
-                })
-            });
-            if orphan {
+            if self.load(id).is_none_or(|job| self.outlives_bound(&job)) {
                 self.restarts.forget(id);
                 continue;
             }
@@ -2093,6 +2099,14 @@ impl Daemon {
                 _ => {}
             }
         }
+    }
+
+    fn outlives_bound(&self, job: &Job) -> bool {
+        job.spec.declared.bound_to.is_some_and(|bound| {
+            self.jobs
+                .get(&bound)
+                .is_none_or(|other| other.state.terminal())
+        })
     }
 
     fn drop_unmet_dependencies(&mut self, now: u64) {
@@ -2809,6 +2823,34 @@ impl Daemon {
         now: u64,
     ) -> Option<(Job, crate::process::Handle, crate::durability::launch::Gate)> {
         let mut job = self.jobs.get(&id).cloned()?;
+        let env = match crate::migration::aside::environment(&self.store, id) {
+            Ok(Some(env)) => env,
+            missing => {
+                job.state = State::Running;
+                self.jobs.insert(id, job);
+                let said =
+                    |text: &str| crate::migration::message(text).replace("{id}", &id.to_string());
+                match missing {
+                    Err(error) => {
+                        let reason = said(
+                            "the environment stored for this Job cannot be read: {error}; job retry {id} --current-env starts it with the environment you run that command in",
+                        );
+                        self.unstarted(id, &reason.replace("{error}", &error.to_string()), now);
+                    }
+                    Ok(_) => {
+                        let result = ShimResult {
+                            start_error: Some(said(
+                                "the environment stored for this Job is damaged or missing, so the command was not started; job retry {id} --current-env starts it with the environment you run that command in",
+                            )),
+                            finished_ms: now,
+                            ..ShimResult::default()
+                        };
+                        self.finalize(id, result, now);
+                    }
+                }
+                return None;
+            }
+        };
         match self.connect(&mut job) {
             Ok(link) => {
                 if link != job.link || job.network.is_some() {
@@ -2869,7 +2911,7 @@ impl Daemon {
             .make_run_dir(id)
             .and_then(|()| {
                 job.log = self.store.log_file(id);
-                crate::durability::launch::sealed_record(&job, self.store.load_env(id).as_ref())
+                crate::durability::launch::sealed_record(&job, Some(&env))
             })
             .and_then(|record| {
                 spawn_shim(
@@ -2944,6 +2986,7 @@ impl Daemon {
             return;
         };
         job.durability.command_ended = None;
+        let asked = crate::durability::exit::drop_late_stop(&mut job, &result);
         let _ = self.checkpoint_ordering();
         let watched = self.watched.remove(&id).unwrap_or_default();
         self.supervisors.remove(&id);
@@ -3005,15 +3048,18 @@ impl Daemon {
             }
             _ => crate::durability::exit::save_terminal(&self.store, &job),
         }
-        let retried = job.state == State::Failed
+        let retried = !asked
+            && job.state == State::Failed
             && job.spec.declared.retries.is_some_and(|retries| {
                 job.attempt.saturating_sub(job.preempted_attempts) <= u64::from(retries)
             })
+            && !self.outlives_bound(&job)
             && self.unmet_dependency(&job).is_none();
         let preempted = job.preempted_for.is_some() && job.state != State::Succeeded;
         if retried || preempted {
             self.launches.retries.push((job.id, job.attempt));
-        } else if !self.machine_ending
+        } else if !asked
+            && !self.machine_ending
             && job
                 .spec
                 .declared
@@ -3040,6 +3086,9 @@ impl Daemon {
         }
         if let Some(name) = self.services.ended(&job, now) {
             for id in self.services.dependents_to_restart(&name) {
+                if let Some(job) = self.jobs.get_mut(&id).filter(|job| job.stop.is_none()) {
+                    job.durability.stop_bound = job.state.active();
+                }
                 self.stop(
                     id,
                     StopKind::Cancelled,
@@ -3130,6 +3179,7 @@ impl Daemon {
         }
         self.publish_start(&mut job);
         job.stop = Some(Stop { kind, line });
+        job.durability.stop_ordered_ms = Some(now_ms());
         job.suspension.requested = false;
         job.suspension.pending = job.workload_cgroup.is_some();
         job.state = State::Stopping;
@@ -3265,14 +3315,7 @@ impl Daemon {
                     waiter_id,
                     (victim_priority, waiter_priority),
                 );
-                let stopped = crate::cancellation::select(
-                    &self.store,
-                    &self.objects,
-                    &crate::cancellation::Target::Job { id },
-                    false,
-                )
-                .and_then(|selection| self.commit_cancellation(selection, now));
-                if let Err(error) = stopped {
+                if let Err(error) = self.cancel_unasked(id, now) {
                     crate::service::log::warning(&format!(
                         "job {id}: chosen to make room for Job {waiter_id}, but not stopped: {error}"
                     ));
@@ -3310,19 +3353,16 @@ impl Daemon {
             .jobs
             .values()
             .filter(|job| !job.state.terminal() && job.stop.is_none())
-            .filter(|job| {
-                job.spec.declared.bound_to.is_some_and(|bound| {
-                    self.jobs
-                        .get(&bound)
-                        .is_none_or(|other| other.state.terminal())
-                })
-            })
+            .filter(|job| self.outlives_bound(job))
             .map(|job| job.id)
             .collect();
         for id in orphans {
-            if let Response::Error { message } = self.cancel(id, "", now) {
+            if let Some(job) = self.jobs.get_mut(&id) {
+                job.durability.stop_bound = job.state.active();
+            }
+            if let Err(error) = self.cancel_unasked(id, now) {
                 crate::service::log::warning(&format!(
-                    "job {id}: the Job it is bound to ended, but it was not cancelled: {message}"
+                    "job {id}: the Job it is bound to ended, but it was not cancelled: {error}"
                 ));
             }
         }
@@ -3359,28 +3399,34 @@ impl Daemon {
                 {
                     job.durability.command_ended = Some(ended);
                 }
+                self.release_host_stop(id);
                 continue;
             }
             if alive == Some(false) {
-                if let Some(result) = crate::durability::exit::result(&self.store, current) {
-                    self.finalize(id, result, now);
-                    continue;
-                }
-                if let Some(result) = crate::durability::exit::recorded(&self.store, current) {
-                    if let Some(path) = self.cgroup(id) {
-                        let _ = Tree::kill(&path);
-                        let _ = Tree::remove(&path);
+                use crate::durability::exit::Left;
+                match crate::durability::exit::left(&self.store, current) {
+                    Err(_) => continue,
+                    Ok(Left::Result(result)) => {
+                        self.finalize(id, result, now);
+                        continue;
                     }
-                    self.finalize(id, result, now);
-                    continue;
-                }
-                if crate::durability::launch::never_started(&self.store, current) {
-                    self.unstarted(
-                        id,
-                        &crate::durability::launch::unconfirmed_saying(&self.store, id),
-                        now,
-                    );
-                    continue;
+                    Ok(Left::Exit(result)) => {
+                        if let Some(path) = self.cgroup(id) {
+                            let _ = Tree::kill(&path);
+                            let _ = Tree::remove(&path);
+                        }
+                        self.finalize(id, result, now);
+                        continue;
+                    }
+                    Ok(Left::NeverStarted) => {
+                        self.unstarted(
+                            id,
+                            &crate::durability::launch::unconfirmed_saying(&self.store, id),
+                            now,
+                        );
+                        continue;
+                    }
+                    Ok(Left::Nothing) => {}
                 }
                 if let Some(job) = self.jobs.get_mut(&id) {
                     let line = crate::durability::boot::lost(&self.store, job, &self.boot_id);
@@ -3398,6 +3444,17 @@ impl Daemon {
                     now,
                 );
             }
+        }
+    }
+
+    fn release_host_stop(&mut self, id: u64) {
+        if self.host_stop_pending == Some(id)
+            && matches!(
+                signal_job(self.cgroup(id).as_deref(), self.supervisors.get(&id), 0),
+                Ok(0)
+            )
+        {
+            self.host_stop_pending = None;
         }
     }
 
@@ -3715,7 +3772,11 @@ impl Daemon {
             }
             return Ok(Some(State::Cancelled));
         }
-        if job.stop.is_none() {
+        if job
+            .stop
+            .as_ref()
+            .is_none_or(|stop| stop.kind != StopKind::Cancelled)
+        {
             self.stop_checked(
                 job.id,
                 StopKind::Cancelled,
@@ -3723,11 +3784,7 @@ impl Daemon {
                 true,
                 now,
             )?;
-        } else if job
-            .stop
-            .as_ref()
-            .is_some_and(|stop| stop.kind == StopKind::Cancelled)
-        {
+        } else {
             let cgroup = cgroup_of(&self.tree, &job);
             if let Some(path) = &cgroup {
                 crate::freezer::write(path, false)?;
@@ -3878,6 +3935,31 @@ impl Daemon {
     }
 
     fn commit_cancellation(
+        &mut self,
+        selection: crate::cancellation::Selection,
+        now: u64,
+    ) -> io::Result<crate::cancellation::Operation> {
+        for member in &selection.members {
+            if let Some(job) = self.jobs.get_mut(&member.id)
+                && job.attempt == member.attempt
+                && crate::durability::exit::ask(job)
+                && let Err(error) = self.store.save_job(job)
+            {
+                job.durability.stop_asked = false;
+                return Err(error);
+            }
+        }
+        self.record_cancellation(selection, now)
+    }
+
+    fn cancel_unasked(&mut self, id: u64, now: u64) -> io::Result<()> {
+        let target = crate::cancellation::Target::Job { id };
+        crate::cancellation::select(&self.store, &self.objects, &target, false)
+            .and_then(|selection| self.record_cancellation(selection, now))
+            .map(|_| ())
+    }
+
+    fn record_cancellation(
         &mut self,
         selection: crate::cancellation::Selection,
         now: u64,
@@ -4117,6 +4199,10 @@ impl Daemon {
                     .values()
                     .filter_map(|j| j.spec.declared.net_secret_file.clone()),
             )
+            .chain(crate::migration::aside::net_secrets(
+                &self.store,
+                &self.objects,
+            ))
             .collect();
         crate::netsecret::sweep(&self.store.root, &used);
     }

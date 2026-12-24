@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use super::archive::{self, Archive, Located, Meta};
-use super::blobs::{self, Blobs};
+use super::blobs::{self, Aside, Blobs, Notice};
 use super::disk::Disk;
 use super::frame::Refused;
 use super::index::{Entry, Index};
@@ -201,6 +201,83 @@ impl<D: Disk> Pending<D> {
     }
 }
 
+fn told(text: &str, values: &[(&str, &str)]) {
+    let text = values
+        .iter()
+        .fold(crate::migration::message(text), |text, (name, value)| {
+            text.replace(&format!("{{{name}}}"), value)
+        });
+    crate::service::log::warning(&text);
+}
+
+fn replaced(blobs: &impl Disk, aside: Option<&Aside>) {
+    let path = ("path", blobs::SECRET);
+    match aside {
+        Some(aside) => told(
+            "{path} cannot be used: {error}. It was set aside as {aside}, and a new key takes its place",
+            &[
+                path,
+                ("error", &aside.reason),
+                ("aside", aside.to.as_deref().unwrap_or_default()),
+            ],
+        ),
+        None if blobs
+            .list()
+            .is_ok_and(|names| names.iter().any(|name| blobs::stands_for(name).is_some())) =>
+        {
+            told(
+                "{path} is missing though environments are stored, and a new key takes its place",
+                &[path],
+            );
+        }
+        None => {}
+    }
+}
+
+fn noticed(notice: &Notice) {
+    match notice {
+        Notice::Aside(Aside { name, reason, to }) => match to {
+            Ok(to) => told(
+                "blobs/{name} cannot be used and was set aside as blobs/{aside}: {error}. A Job that needs this environment does not start; submit it again, or start it with job retry ID --current-env",
+                &[("name", name), ("aside", to), ("error", reason)],
+            ),
+            Err(refused) => told(
+                "blobs/{name} cannot be used and could not be renamed: {error}; {refused}. A Job that needs this environment does not start; submit it again, or start it with job retry ID --current-env",
+                &[
+                    ("name", name),
+                    ("error", reason),
+                    ("refused", &refused.to_string()),
+                ],
+            ),
+        },
+        Notice::Gone { name } => told(
+            "blobs/{name} is gone. A Job that needs this environment does not start; submit it again, or start it with job retry ID --current-env",
+            &[("name", name)],
+        ),
+        Notice::Back { name, from } => told(
+            "blobs/{from} is whole and is used again as blobs/{name}",
+            &[("from", from), ("name", name)],
+        ),
+    }
+}
+
+fn warn<D: Disk>(blobs: &mut Blobs<D>, new_secret: bool, replaced_before: bool) {
+    for notice in blobs.told(noticed) {
+        if !new_secret || !matches!(notice, Notice::Aside(Aside { to: Ok(_), .. })) {
+            noticed(&notice);
+        }
+    }
+    if blobs.lost() > 0 && (new_secret || replaced_before) {
+        told(
+            "{count} stored environments are set aside as blobs/damaged-…, and {path} was replaced at this start or before. If you have the old key, stop the service, leave {path} as it is, put the old key beside it as damaged-store.secret.old and start the service again; the environments that belong to it are then used again",
+            &[
+                ("count", &blobs.lost().to_string()),
+                ("path", blobs::SECRET),
+            ],
+        );
+    }
+}
+
 fn entry(located: &Located) -> Entry {
     Entry {
         id: located.meta.id,
@@ -267,14 +344,19 @@ impl<D: Disk + Clone + Send + 'static> Log<D> {
             size: settings.archive,
             salt: salt(&hooks.random),
         };
-        let secret = blobs::secret(&places.root, || {
+        let random = || {
             let mut secret = [0u8; 32];
             for part in secret.as_chunks_mut::<8>().0 {
                 part.copy_from_slice(&(hooks.random)().to_le_bytes());
             }
             secret
+        };
+        let (secret, new) = blobs::settled_secret(&places.root, random, |aside| {
+            replaced(&places.blobs, aside);
         })?;
-        let blobs = Blobs::open(places.blobs, secret, settings.blobs)?;
+        let earlier = blobs::earlier(&places.root)?;
+        let mut blobs = Blobs::open(places.blobs, secret, earlier.secrets, settings.blobs)?;
+        warn(&mut blobs, new, !earlier.names.is_empty());
         let writer = Writer::start(
             places.log.clone(),
             recovered.active,

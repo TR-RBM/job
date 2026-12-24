@@ -53,6 +53,11 @@ impl Record {
         }
     }
 
+    pub fn alive(&self) -> bool {
+        crate::process::Handle::open(self.pid, Some(self.start_ticks))
+            .is_ok_and(|handle| handle.alive().unwrap_or(false))
+    }
+
     pub fn restarted_by_supervisors(&self) -> bool {
         self.level == Level::OnDemand && self.socket_source != "LISTEN_FDS"
     }

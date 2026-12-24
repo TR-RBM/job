@@ -28,7 +28,7 @@ With a delegated cgroup v2 tree, limits are enforced by the kernel. Without one 
 
 State lives in `$JOB_STATE_DIR`, else `$XDG_STATE_HOME/job`, else `~/.local/state/job`, or `/var/lib/job` for a system service. Default discovery refuses to choose while a store of the earlier tool is present; `job state migrate` converts it offline.
 
-Exit status of `job run` and `job wait`: the command's own on a normal exit; 128 plus the signal number when a signal ended it; 1 for cancellation and other managed stops; 75 when a deadline passed, the service stayed unavailable for 60 seconds, or `run` left the Job running after an interrupt; 125 when the service failed, the Job was lost or could not start, or the arguments were refused.
+Exit status of `job run` and `job wait`: the command's own on a normal exit; 128 plus the signal number when a signal ended it; 1 for cancellation and other managed stops; 75 when a deadline passed, the service stayed unavailable for 60 seconds, or `run` left the Job running after an interrupt; 76 when the service read a submission and did not answer, so that it may have been carried out; 125 when the service failed, the Job was lost or could not start, or the arguments were refused. `job submit` and `job create` end with 76 in the same case.
 
 ### Source files
 
@@ -67,12 +67,12 @@ Each has its own `README.md`.
 | `commands/` | the one command table and what is generated from it: help, completion, option checking, the JSON envelope and the syntax reference |
 | `config/` | the versioned TOML service configuration and the service profiles |
 | `doctor/` | `job doctor`, the check of the host and the service setup |
-| `durability/` | the launch gate, exit records, idempotency keys, protocol negotiation, peer identity, the audit journal and the failpoints |
+| `durability/` | the launch gate, exit records, outcomes that wait until they can be written, idempotency keys, protocol negotiation, peer identity, the audit journal and the failpoints |
 | `freezer/` | confirmed suspension through the cgroup freezer |
 | `io_policy/` | device I/O limits and weights |
 | `isolation/` | namespaces, read-only root, private temporary directories and writable paths |
 | `lifecycle/` | held work, editing and release, and the message catalogue of the lifecycle |
-| `migration/` | offline validation, backup, conversion and restoration of state |
+| `migration/` | offline validation, backup, conversion and restoration of state, and damaged files set aside at a start |
 | `netsecret/` | proxy credentials in private files and their redaction |
 | `hook/` | the command hook: one JSON question about a command line, answered with allow, deny or rewrite |
 | `objects/` | the tree of Groups and Queues with immutable IDs |
@@ -98,7 +98,9 @@ Each has its own `README.md`.
 | `tests/watch_backend.rs` | the command line against a private service without a cgroup |
 | `tests/freezer.rs` | the same inside a delegated cgroup; every case is ignored and runs through `tools/check-delegated` |
 | `tests/state_migration.rs` | offline validation, conversion, backup and restore |
-| `tests/durability.rs` | crash windows, idempotency, negotiation, the audit journal |
+| `tests/durability.rs` | crash windows, outcomes that cannot be written, idempotency, negotiation, the audit journal |
+| `tests/damaged_files.rs` | damaged and unreadable files beside the state log, and what a failed write leaves |
+| `tests/lost_answer.rs` | submissions whose answer is lost |
 | `tests/cli_contract.rs` | the command table, help, completion, envelopes and the `cli2_` cases |
 | `tests/linux_integration.rs` | paths, the socket, `job doctor`, cgroup discovery, the socket group |
 | `tests/operations.rs` | events, depth, health, surrounding limits, monitoring mode, served output |

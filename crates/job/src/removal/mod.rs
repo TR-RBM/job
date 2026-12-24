@@ -468,31 +468,34 @@ pub fn receipts(store: &Store) -> io::Result<Vec<Receipt>> {
     };
     let mut receipts = Vec::new();
     for entry in entries {
-        let entry = entry?;
-        if entry.file_name() == "pending.json"
-            || entry
-                .path()
-                .extension()
-                .is_none_or(|extension| extension != "json")
-        {
-            continue;
-        }
-        if !entry.file_type()?.is_file() {
-            return Err(error("invalid removal journal"));
-        }
-        let receipt: Receipt = serde_json::from_slice(&fs::read(entry.path())?)?;
-        if entry.file_name() != format!("{}.json", receipt.operation).as_str() {
-            return Err(error("invalid removal journal"));
-        }
-        validate_transaction(&Transaction {
-            receipt: receipt.clone(),
-            graph: None,
-            templates: Vec::new(),
-            links: Vec::new(),
-        })?;
-        receipts.push(receipt);
+        receipts.extend(record(&entry?)?);
     }
     Ok(receipts)
+}
+
+pub fn record(entry: &fs::DirEntry) -> io::Result<Option<Receipt>> {
+    if entry.file_name() == "pending.json"
+        || entry
+            .path()
+            .extension()
+            .is_none_or(|extension| extension != "json")
+    {
+        return Ok(None);
+    }
+    if !entry.file_type()?.is_file() {
+        return Err(error("invalid removal journal"));
+    }
+    let receipt: Receipt = serde_json::from_slice(&fs::read(entry.path())?)?;
+    if entry.file_name() != format!("{}.json", receipt.operation).as_str() {
+        return Err(error("invalid removal journal"));
+    }
+    validate_transaction(&Transaction {
+        receipt: receipt.clone(),
+        graph: None,
+        templates: Vec::new(),
+        links: Vec::new(),
+    })?;
+    Ok(Some(receipt))
 }
 
 pub fn highest_removed_id(store: &Store) -> io::Result<u64> {

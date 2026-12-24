@@ -35,7 +35,10 @@ This page lists what job can do, how to ask for it, what it needs from the host,
 | Standard input for an attached run | `job run --stdin` | nothing further; not with `--pty` or `--on` | not applicable | `cli_contract.rs`: `cli2_run_passes_stdin_only_when_asked` |
 | Interrupt handling of an attached run | `job run --on-interrupt forward\|detach\|cancel`; forwarding is the default | nothing further | not applicable | `cli_contract.rs`: `cli2_run_forwards_the_first_interrupt_and_detaches_on_the_second` |
 | Repeatable submission | `--idempotency-key KEY` | nothing further | not applicable | `durability.rs`: `durable_parallel_clients_with_one_key_get_one_job` |
-| Recovery after a service crash | none; always on | nothing further | not applicable | `durability.rs` (44 cases) |
+| Submission asked again after a lost answer | none; always on for `run`, `submit` and `create`; exit status 76 when it stays unknown | a service that comes back within 15 seconds | not applicable | `lost_answer.rs` (22 cases) |
+| Recovery after a service crash | none; always on | nothing further | not applicable | `durability.rs` (73 cases) |
+| Outcome kept while it cannot be written | none; always on | a supervisor that is not killed and a machine that is not restarted meanwhile | not applicable | `durability.rs`: `durable_outcome_waits_until_a_full_disk_has_space_again` |
+| Start with damaged files beside the state log | none; always on | an intact state log, archive and `schema.json` | the service does not start | `damaged_files.rs` (51 cases) |
 
 ## Scheduling
 

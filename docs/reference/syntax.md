@@ -100,6 +100,7 @@ execute a command and wait for it.
 | N | the exit status of the Job itself; 128+S when signal S ended it |
 | 1 | the Job was cancelled or stopped by the service |
 | 75 | the deadline passed while the Job was pending or running, or the service stayed unavailable |
+| 76 | the service read the submission and did not answer: it may have been carried out; repeat it only with the key the message names |
 | 125 | service failure, lost Job, start error or usage error |
 
 With --format json the envelope kind is `run`.
@@ -185,6 +186,7 @@ submit a command and print the Job ID.
 | Exit status | Meaning |
 |---|---|
 | 0 | success |
+| 76 | the service read the submission and did not answer: it may have been carried out; repeat it only with the key the message names |
 | 125 | usage error or service failure |
 
 With --format json the envelope kind is `submit`.
@@ -270,6 +272,7 @@ create held work without starting it.
 | Exit status | Meaning |
 |---|---|
 | 0 | success |
+| 76 | the service read the submission and did not answer: it may have been carried out; repeat it only with the key the message names |
 | 125 | usage error or service failure |
 
 With --format json the envelope kind is `create`.

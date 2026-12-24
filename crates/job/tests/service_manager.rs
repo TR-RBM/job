@@ -524,6 +524,29 @@ fn runit_restart_term_kill_and_down_up_keep_running_jobs_adopted_and_controllabl
 }
 
 #[test]
+fn a_submission_right_after_the_service_was_killed_waits_for_runit_to_start_it_again() {
+    let Some(mut service) = Supervised::start("submit") else {
+        return;
+    };
+    for round in 1..=3 {
+        let previous = service.daemon_pid().unwrap();
+        job_sys::process::kill(previous.try_into().unwrap(), libc::SIGKILL).unwrap();
+        assert!(daemon_gone(previous));
+        let id = service.submit(&["--", "sh", "-c", "echo run >> runs"]);
+        assert_eq!(
+            service
+                .job(&["wait", &id, "--timeout", "120s"])
+                .status
+                .code(),
+            Some(0)
+        );
+        let runs = std::fs::read_to_string(service.base.join("work/runs")).unwrap();
+        assert_eq!(runs.lines().count(), round);
+        service.ready(Some(previous));
+    }
+}
+
+#[test]
 fn systemd_units_pass_static_verification_where_systemd_is_installed() {
     if !on_path("systemd-analyze") {
         println!(

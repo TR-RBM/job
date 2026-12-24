@@ -32,8 +32,31 @@ Plain wait prints no successful or failed command output. It returns the outcome
 | Service rejects the request | 125 | `service_error` |
 | Wait deadline reached | 75 | `timeout` |
 | Service remains unavailable | 75 | `unavailable` |
+| Submission read but not answered (`run`, `submit`, `create`) | 76 | `unknown` |
 
-The JSON envelope includes `schema_version: 1`, `outcome`, `exit_status`, `job` and `error`. `job` is null for a service error or unknown execution; an unavailable result also identifies `job_id`. Outcome identifiers are not localized. An application may itself exit with 75 or 125; its outcome is still `completed`. Waiting-client termination leaves the Job managed by the service.
+The JSON envelope includes `schema_version: 1`, `outcome`, `exit_status`, `job` and `error`. `job` is null for a service error or unknown execution; an unavailable result also identifies `job_id`. Outcome identifiers are not localized. An application may itself exit with 75, 76 or 125; its outcome is still `completed`. Waiting-client termination leaves the Job managed by the service.
+
+## A submission without an answer
+
+`run`, `submit` and `create` send a key with every submission, yours from `--idempotency-key` or one they make, `auto:` and 32 hexadecimal digits. If the service ends after it read the submission and before it answered, the command asks again with the same key for up to 15 seconds. It stops earlier when the service has ended three times after it read the submission, since the submission itself may be what ends it. When the service is back within that time, the command goes on as if nothing had happened: the service returns the Job it had recorded, or records it now, and nothing runs twice.
+
+If no answer comes, or the service refuses the repeated request, nobody can tell from outside whether the first one was carried out. The command then ends with 76, `--format json` gives outcome `unknown`, and the message names the key:
+
+```sh
+job submit --idempotency-key auto:KEY -- ./deploy
+```
+
+`KEY` stands for the 32 digits of the message. The same command with that key, from the same directory and with the same options, returns the recorded Job or submits it now. Give it within 5 minutes of the message: the service knows a key it did not get from you for 10 minutes only. When 5 minutes have already passed since the submission was sent, for example because the command was suspended, it is not sent again, and the message asks you to look for the Job with `job list --all` instead. A key you chose yourself the service knows until the Job is removed.
+
+If the repeated command ends with 125, the service refused that repetition, for example because it cannot read the record of the Job the key belongs to. Whether the first submission was carried out is then still open: repeat the command with the key later, or look for the Job.
+
+| Exit status of `submit` and `create` | Meaning | Submit again as it is? |
+|---|---|---|
+| 0 | the Job is recorded | no |
+| 76 | the Job may be recorded | no, only with the key |
+| 125 | usage error, refused, or the service did not read the submission | yes, unless this command repeated one that ended with 76 |
+
+For `run` the same holds until its Job exists; after that 125 also stands for a lost Job or a start error. When the service cannot be reached at all the command ends at once with 125, except that it waits up to 5 seconds when the service of its state directory crashed, since a service manager usually starts it again; a start that has already accepted the command and then fails can add the time it took. Other users of a system service cannot see that it crashed, so their commands end at once. Commands other than these three that change something are not repeated and end with 125, and their message says when the request may have been carried out.
 
 ## Existing scripts
 

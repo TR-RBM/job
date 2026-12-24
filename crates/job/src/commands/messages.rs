@@ -1016,6 +1016,10 @@ const CATALOGUE: &[(&str, &str)] = &[
     ),
     ("the working directory", "das Arbeitsverzeichnis"),
     (
+        "the service read the submission and did not answer: it may have been carried out; repeat it only with the key the message names",
+        "der Dienst hat die Einreichung gelesen und nicht geantwortet: sie wurde vielleicht ausgeführt; wiederhole sie nur mit dem Schlüssel, den die Meldung nennt",
+    ),
+    (
         "usage error or service failure",
         "Aufruffehler oder Dienstfehler",
     ),

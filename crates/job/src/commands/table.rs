@@ -803,6 +803,17 @@ const OUTCOME: &[(&str, &str)] = &[
     ),
 ];
 
+const UNANSWERED: (&str, &str) = (
+    "76",
+    "the service read the submission and did not answer: it may have been carried out; repeat it only with the key the message names",
+);
+
+const EXECUTED: &[(&str, &str)] = &[
+    OUTCOME[0], OUTCOME[1], OUTCOME[2], OUTCOME[3], UNANSWERED, OUTCOME[4],
+];
+
+const SUBMITTED: &[(&str, &str)] = &[PLAIN[0], UNANSWERED, PLAIN[1]];
+
 const STANDING: &[(&str, &str)] = &[
     ("0", "the Job succeeded"),
     ("N", "the exit status of the completed Job"),
@@ -902,7 +913,7 @@ pub static COMMANDS: &[Command] = &[
         summary: "execute a command and wait for it",
         groups: RUN,
         trailing_command: true,
-        exits: OUTCOME,
+        exits: EXECUTED,
         kind: Some("run"),
         notes: &[
             LITERAL,
@@ -915,6 +926,7 @@ pub static COMMANDS: &[Command] = &[
         summary: "submit a command and print the Job ID",
         groups: RESOURCES,
         trailing_command: true,
+        exits: SUBMITTED,
         kind: Some("submit"),
         notes: &[
             LITERAL,
@@ -927,6 +939,7 @@ pub static COMMANDS: &[Command] = &[
         summary: "create held work without starting it",
         groups: RESOURCES,
         trailing_command: true,
+        exits: SUBMITTED,
         kind: Some("create"),
         notes: &[LITERAL],
         ..BASE

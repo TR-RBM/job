@@ -48,7 +48,9 @@ Integration tests are in `crates/job/tests/`. They start the built binary and a 
 |---|---|
 | `watch_backend.rs` | most behaviour, with a service that has no cgroup |
 | `freezer.rs` | everything that needs kernel enforcement through a cgroup |
-| `durability.rs` | crashes of the service and of supervisors at named points |
+| `durability.rs` | crashes of the service and of supervisors at named points, and outcomes that cannot be written for a while |
+| `damaged_files.rs` | damaged and unreadable files beside the state log |
+| `lost_answer.rs` | submissions whose answer is lost |
 | `state_migration.rs` | validation, backup, restore and conversion of state |
 | `terminal_sessions.rs` | shared terminals |
 | `cli_contract.rs` | help, completion, the syntax reference, option checks, JSON envelopes |

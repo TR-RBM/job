@@ -141,37 +141,42 @@ pub fn load(store: &Store) -> io::Result<BTreeMap<String, Operation>> {
         return Ok(operations);
     }
     for entry in fs::read_dir(store.root.join("cancellations"))? {
-        let entry = entry?;
-        let path = entry.path();
-        if path
-            .extension()
-            .is_some_and(|ext| ext.to_str().is_some_and(|ext| ext.starts_with("tmp")))
-        {
-            continue;
+        if let Some(operation) = record(&entry?)? {
+            operations.insert(operation.operation.clone(), operation);
         }
-        if !entry.file_type()?.is_file() || path.extension().is_none_or(|ext| ext != "json") {
-            return Err(invalid());
-        }
-        let operation: Operation = serde_json::from_slice(&fs::read(&path)?)?;
-        if operation.schema_version != 1
-            || !operation.selection.valid()
-            || operation.operation != operation.selection.operation_id()
-            || entry.file_name() != format!("{}.json", operation.operation).as_str()
-            || (operation.complete
-                && (operation.results.len() != operation.selection.members.len()
-                    || operation.results.iter().any(|result| result.pending)
-                    || operation.persistence_error.is_some()))
-            || !operation
-                .results
-                .iter()
-                .zip(&operation.selection.members)
-                .all(|(r, m)| r.id == m.id && r.attempt == m.attempt)
-        {
-            return Err(invalid());
-        }
-        operations.insert(operation.operation.clone(), operation);
     }
     Ok(operations)
+}
+
+pub fn record(entry: &fs::DirEntry) -> io::Result<Option<Operation>> {
+    let path = entry.path();
+    if path
+        .extension()
+        .is_some_and(|ext| ext.to_str().is_some_and(|ext| ext.starts_with("tmp")))
+    {
+        return Ok(None);
+    }
+    if !entry.file_type()?.is_file() || path.extension().is_none_or(|ext| ext != "json") {
+        return Err(invalid());
+    }
+    let operation: Operation = serde_json::from_slice(&fs::read(&path)?)?;
+    if operation.schema_version != 1
+        || !operation.selection.valid()
+        || operation.operation != operation.selection.operation_id()
+        || entry.file_name() != format!("{}.json", operation.operation).as_str()
+        || (operation.complete
+            && (operation.results.len() != operation.selection.members.len()
+                || operation.results.iter().any(|result| result.pending)
+                || operation.persistence_error.is_some()))
+        || !operation
+            .results
+            .iter()
+            .zip(&operation.selection.members)
+            .all(|(r, m)| r.id == m.id && r.attempt == m.attempt)
+    {
+        return Err(invalid());
+    }
+    Ok(Some(operation))
 }
 
 pub fn select(

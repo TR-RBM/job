@@ -9,7 +9,9 @@ use sha2::{Digest, Sha256};
 use crate::model::Declared;
 use crate::objects::{Effective, Graph};
 use crate::resource_policy::{Controls, Origin};
-use crate::store::{Store, write_json};
+use crate::store::Store;
+
+pub const FILE: &str = "presets.json";
 
 mod messages;
 pub use messages::{help, message};
@@ -448,44 +450,71 @@ pub struct Registry {
     definitions: BTreeMap<String, Definition>,
 }
 
+impl Default for Registry {
+    fn default() -> Self {
+        Self {
+            schema_version: 1,
+            definitions: BTreeMap::new(),
+        }
+    }
+}
+
 impl Registry {
     pub fn load(store: &Store) -> io::Result<Self> {
-        let registry: Self = match std::fs::OpenOptions::new()
+        match Self::read(&store.root.join(FILE)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            read => read,
+        }
+    }
+
+    pub fn read(path: &std::path::Path) -> io::Result<Self> {
+        let file = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(store.root.join("presets.json"))
-        {
-            Ok(file) => {
-                if !file.metadata()?.is_file() {
-                    return Err(io::Error::other(message("invalid preset registry")));
-                }
-                let mut bytes = Vec::new();
-                file.take(16_777_217).read_to_end(&mut bytes)?;
-                if bytes.len() > 16_777_216 {
-                    return Err(io::Error::other(message("preset registry is full")));
-                }
-                serde_json::from_slice(&bytes)?
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Self {
-                schema_version: 1,
-                definitions: BTreeMap::new(),
-            },
-            Err(e) => return Err(e),
-        };
-        if registry.schema_version != 1
-            || registry.definitions.len() > 4096
-            || registry
+            .open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::other(message("invalid preset registry")));
+        }
+        let mut bytes = Vec::new();
+        file.take(16_777_217).read_to_end(&mut bytes)?;
+        if bytes.len() > 16_777_216 {
+            return Err(io::Error::other(message("preset registry is full")));
+        }
+        let registry: Self = serde_json::from_slice(&bytes)?;
+        registry.validate()?;
+        Ok(registry)
+    }
+
+    /// Takes over the definitions a Job was started with, unless they do not fit together.
+    ///
+    pub fn learn(&mut self, snapshot: &Snapshot) {
+        let mut learned = self.clone();
+        for (key, definition) in &snapshot.definitions {
+            learned
+                .definitions
+                .entry(key.clone())
+                .or_insert_with(|| definition.clone());
+        }
+        if learned.definitions.len() > self.definitions.len() && learned.validate().is_ok() {
+            *self = learned;
+        }
+    }
+
+    fn validate(&self) -> io::Result<()> {
+        if self.schema_version != 1
+            || self.definitions.len() > 4096
+            || self
                 .definitions
                 .iter()
                 .any(|(key, value)| *key != value.key())
         {
             return Err(io::Error::other(message("invalid preset registry")));
         }
-        for definition in registry.definitions.values() {
+        for definition in self.definitions.values() {
             definition.validate().map_err(io::Error::other)?;
             if let Definition::Profile(v) = definition {
                 expand(
-                    &registry.definitions,
+                    &self.definitions,
                     &format!("{}@{}", v.name, v.revision),
                     &mut Vec::new(),
                     &mut Resolved::default(),
@@ -493,7 +522,7 @@ impl Registry {
                 .map_err(io::Error::other)?;
             }
         }
-        Ok(registry)
+        Ok(())
     }
 
     pub fn enroll(store: &Store, catalog: &Catalog) -> io::Result<()> {
@@ -518,7 +547,7 @@ impl Registry {
             return Err(io::Error::other(message("preset registry is full")));
         }
         if changed {
-            write_json(&store.root.join("presets.json"), &registry)?;
+            crate::migration::aside::save_with_copy(&store.root.join(FILE), &registry)?;
         }
         Ok(())
     }

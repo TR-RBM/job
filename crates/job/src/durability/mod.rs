@@ -1,7 +1,7 @@
 use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -135,19 +135,33 @@ pub struct Record {
     pub revision: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command_ended: Option<exit::Exit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_ordered_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "unset")]
+    pub stop_bound: bool,
+    #[serde(default, skip_serializing_if = "unset")]
+    pub stop_asked: bool,
+}
+
+fn unfinished(path: &Path) -> PathBuf {
+    path.with_extension(format!("tmp{}", std::process::id()))
 }
 
 pub fn write_in_boot<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
-    let temporary = path.with_extension(format!("tmp{}", std::process::id()));
-    {
-        let mut file = fs::OpenOptions::new()
+    let bytes = serde_json::to_vec_pretty(value)?;
+    let temporary = unfinished(path);
+    let write = || {
+        fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
             .mode(0o660)
             .custom_flags(libc::O_NOFOLLOW)
-            .open(&temporary)?;
-        file.write_all(&serde_json::to_vec_pretty(value)?)?;
-    }
-    fs::rename(&temporary, path)
+            .open(&temporary)?
+            .write_all(&bytes)?;
+        fs::rename(&temporary, path)
+    };
+    write().inspect_err(|_| {
+        let _ = fs::remove_file(&temporary);
+    })
 }

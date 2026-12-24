@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fmt;
 use std::io;
@@ -5,12 +6,13 @@ use std::io;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
-use super::disk::Disk;
+use super::disk::{self, Disk};
 
 pub const SECRET: &str = "store.secret";
 
 const UNFINISHED_SECRET: &str = "new-store.secret.tmp";
 const OWNER: usize = 4;
+const ASIDE: &str = "damaged-";
 
 pub type Key = [u8; 32];
 
@@ -79,7 +81,10 @@ impl fmt::Display for Refusal {
                 "user {owner} keeps {used} bytes of environments; {length} more would pass the limit of {limit} bytes for one user"
             ),
             Refusal::Damaged { name } => {
-                write!(out, "{name} is not the environment its name stands for")
+                write!(
+                    out,
+                    "the environment {name} is damaged: its content is not the one its name stands for"
+                )
             }
             Refusal::Unknown => write!(out, "no environment is kept under this key"),
         }
@@ -97,28 +102,127 @@ pub fn mac(secret: &[u8], parts: &[&[u8]]) -> Key {
     mac.finalize().into_bytes().into()
 }
 
-pub fn secret(disk: &impl Disk, random: impl FnOnce() -> [u8; 32]) -> Result<[u8; 32], Refusal> {
-    match disk.read(SECRET) {
-        Ok(bytes) => {
-            return <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| Refusal::Secret {
-                length: bytes.len(),
-            });
+/// A damaged file and the name it was given, or why it could not be renamed.
+///
+#[derive(Debug)]
+pub struct Aside {
+    pub name: String,
+    pub reason: String,
+    pub to: io::Result<String>,
+}
+
+#[derive(Debug)]
+pub enum Notice {
+    Aside(Aside),
+    Gone { name: String },
+    Back { name: String, from: String },
+}
+
+thread_local! {
+    static UNREAD: Cell<Option<io::Error>> = const { Cell::new(None) };
+}
+
+/// What kept the last `read` of this thread from a file that may be whole.
+///
+pub fn unread() -> Option<io::Error> {
+    UNREAD.take()
+}
+
+fn again<T>(read: impl Fn() -> io::Result<T>) -> io::Result<T> {
+    read().or_else(|error| {
+        if error.kind() == io::ErrorKind::NotFound || disk::transient(&error) {
+            Err(error)
+        } else {
+            read()
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(Refusal::Disk(error)),
+    })
+}
+
+fn aside(disk: &impl Disk, name: &str) -> io::Result<String> {
+    let plain = format!("{ASIDE}{name}");
+    let mut to = plain.clone();
+    for number in 1u64.. {
+        match disk.rename(name, &to) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                to = format!("{plain}.{number}");
+            }
+            done => return done.map(|()| to),
+        }
     }
+    Err(io::Error::from(io::ErrorKind::AlreadyExists))
+}
+
+pub fn secret(disk: &impl Disk, random: impl FnOnce() -> [u8; 32]) -> Result<[u8; 32], Refusal> {
+    settled_secret(disk, random, |_| {}).map(|(secret, _)| secret)
+}
+
+/// Gives the store secret and whether it is a new one. `replaces` hears of a new one, and of the
+/// file it replaces, before the new one is there.
+///
+pub fn settled_secret(
+    disk: &impl Disk,
+    random: impl FnOnce() -> [u8; 32],
+    replaces: impl FnOnce(Option<&Aside>),
+) -> Result<([u8; 32], bool), Refusal> {
+    let reason = match again(|| disk.read(SECRET)) {
+        Ok(bytes) => match <[u8; 32]>::try_from(bytes.as_slice()) {
+            Ok(secret) => return Ok((secret, false)),
+            Err(_) => Some(
+                Refusal::Secret {
+                    length: bytes.len(),
+                }
+                .to_string(),
+            ),
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) if disk::transient(&error) => return Err(Refusal::Disk(error)),
+        Err(error) => Some(error.to_string()),
+    };
+    let damaged = match reason {
+        Some(reason) => Some(Aside {
+            name: SECRET.to_owned(),
+            reason,
+            to: Ok(aside(disk, SECRET)?),
+        }),
+        None => None,
+    };
+    replaces(damaged.as_ref());
     let made = random();
-    match disk.remove(UNFINISHED_SECRET) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(Refusal::Disk(error)),
-    }
-    disk.create(UNFINISHED_SECRET)?;
-    disk.write(UNFINISHED_SECRET, 0, &made)?;
-    disk.sync(UNFINISHED_SECRET)?;
-    disk.rename(UNFINISHED_SECRET, SECRET)?;
+    disk::finished(disk, UNFINISHED_SECRET, SECRET, || {
+        disk.write(UNFINISHED_SECRET, 0, &made)
+    })?;
     disk.sync_directory()?;
-    Ok(made)
+    Ok((made, true))
+}
+
+/// The store secrets that lie beside the one in force, by their names, and the usable ones.
+///
+#[derive(Debug, Default)]
+pub struct Earlier {
+    pub names: Vec<String>,
+    pub secrets: Vec<[u8; 32]>,
+}
+
+pub fn earlier(disk: &impl Disk) -> Result<Earlier, Refusal> {
+    let mut earlier = Earlier::default();
+    for name in disk.list()? {
+        let beside = name
+            .strip_prefix(ASIDE)
+            .and_then(|kept| kept.strip_prefix(SECRET))
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'));
+        if !beside {
+            continue;
+        }
+        match again(|| disk.read(&name)) {
+            Ok(bytes) => earlier
+                .secrets
+                .extend(<[u8; 32]>::try_from(bytes.as_slice()).ok()),
+            Err(error) if disk::transient(&error) => return Err(Refusal::Disk(error)),
+            Err(_) => {}
+        }
+        earlier.names.push(name);
+    }
+    Ok(earlier)
 }
 
 fn name(key: &Key) -> String {
@@ -129,6 +233,12 @@ fn name(key: &Key) -> String {
     }
     name.push_str(".env");
     name
+}
+
+/// The key a name in the directory of the environments stands for, also one that was set aside.
+///
+pub fn stands_for(name: &str) -> Option<Key> {
+    named(name).or_else(|| set_aside(name))
 }
 
 fn named(name: &str) -> Option<Key> {
@@ -143,6 +253,19 @@ fn named(name: &str) -> Option<Key> {
     (self::name(&key) == name).then_some(key)
 }
 
+fn set_aside(name: &str) -> Option<Key> {
+    let kept = name.strip_prefix(ASIDE)?;
+    let kept = match kept.rsplit_once('.') {
+        Some((front, number))
+            if !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            front
+        }
+        _ => kept,
+    };
+    named(kept)
+}
+
 struct Held {
     owner: u32,
     length: usize,
@@ -152,9 +275,13 @@ struct Held {
 pub struct Blobs<D> {
     disk: D,
     secret: [u8; 32],
+    earlier: Vec<[u8; 32]>,
     settings: Settings,
     held: HashMap<Key, Held>,
     used: HashMap<u32, u64>,
+    lost: HashMap<Key, u64>,
+    notices: Vec<Notice>,
+    tell: Option<fn(&Notice)>,
 }
 
 impl<D: Disk> Blobs<D> {
@@ -163,51 +290,168 @@ impl<D: Disk> Blobs<D> {
     }
 
     fn checked(&self, key: &Key) -> Result<(u32, Vec<u8>), Refusal> {
-        let name = name(key);
-        let mut bytes = self.disk.read(&name)?;
-        let owner = bytes
-            .get(..OWNER)
-            .and_then(|owner| owner.try_into().ok())
-            .map(u32::from_le_bytes);
-        match owner {
-            Some(owner) if self.key(owner, &bytes[OWNER..]) == *key => {
+        self.checked_at(name(key), key)
+    }
+
+    fn checked_at(&self, name: String, key: &Key) -> Result<(u32, Vec<u8>), Refusal> {
+        let mut bytes = again(|| self.disk.read(&name))?;
+        let fits = bytes
+            .split_first_chunk::<OWNER>()
+            .filter(|(owner, content)| {
+                std::iter::once(&self.secret)
+                    .chain(&self.earlier)
+                    .any(|secret| mac(secret, &[*owner, *content]) == *key)
+            });
+        match fits.map(|(owner, _)| u32::from_le_bytes(*owner)) {
+            Some(owner) => {
                 bytes.drain(..OWNER);
                 Ok((owner, bytes))
             }
-            _ => Err(Refusal::Damaged { name }),
+            None => Err(Refusal::Damaged { name }),
         }
     }
 
-    pub fn open(disk: D, secret: [u8; 32], settings: Settings) -> Result<Blobs<D>, Refusal> {
+    /// Finds the environments. One stored under a secret of `earlier` counts as whole too.
+    ///
+    pub fn open(
+        disk: D,
+        secret: [u8; 32],
+        earlier: Vec<[u8; 32]>,
+        settings: Settings,
+    ) -> Result<Blobs<D>, Refusal> {
         let mut blobs = Blobs {
             disk,
             secret,
+            earlier,
             settings,
             held: HashMap::new(),
             used: HashMap::new(),
+            lost: HashMap::new(),
+            notices: Vec::new(),
+            tell: None,
         };
-        let mut cleared = false;
+        let mut changed = false;
+        let mut aside_before = Vec::new();
         for name in blobs.disk.list()? {
             if name.starts_with("new-blob-") && name.ends_with(".tmp") {
                 blobs.disk.remove(&name)?;
-                cleared = true;
+                changed = true;
             } else if let Some(key) = named(&name) {
-                let (owner, content) = blobs.checked(&key)?;
-                *blobs.used.entry(owner).or_default() += content.len() as u64;
-                blobs.held.insert(
-                    key,
-                    Held {
-                        owner,
-                        length: content.len(),
-                        references: 0,
-                    },
-                );
+                match blobs.checked(&key) {
+                    Ok((owner, content)) => blobs.keep(key, owner, content.len(), 0),
+                    Err(Refusal::Disk(error)) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(Refusal::Disk(error)) if disk::transient(&error) => {
+                        return Err(Refusal::Disk(error));
+                    }
+                    Err(refusal) => {
+                        let to = aside(&blobs.disk, &name);
+                        changed |= to.is_ok();
+                        blobs.lost.insert(key, 0);
+                        blobs.notices.push(Notice::Aside(Aside {
+                            name,
+                            reason: refusal.to_string(),
+                            to,
+                        }));
+                    }
+                }
+            } else if let Some(key) = set_aside(&name) {
+                aside_before.push((name, key));
             }
         }
-        if cleared {
+        for (from, key) in aside_before {
+            changed |= blobs.taken_back(from, key)?;
+        }
+        let held = &blobs.held;
+        blobs.lost.retain(|key, _| !held.contains_key(key));
+        if changed {
             blobs.disk.sync_directory()?;
         }
         Ok(blobs)
+    }
+
+    fn taken_back(&mut self, from: String, key: Key) -> Result<bool, Refusal> {
+        if self.held.contains_key(&key) {
+            return Ok(false);
+        }
+        let name = name(&key);
+        match self.checked_at(from.clone(), &key) {
+            Ok((owner, content)) if self.disk.rename(&from, &name).is_ok() => {
+                self.keep(key, owner, content.len(), 0);
+                self.notices.push(Notice::Back { name, from });
+                Ok(true)
+            }
+            Err(Refusal::Disk(error)) if disk::transient(&error) => Err(Refusal::Disk(error)),
+            _ => {
+                self.lost.insert(key, 0);
+                Ok(false)
+            }
+        }
+    }
+
+    /// What was set aside or taken back so far. Later notices go to `tell`.
+    ///
+    pub fn told(&mut self, tell: fn(&Notice)) -> Vec<Notice> {
+        self.tell = Some(tell);
+        std::mem::take(&mut self.notices)
+    }
+
+    /// Why the first environment that was found damaged is.
+    ///
+    pub fn damage(&self) -> Option<&str> {
+        self.notices.iter().find_map(|notice| match notice {
+            Notice::Aside(aside) => Some(aside.reason.as_str()),
+            Notice::Gone { .. } | Notice::Back { .. } => None,
+        })
+    }
+
+    /// How many environments are known and cannot be read.
+    ///
+    pub fn lost(&self) -> usize {
+        self.lost.len()
+    }
+
+    fn lose(&mut self, key: &Key, refusal: &Refusal) {
+        let Some(held) = self.held.remove(key) else {
+            return;
+        };
+        if let Some(used) = self.used.get_mut(&held.owner) {
+            *used = used.saturating_sub(held.length as u64);
+        }
+        self.lost.insert(*key, held.references);
+        let name = name(key);
+        let notice = match refusal {
+            Refusal::Disk(error) if error.kind() == io::ErrorKind::NotFound => {
+                Notice::Gone { name }
+            }
+            refusal => {
+                let to = aside(&self.disk, &name);
+                let _ = self.disk.sync_directory();
+                Notice::Aside(Aside {
+                    name,
+                    reason: refusal.to_string(),
+                    to,
+                })
+            }
+        };
+        self.notice(&notice);
+    }
+
+    fn notice(&self, notice: &Notice) {
+        if let Some(tell) = self.tell {
+            tell(notice);
+        }
+    }
+
+    fn keep(&mut self, key: Key, owner: u32, length: usize, references: u64) {
+        *self.used.entry(owner).or_default() += length as u64;
+        self.held.insert(
+            key,
+            Held {
+                owner,
+                length,
+                references,
+            },
+        );
     }
 
     pub fn put(&mut self, owner: u32, content: &[u8]) -> Result<Key, Refusal> {
@@ -218,6 +462,13 @@ impl<D: Disk> Blobs<D> {
             });
         }
         let key = self.key(owner, content);
+        if self.held.contains_key(&key) {
+            match self.checked(&key) {
+                Err(Refusal::Disk(error)) if disk::transient(&error) => {}
+                Err(refusal) => self.lose(&key, &refusal),
+                Ok(_) => {}
+            }
+        }
         if let Some(held) = self.held.get_mut(&key) {
             held.references += 1;
             return Ok(key);
@@ -232,35 +483,72 @@ impl<D: Disk> Blobs<D> {
             });
         }
         let name = name(&key);
-        let unfinished = format!("new-{name}.tmp");
-        let mut bytes = owner.to_le_bytes().to_vec();
-        bytes.extend(content);
-        self.disk.create(&unfinished)?;
-        self.disk.write(&unfinished, 0, &bytes)?;
-        self.disk.sync(&unfinished)?;
-        self.disk.rename(&unfinished, &name)?;
+        let there = match self.checked(&key) {
+            Ok(_) => true,
+            Err(Refusal::Disk(error)) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(Refusal::Disk(error)) if disk::transient(&error) => {
+                return Err(Refusal::Disk(error));
+            }
+            Err(refusal) => {
+                self.notice(&Notice::Aside(Aside {
+                    name: name.clone(),
+                    reason: refusal.to_string(),
+                    to: Ok(aside(&self.disk, &name)?),
+                }));
+                false
+            }
+        };
+        if there {
+            self.disk.sync(&name)?;
+        } else {
+            let mut bytes = owner.to_le_bytes().to_vec();
+            bytes.extend(content);
+            let unfinished = format!("new-{name}.tmp");
+            disk::finished(&self.disk, &unfinished, &name, || {
+                self.disk.write(&unfinished, 0, &bytes)
+            })?;
+        }
         self.disk.sync_directory()?;
-        *self.used.entry(owner).or_default() += content.len() as u64;
-        self.held.insert(
-            key,
-            Held {
-                owner,
-                length: content.len(),
-                references: 1,
-            },
-        );
+        let missed = self.lost.remove(&key).unwrap_or(0);
+        self.keep(key, owner, content.len(), missed + 1);
         Ok(key)
     }
 
+    fn counter(&mut self, key: &Key) -> Option<&mut u64> {
+        match self.held.get_mut(key) {
+            Some(held) => Some(&mut held.references),
+            None => self.lost.get_mut(key),
+        }
+    }
+
+    /// Counts one more record that names the environment, also one whose file is gone.
+    ///
     pub fn hold(&mut self, key: &Key) -> Result<(), Refusal> {
-        self.held
-            .get_mut(key)
-            .map(|held| held.references += 1)
-            .ok_or(Refusal::Unknown)
+        match self.counter(key) {
+            Some(references) => *references += 1,
+            None => {
+                self.lost.insert(*key, 1);
+            }
+        }
+        Ok(())
+    }
+
+    fn forgotten(&mut self, key: &Key) -> bool {
+        let Some(references) = self.lost.get_mut(key) else {
+            return false;
+        };
+        *references = references.saturating_sub(1);
+        if *references == 0 {
+            self.lost.remove(key);
+        }
+        true
     }
 
     fn dropped(&mut self, key: &Key) -> Result<(), Refusal> {
-        self.disk.remove(&name(key))?;
+        match self.disk.remove(&name(key)) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
+            _ => {}
+        }
         if let Some(held) = self.held.remove(key)
             && let Some(used) = self.used.get_mut(&held.owner)
         {
@@ -270,6 +558,9 @@ impl<D: Disk> Blobs<D> {
     }
 
     pub fn release(&mut self, key: &Key) -> Result<bool, Refusal> {
+        if self.forgotten(key) {
+            return Ok(false);
+        }
         let held = self.held.get_mut(key).ok_or(Refusal::Unknown)?;
         held.references = held.references.saturating_sub(1);
         if held.references > 0 {
@@ -283,6 +574,7 @@ impl<D: Disk> Blobs<D> {
     pub fn release_all(&mut self, keys: &[Key]) -> Result<usize, Refusal> {
         let mut dropped = 0;
         for key in keys {
+            self.forgotten(key);
             let Some(held) = self.held.get_mut(key) else {
                 continue;
             };
@@ -299,6 +591,7 @@ impl<D: Disk> Blobs<D> {
     }
 
     pub fn sweep(&mut self) -> Result<usize, Refusal> {
+        self.lost.retain(|_, references| *references > 0);
         let unused: Vec<Key> = self
             .held
             .iter()
@@ -315,40 +608,59 @@ impl<D: Disk> Blobs<D> {
     }
 
     pub fn references(&self, key: &Key) -> u64 {
-        self.held.get(key).map_or(0, |held| held.references)
+        match self.held.get(key) {
+            Some(held) => held.references,
+            None => self.lost.get(key).copied().unwrap_or(0),
+        }
     }
 
     pub fn counts(&self) -> Vec<(Key, u64)> {
         self.held
             .iter()
             .map(|(key, held)| (*key, held.references))
+            .chain(
+                self.lost
+                    .iter()
+                    .map(|(key, references)| (*key, *references)),
+            )
             .collect()
     }
 
     pub fn count(&mut self, key: &Key, references: u64) -> bool {
-        match self.held.get_mut(key) {
-            Some(held) => {
-                held.references = references;
-                true
-            }
-            None => false,
-        }
+        self.counter(key)
+            .map(|counted| *counted = references)
+            .is_some()
     }
 
     pub fn used(&self, owner: u32) -> u64 {
         self.used.get(&owner).copied().unwrap_or(0)
     }
 
-    pub fn read(&self, key: &Key) -> Result<(u32, Vec<u8>), Refusal> {
+    /// Reads an environment. One that turns out to be damaged or gone is missing from then on.
+    ///
+    pub fn read(&mut self, key: &Key) -> Result<(u32, Vec<u8>), Refusal> {
+        UNREAD.set(None);
+        if self.lost.contains_key(key) {
+            return Err(Refusal::Damaged { name: name(key) });
+        }
         if !self.held.contains_key(key) {
             return Err(Refusal::Unknown);
         }
-        self.checked(key)
+        let found = self.checked(key);
+        match &found {
+            Err(Refusal::Disk(error)) if error.kind() != io::ErrorKind::NotFound => {
+                UNREAD.set(Some(io::Error::new(error.kind(), error.to_string())));
+            }
+            Err(refusal) => self.lose(key, refusal),
+            Ok(_) => {}
+        }
+        found
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::sync::Arc;
 
     use super::super::disk::{Crash, Simulated};
@@ -357,7 +669,7 @@ mod tests {
     const KEPT: [u8; 32] = [7u8; 32];
 
     fn opened(disk: &Arc<Simulated>, settings: Settings) -> Blobs<Arc<Simulated>> {
-        Blobs::open(Arc::clone(disk), KEPT, settings).unwrap()
+        Blobs::open(Arc::clone(disk), KEPT, Vec::new(), settings).unwrap()
     }
 
     fn hex(bytes: &[u8]) -> String {
@@ -388,17 +700,16 @@ mod tests {
     }
 
     #[test]
-    fn a_store_secret_of_another_length_is_refused_and_an_unfinished_one_replaced() {
+    fn a_store_secret_of_another_length_is_set_aside_and_an_unfinished_one_replaced() {
         let disk = Simulated::default();
         disk.create(UNFINISHED_SECRET).unwrap();
         assert_eq!(secret(&disk, || [3u8; 32]).unwrap(), [3u8; 32]);
         let short = Simulated::default();
         short.create(SECRET).unwrap();
         short.write(SECRET, 0, &[1u8; 31]).unwrap();
-        assert!(matches!(
-            secret(&short, || [3u8; 32]),
-            Err(Refusal::Secret { length: 31 })
-        ));
+        assert_eq!(secret(&short, || [3u8; 32]).unwrap(), [3u8; 32]);
+        assert_eq!(short.read(SECRET).unwrap(), [3u8; 32]);
+        assert_eq!(short.read("damaged-store.secret").unwrap(), [1u8; 31]);
     }
 
     #[test]
@@ -432,7 +743,7 @@ mod tests {
     }
 
     #[test]
-    fn a_tampered_blob_is_refused_when_it_is_read() {
+    fn a_tampered_blob_is_set_aside_when_it_is_read_or_at_a_start() {
         let disk = Arc::new(Simulated::default());
         let mut blobs = opened(&disk, Settings::default());
         let key = blobs.put(1000, b"SECRET=one").unwrap();
@@ -441,20 +752,48 @@ mod tests {
         let other = blobs.put(1000, b"SECRET=two").unwrap();
         disk.write(&name(&other), 0, &1001u32.to_le_bytes())
             .unwrap();
-        assert!(matches!(blobs.read(&other), Err(Refusal::Damaged { .. })));
-        assert!(Blobs::open(Arc::clone(&disk), KEPT, Settings::default()).is_err());
+        let aside = |key: &Key| format!("damaged-{}", name(key));
+        assert!(disk.read(&aside(&key)).is_ok());
+        let mut again = opened(&disk, Settings::default());
+        assert_eq!(
+            disk.list().unwrap().into_iter().collect::<HashSet<_>>(),
+            HashSet::from([aside(&key), aside(&other)])
+        );
+        assert_eq!(again.used(1000), 0);
+        assert_eq!(again.counts().len(), 2);
+        assert!(again.count(&key, 1) && again.count(&other, 0));
+        again.hold(&key).unwrap();
+        assert!(matches!(again.read(&key), Err(Refusal::Damaged { .. })));
+        assert_eq!(again.put(1000, b"SECRET=one").unwrap(), key);
+        assert_eq!((again.references(&key), again.used(1000)), (3, 10));
+        assert_eq!(again.read(&key).unwrap().1, b"SECRET=one");
+        again.sweep().unwrap();
+        assert!(!again.count(&other, 1));
+        assert!(!again.release(&key).unwrap());
+        assert!(!again.release(&key).unwrap());
+        assert!(again.release(&key).unwrap());
+        assert_eq!(disk.list().unwrap().len(), 2);
+        assert!(disk.read(&aside(&key)).is_ok() && disk.read(&aside(&other)).is_ok());
     }
 
     #[test]
-    fn a_blob_read_under_another_secret_is_refused() {
+    fn a_blob_of_another_secret_is_set_aside_unchanged_and_comes_back_with_that_secret() {
         let disk = Arc::new(Simulated::default());
-        opened(&disk, Settings::default())
+        let key = opened(&disk, Settings::default())
             .put(1000, b"A=1")
             .unwrap();
-        assert!(matches!(
-            Blobs::open(Arc::clone(&disk), [8u8; 32], Settings::default()),
-            Err(Refusal::Damaged { .. })
-        ));
+        let bytes = disk.read(&name(&key)).unwrap();
+        let other = |earlier| {
+            Blobs::open(Arc::clone(&disk), [8u8; 32], earlier, Settings::default()).unwrap()
+        };
+        let mut without = other(Vec::new());
+        assert!(matches!(without.read(&key), Err(Refusal::Damaged { .. })));
+        let aside = format!("damaged-{}", name(&key));
+        assert_eq!(disk.list().unwrap(), std::slice::from_ref(&aside));
+        assert_eq!(disk.read(&aside).unwrap(), bytes);
+        let mut with = other(vec![KEPT]);
+        assert_eq!(with.read(&key).unwrap(), (1000, b"A=1".to_vec()));
+        assert_eq!(disk.list().unwrap(), [name(&key)]);
     }
 
     #[test]
@@ -500,9 +839,17 @@ mod tests {
     }
 
     #[test]
-    fn a_crash_while_a_blob_is_stored_leaves_it_whole_or_absent() {
+    fn a_crash_while_a_blob_is_stored_leaves_it_whole_or_absent_and_the_next_try_succeeds() {
         use super::super::disk::testing::Limited;
-        for allowed in 0..=5 {
+        use std::sync::atomic::Ordering;
+        const MANY: u32 = 1_000;
+        let counting = Arc::new(Limited::new(&Arc::default(), MANY, false));
+        Blobs::open(Arc::clone(&counting), KEPT, Vec::new(), Settings::default())
+            .and_then(|mut blobs| blobs.put(1000, b"PATH=/usr/bin"))
+            .unwrap();
+        let steps = MANY - counting.left.load(Ordering::Relaxed);
+        assert!(steps >= 5, "{steps}");
+        for allowed in 0..=steps {
             for mode in [
                 Crash::Unsynced,
                 Crash::Prefix,
@@ -510,17 +857,25 @@ mod tests {
                 Crash::Entries,
             ] {
                 let disk = Arc::new(Simulated::default());
-                let limited = Limited::new(&disk, allowed, false);
-                let mut blobs = Blobs::open(limited, KEPT, Settings::default()).unwrap();
+                let limited = Arc::new(Limited::new(&disk, allowed, false));
+                let mut blobs =
+                    Blobs::open(Arc::clone(&limited), KEPT, Vec::new(), Settings::default())
+                        .unwrap();
                 let stored = blobs.put(1000, b"PATH=/usr/bin").ok();
-                assert_eq!(stored.is_some(), allowed == 5, "{allowed} steps");
+                assert_eq!(stored.is_some(), allowed == steps, "{allowed} steps");
                 let after = Arc::new(disk.crash(mode, 3));
-                let again = opened(&after, Settings::default());
+                let mut again = opened(&after, Settings::default());
                 let said = format!("{allowed} steps, {mode:?}");
                 assert!(after.list().unwrap().len() <= 1, "{said}");
                 if let Some(key) = stored {
                     assert_eq!(again.read(&key).unwrap().1, b"PATH=/usr/bin", "{said}");
                 }
+                limited.left.store(MANY, Ordering::Relaxed);
+                let key = blobs
+                    .put(1000, b"PATH=/usr/bin")
+                    .unwrap_or_else(|refusal| panic!("{said}: {refusal}"));
+                assert_eq!(blobs.read(&key).unwrap().1, b"PATH=/usr/bin", "{said}");
+                assert_eq!(disk.list().unwrap(), [name(&key)], "{said}");
             }
         }
     }

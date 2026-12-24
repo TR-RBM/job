@@ -124,22 +124,30 @@ impl Reading {
 
     pub fn env(&self, id: u64) -> Option<Env> {
         let record = self.record(id)?;
-        let blobs = self.blobs()?;
-        serde_json::from_slice(&stored(&blobs, record["env"].as_str()?)?).ok()
+        let mut blobs = self.blobs()?;
+        serde_json::from_slice(&stored(&mut blobs, record["env"].as_str()?)?).ok()
+    }
+
+    /// Why a stored environment is damaged, whichever Job it belongs to.
+    ///
+    pub fn damaged_environment(&self) -> Option<String> {
+        self.blobs()?.damage().map(str::to_owned)
     }
 
     fn blobs(&self) -> Option<Blobs<Place>> {
-        let secret = blobs::secret(&*place(&self.root).ok()?, || [0u8; 32]).ok()?;
+        let root = place(&self.root).ok()?;
+        let secret = blobs::secret(&*root, || [0u8; 32]).ok()?;
         Blobs::open(
             place(&self.root.join("blobs")).ok()?,
             secret,
+            blobs::earlier(&*root).ok()?.secrets,
             blobs::Settings::default(),
         )
         .ok()
     }
 
     pub fn dump(&self, into: &Path) -> io::Result<usize> {
-        let blobs = self.blobs();
+        let mut blobs = self.blobs();
         let mut written = 0;
         fs::write(into.join("next-id"), self.next_id.to_string())?;
         if !self.reservations.is_empty() {
@@ -200,7 +208,7 @@ impl Reading {
                 )?;
                 for (name, file) in [("env", "env.json"), ("submitted", "submitted-env.json")] {
                     let bytes = blobs
-                        .as_ref()
+                        .as_mut()
                         .zip(kept[name].as_str())
                         .and_then(|(blobs, key)| stored(blobs, key));
                     if let Some(bytes) = bytes {
@@ -269,7 +277,7 @@ impl Reading {
     }
 }
 
-fn stored(blobs: &Blobs<Place>, text: &str) -> Option<Vec<u8>> {
+fn stored(blobs: &mut Blobs<Place>, text: &str) -> Option<Vec<u8>> {
     let mut key = [0u8; 32];
     if text.len() != 64 {
         return None;

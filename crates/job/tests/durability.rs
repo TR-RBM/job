@@ -6,8 +6,9 @@
 use std::io::{BufRead, BufReader, Read, Write};
 mod records;
 
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
@@ -52,8 +53,12 @@ impl Daemon {
 
     fn spawn(base: &std::path::Path, failpoint: &str) -> Child {
         let mut command = Command::new(env!("CARGO_BIN_EXE_job"));
+        command.arg("daemon");
+        Self::spawn_as(command, base, failpoint)
+    }
+
+    fn spawn_as(mut command: Command, base: &std::path::Path, failpoint: &str) -> Child {
         command
-            .arg("daemon")
             .env("JOB_CGROUP_ROOT", base.join("absent-cgroup"))
             .env("JOB_CONFIG", base.join("config.toml"))
             .env("JOB_STATE_DIR", base.join("state"))
@@ -192,6 +197,16 @@ impl Drop for Daemon {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        for job in std::fs::read_dir(self.state.join("jobs"))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let _ = std::fs::set_permissions(
+                job.path().join("run"),
+                std::fs::Permissions::from_mode(0o770),
+            );
+        }
         let _ = std::fs::remove_dir_all(&self.base);
     }
 }
@@ -442,23 +457,806 @@ fn durable_failed_result_write_is_retried_and_logged() {
     assert_eq!(status["state"], "Failed");
     assert_eq!(status["result"]["exit_code"], 5);
     assert!(status["result"]["notes"].is_null());
-    let log =
-        std::fs::read_to_string(daemon.state.join("jobs").join(&id).join("shim.err")).unwrap();
-    assert!(log.contains("cannot write the result (1/2)"), "{log}");
-    assert!(!log.contains("(2/2)"), "{log}");
+    let held = status["result"]["held_ms"].as_u64();
+    assert!(
+        held.is_some_and(|held| held >= 400),
+        "the first pause is half a second: {held:?}"
+    );
+    let log = supervisor_log(&daemon, &id);
+    assert_eq!(log.matches("cannot write the result").count(), 1, "{log}");
 }
 
 #[test]
 fn durable_result_write_that_keeps_failing_still_records_the_exit_status() {
     let daemon = Daemon::with_failpoint("result-fails", "shim-result-save");
     let id = daemon.ok(&["submit", "--", "sh", "-c", "exit 5"]);
+    let exit = run_of(&daemon, &id).join("exit.json");
+    within("the exit status was not recorded", || exit.is_file());
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(daemon.status(&id)["state"], "Running");
+    let supervisor = Supervisor::of(&daemon, &id);
+    assert!(supervisor.lives(), "the supervisor gave up");
+    supervisor.kill();
     let status = daemon.until(&id, &["Succeeded", "Failed", "Lost"]);
     assert_eq!(status["state"], "Failed");
     assert_eq!(status["result"]["exit_code"], 5);
     assert!(!status["result"]["notes"].is_null());
-    let log =
-        std::fs::read_to_string(daemon.state.join("jobs").join(&id).join("shim.err")).unwrap();
-    assert!(log.contains("cannot write the result (2/2)"), "{log}");
+    let log = supervisor_log(&daemon, &id);
+    assert!(log.contains("cannot write the result"), "{log}");
+}
+
+fn supervisor_log(daemon: &Daemon, id: &str) -> String {
+    std::fs::read_to_string(daemon.state.join("jobs").join(id).join("shim.err")).unwrap()
+}
+
+fn run_of(daemon: &Daemon, id: &str) -> PathBuf {
+    daemon.state.join("jobs").join(id).join("run")
+}
+
+fn within(complaint: &str, mut met: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !met() {
+        assert!(Instant::now() < deadline, "{complaint}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+struct Supervisor {
+    pid: u64,
+    ticks: u64,
+}
+
+impl Supervisor {
+    fn of(daemon: &Daemon, id: &str) -> Self {
+        let status = daemon.status(id);
+        Self {
+            pid: status["shim_pid"].as_u64().unwrap(),
+            ticks: status["shim_start_ticks"].as_u64().unwrap(),
+        }
+    }
+
+    fn lives(&self) -> bool {
+        ticks_of(self.pid) == Some(self.ticks)
+    }
+
+    fn kill(&self) {
+        end_as_a_reboot_would(self.pid, self.ticks);
+    }
+}
+
+struct Ended<'a>(&'a Supervisor);
+
+impl Drop for Ended<'_> {
+    fn drop(&mut self) {
+        self.0.kill();
+    }
+}
+
+fn root_writes_everywhere() -> bool {
+    let root = job_sys::ids::euid() == 0;
+    if root {
+        eprintln!("skipped: root writes into a directory without write permission");
+    }
+    root
+}
+
+fn script(daemon: &Daemon, body: &str) -> String {
+    format!(
+        "run='{}'/jobs/$JOB_ID/run; i=0; \
+         while [ ! -e \"$run/confirmed.json\" ] && [ $i -lt 1000 ]; do sleep 0.01; i=$((i+1)); done; \
+         echo run >> runs; echo $$ > \"command-$JOB_ID\"; {body}",
+        daemon.state.display()
+    )
+}
+
+fn refusing(daemon: &Daemon, end: &str) -> String {
+    script(daemon, &format!("chmod 500 \"$run\"; {end}"))
+}
+
+fn obstructing(daemon: &Daemon, end: &str) -> String {
+    script(
+        daemon,
+        &format!("mkdir -p \"$run/exit.json/in\" \"$run/result.json/in\"; {end}"),
+    )
+}
+
+fn submitted(daemon: &Daemon, options: &[&str], script: &str) -> String {
+    let mut args = vec!["submit"];
+    args.extend_from_slice(options);
+    args.extend(["--", "sh", "-c", script]);
+    daemon.ok(&args)
+}
+
+fn command_ended(daemon: &Daemon, id: &str) {
+    let file = daemon.work.join(format!("command-{id}"));
+    let mut command = None;
+    within("the command did not start", || {
+        command = std::fs::read_to_string(&file)
+            .ok()
+            .and_then(|text| text.trim().parse::<u64>().ok());
+        command.is_some()
+    });
+    within("the command did not end", || {
+        ticks_of(command.unwrap()).is_none()
+    });
+}
+
+fn waits_as(daemon: &Daemon, id: &str, state: &str) -> Supervisor {
+    command_ended(daemon, id);
+    std::thread::sleep(Duration::from_millis(1500));
+    waiting(daemon, id, state)
+}
+
+fn waiting(daemon: &Daemon, id: &str, state: &str) -> Supervisor {
+    let status = daemon.status(id);
+    assert_eq!(status["state"], state, "job {id}: {}", status["stop"]);
+    let supervisor = Supervisor::of(daemon, id);
+    assert!(supervisor.lives(), "the supervisor of job {id} ended");
+    assert!(!run_of(daemon, id).join("result.json").is_file());
+    supervisor
+}
+
+fn writable_again(daemon: &Daemon, id: &str) -> u64 {
+    let at = now_ms();
+    std::fs::set_permissions(run_of(daemon, id), std::fs::Permissions::from_mode(0o770)).unwrap();
+    at
+}
+
+fn unfinished_files(run: &Path) -> Vec<String> {
+    std::fs::read_dir(run)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("exit") || name.starts_with("result"))
+        .filter(|name| name != "exit.json" && name != "result.json")
+        .collect()
+}
+
+#[test]
+fn durable_outcome_that_cannot_be_written_outlives_a_restart_of_the_service() {
+    if root_writes_everywhere() {
+        return;
+    }
+    let mut daemon = Daemon::start("held-outcome");
+    let id = submitted(&daemon, &[], &refusing(&daemon, "exit 5"));
+    let supervisor = waits_as(&daemon, &id, "Running");
+    let text = String::from_utf8(daemon.job(&["status", &id]).stdout).unwrap();
+    assert!(text.contains("running"), "{text}");
+    daemon.restart("");
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(daemon.status(&id)["state"], "Running");
+    assert!(supervisor.lives());
+    let released = writable_again(&daemon, &id);
+    let status = daemon.until(&id, &["Succeeded", "Failed", "Lost"]);
+    assert_eq!(status["state"], "Failed");
+    assert!(status["stop"].is_null(), "{}", status["stop"]);
+    let result = &status["result"];
+    assert_eq!(result["exit_code"], 5);
+    assert_eq!(result["attempt"], 1);
+    assert!(result["notes"].is_null(), "{}", result["notes"]);
+    assert!(result["held_ms"].as_u64().unwrap() >= 1500, "{result}");
+    assert!(result["command_ended_ms"].as_u64().unwrap() < released);
+    assert_eq!(runs(&daemon), 1);
+    within("the supervisor stayed", || !supervisor.lives());
+}
+
+#[test]
+fn durable_outcomes_of_many_jobs_wait_side_by_side() {
+    if root_writes_everywhere() {
+        return;
+    }
+    let daemon = Daemon::start("held-many");
+    let ends = [
+        ("exit 0", Some(0), None),
+        ("exit 7", Some(7), None),
+        ("kill -9 $$", None, Some(9)),
+    ];
+    let jobs: Vec<_> = (0..24)
+        .map(|n| {
+            let (end, code, signal) = ends[n % ends.len()];
+            (
+                submitted(&daemon, &[], &refusing(&daemon, end)),
+                code,
+                signal,
+            )
+        })
+        .collect();
+    for (id, _, _) in &jobs {
+        command_ended(&daemon, id);
+    }
+    std::thread::sleep(Duration::from_millis(1500));
+    for (id, _, _) in &jobs {
+        waiting(&daemon, id, "Running");
+    }
+    let beside = daemon.ok(&["submit", "--", "sh", "-c", "exit 3"]);
+    let status = daemon.until(&beside, &["Succeeded", "Failed", "Lost"]);
+    assert_eq!(status["result"]["exit_code"], 3);
+    assert!(status["result"]["held_ms"].is_null(), "{status}");
+    for (id, _, _) in &jobs {
+        writable_again(&daemon, id);
+    }
+    for (id, code, signal) in &jobs {
+        let status = daemon.until(id, &["Succeeded", "Failed", "Lost"]);
+        let wanted = if *code == Some(0) {
+            "Succeeded"
+        } else {
+            "Failed"
+        };
+        assert_eq!(status["state"], wanted, "job {id}");
+        assert_eq!(status["result"]["exit_code"].as_i64(), *code, "job {id}");
+        assert_eq!(status["result"]["signal"].as_i64(), *signal, "job {id}");
+    }
+    assert_eq!(runs(&daemon), jobs.len());
+}
+
+fn stop_after_the_end_is_dropped(name: &str, limit: [&str; 2], restart: bool) {
+    if root_writes_everywhere() {
+        return;
+    }
+    let mut daemon = Daemon::start(name);
+    let id = submitted(&daemon, &limit, &refusing(&daemon, "exit 0"));
+    command_ended(&daemon, &id);
+    let supervisor = Supervisor::of(&daemon, &id);
+    std::thread::sleep(Duration::from_secs(7));
+    if restart {
+        daemon.restart("");
+        std::thread::sleep(Duration::from_millis(1500));
+    } else {
+        std::thread::sleep(Duration::from_secs(10));
+    }
+    assert_ne!(daemon.status(&id)["state"], "Lost");
+    assert!(supervisor.lives(), "the stop ended the supervisor");
+    writable_again(&daemon, &id);
+    let status = daemon.until(&id, &["Succeeded", "Failed", "Lost"]);
+    assert_eq!(status["result"]["exit_code"], 0);
+    assert_eq!(status["state"], "Succeeded", "{}", status["stop"]);
+    assert!(status["stop"].is_null(), "{}", status["stop"]);
+}
+
+#[test]
+fn durable_time_limit_that_passes_while_the_outcome_waits_changes_nothing() {
+    stop_after_the_end_is_dropped("held-time", ["--time", "5s"], false);
+}
+
+#[test]
+fn durable_time_limit_that_passed_before_a_restart_of_the_service_changes_nothing() {
+    stop_after_the_end_is_dropped("held-time-restart", ["--time", "5s"], true);
+}
+
+#[test]
+fn durable_deadline_that_passes_while_the_outcome_waits_changes_nothing() {
+    stop_after_the_end_is_dropped("held-deadline", ["--deadline", "+6s"], false);
+}
+
+#[test]
+fn durable_stop_that_ended_the_command_stays_when_its_outcome_waits() {
+    if root_writes_everywhere() {
+        return;
+    }
+    let mut daemon = Daemon::start("held-stopped");
+    let body = "trap 'chmod 500 \"$run\"; exit 0' TERM; i=0; \
+                while [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done; exit 3";
+    let id = submitted(&daemon, &["--time", "2s"], &script(&daemon, body));
+    waits_as(&daemon, &id, "Stopping");
+    daemon.restart("");
+    writable_again(&daemon, &id);
+    let status = daemon.until(&id, &["Succeeded", "Failed", "Lost"]);
+    assert_eq!(status["state"], "Failed");
+    assert_eq!(status["stop"]["kind"], "WallTime");
+    assert_eq!(status["result"]["exit_code"], 0);
+    assert!(status["result"]["held_ms"].as_u64().unwrap() > 0);
+}
+
+#[test]
+fn durable_cancellation_while_the_outcome_waits_stays_and_spares_the_supervisor() {
+    if root_writes_everywhere() {
+        return;
+    }
+    let daemon = Daemon::start("held-cancelled");
+    let id = submitted(&daemon, &[], &refusing(&daemon, "exit 0"));
+    let supervisor = waits_as(&daemon, &id, "Running");
+    daemon.job(&["cancel", &id]);
+    std::thread::sleep(Duration::from_secs(12));
+    assert_eq!(daemon.status(&id)["state"], "Stopping");
+    assert!(supervisor.lives(), "the stop ended the supervisor");
+    writable_again(&daemon, &id);
+    let status = daemon.until(&id, &["Cancelled", "Succeeded", "Failed", "Lost"]);
+    assert_eq!(status["state"], "Cancelled");
+    assert_eq!(status["stop"]["kind"], "Cancelled");
+    assert_eq!(status["result"]["exit_code"], 0);
+}
+
+#[test]
+fn durable_cancellation_after_a_late_time_limit_keeps_the_job_from_running_again() {
+    if root_writes_everywhere() {
+        return;
+    }
+    let daemon = Daemon::start("held-time-cancelled");
+    let jobs = [["--restart", "always"], ["--retries", "2"]].map(|rule| {
+        submitted(
+            &daemon,
+            &["--time", "5s", rule[0], rule[1]],
+            &refusing(&daemon, "exit 5"),
+        )
+    });
+    for id in &jobs {
+        command_ended(&daemon, id);
+        daemon.until(id, &["Stopping"]);
+        daemon.job(&["cancel", id]);
+        writable_again(&daemon, id);
+        let status = daemon.until(id, &["Cancelled", "Succeeded", "Failed", "Lost"]);
+        assert_eq!(status["state"], "Failed");
+        assert_eq!(status["stop"]["kind"], "WallTime");
+    }
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(runs(&daemon), 2);
+}
+
+#[test]
+fn durable_stop_that_came_too_late_is_dropped_when_only_the_exit_status_is_left() {
+    let daemon = Daemon::start("held-exit-stop");
+    let end = "mkdir -p \"$run/result.json/in\"; exit 0";
+    let id = submitted(&daemon, &["--time", "5s"], &script(&daemon, end));
+    command_ended(&daemon, &id);
+    daemon.until(&id, &["Stopping"]);
+    assert!(run_of(&daemon, &id).join("exit.json").is_file());
+    Supervisor::of(&daemon, &id).kill();
+    let status = daemon.until(&id, &["Succeeded", "Failed", "Lost"]);
+    assert_eq!(status["state"], "Succeeded", "{}", status["stop"]);
+    assert_eq!(status["result"]["exit_code"], 0);
+    assert!(!status["result"]["notes"].is_null());
+    assert!(status["result"]["held_ms"].as_u64().unwrap() > 0);
+}
+
+#[test]
+fn durable_job_displaced_while_its_outcome_waits_does_not_run_again() {
+    if root_writes_everywhere() {
+        return;
+    }
+    let daemon = Daemon::start("held-displaced");
+    let host: serde_json::Value = serde_json::from_str(&daemon.ok(&["host", "--json"])).unwrap();
+    let cores = (host["pool"]["cores_milli"].as_u64().unwrap() / 1000).to_string();
+    let id = submitted(
+        &daemon,
+        &["--preemptible", "--cores", &cores],
+        &refusing(&daemon, "exit 0"),
+    );
+    waits_as(&daemon, &id, "Running");
+    let waiter = daemon.ok(&["submit", "--cores", &cores, "--priority", "5", "--", "true"]);
+    daemon.until(&id, &["Stopping"]);
+    writable_again(&daemon, &id);
+    daemon.until(&waiter, &["Succeeded"]);
+    std::thread::sleep(Duration::from_secs(1));
+    let status = daemon.status(&id);
+    assert_eq!(status["state"], "Succeeded", "{}", status["stop"]);
+    assert_eq!(status["attempt"], 1);
+    assert_eq!(runs(&daemon), 1);
+}
+
+#[test]
+fn durable_cancellation_of_a_job_displaced_while_its_outcome_waits_stays() {
+    if root_writes_everywhere() {
+        return;
+    }
+    let daemon = Daemon::start("held-displaced-cancelled");
+    let host: serde_json::Value = serde_json::from_str(&daemon.ok(&["host", "--json"])).unwrap();
+    let cores = (host["pool"]["cores_milli"].as_u64().unwrap() / 1000).to_string();
+    let id = submitted(
+        &daemon,
+        &["--preemptible", "--cores", &cores, "--retries", "2"],
+        &refusing(&daemon, "exit 5"),
+    );
+    waits_as(&daemon, &id, "Running");
+    let waiter = daemon.ok(&["submit", "--cores", &cores, "--priority", "5", "--", "true"]);
+    daemon.until(&id, &["Stopping"]);
+    daemon.job(&["cancel", &id]);
+    writable_again(&daemon, &id);
+    daemon.until(&waiter, &["Succeeded"]);
+    std::thread::sleep(Duration::from_secs(1));
+    let status = daemon.status(&id);
+    assert_eq!(status["state"], "Cancelled", "{}", status["stop"]);
+    assert_eq!(status["attempt"], 1);
+    assert_eq!(runs(&daemon), 1);
+}
+
+#[test]
+fn durable_end_of_the_job_it_is_bound_to_keeps_an_outcome_that_waits() {
+    if root_writes_everywhere() {
+        return;
+    }
+    let daemon = Daemon::start("held-bound");
+    let other = daemon.ok(&["submit", "--", "sleep", "600"]);
+    let bound = |rule: &[&str], end: &str| {
+        let mut options = vec!["--bound-to", &other];
+        options.extend_from_slice(rule);
+        submitted(&daemon, &options, &refusing(&daemon, end))
+    };
+    let passed = bound(&[], "exit 0");
+    let failed = bound(&["--retries", "2"], "exit 5");
+    let cancelled = bound(&[], "exit 0");
+    for id in [&passed, &failed, &cancelled] {
+        waits_as(&daemon, id, "Running");
+    }
+    daemon.ok(&["cancel", &other]);
+    for id in [&passed, &failed, &cancelled] {
+        daemon.until(id, &["Stopping"]);
+    }
+    daemon.job(&["cancel", &cancelled]);
+    for (id, state) in [
+        (&passed, "Succeeded"),
+        (&failed, "Failed"),
+        (&cancelled, "Cancelled"),
+    ] {
+        writable_again(&daemon, id);
+        let status = daemon.until(id, &["Cancelled", "Succeeded", "Failed", "Lost"]);
+        assert_eq!(status["state"], state, "job {id}: {}", status["stop"]);
+    }
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(daemon.status(&failed)["attempt"], 1);
+    assert_eq!(runs(&daemon), 3);
+}
+
+fn open_files(pid: u32, limit: u32) {
+    let limited = Command::new("prlimit")
+        .args(["--pid", &pid.to_string(), &format!("--nofile={limit}:")])
+        .status()
+        .unwrap();
+    assert!(limited.success());
+}
+
+#[test]
+fn durable_outcome_is_not_lost_while_the_service_has_no_free_descriptor() {
+    let mut daemon = Daemon::start("held-descriptors");
+    let end = "while [ ! -e go ]; do sleep 0.05; done; exit 5";
+    let id = submitted(&daemon, &[], &script(&daemon, end));
+    within("the command did not start", || runs(&daemon) == 1);
+    let supervisor = Supervisor::of(&daemon, &id);
+    open_files(daemon.child.id(), 4);
+    std::fs::write(daemon.work.join("go"), "").unwrap();
+    let result = run_of(&daemon, &id).join("result.json");
+    within("the result was not written", || result.is_file());
+    supervisor.kill();
+    std::thread::sleep(Duration::from_secs(2));
+    open_files(daemon.child.id(), 1024);
+    let log = std::fs::read_to_string(daemon.base.join("daemon.err")).unwrap();
+    assert!(daemon.child.try_wait().unwrap().is_none(), "{log}");
+    let status = daemon.until(&id, &["Succeeded", "Failed", "Lost"]);
+    assert_eq!(status["state"], "Failed", "{}", status["stop"]);
+    assert_eq!(status["result"]["exit_code"], 5);
+    let log = std::fs::read_to_string(daemon.base.join("daemon.err")).unwrap();
+    assert_eq!(
+        log.matches("its outcome cannot be read").count(),
+        1,
+        "{log}"
+    );
+}
+
+#[test]
+fn durable_restart_rule_applies_once_the_outcome_is_written() {
+    if root_writes_everywhere() {
+        return;
+    }
+    let daemon = Daemon::start("held-restart");
+    let end = "if [ -e again ]; then chmod 770 \"$run\"; exit 0; fi; exit 5";
+    let id = submitted(
+        &daemon,
+        &["--restart", "on-failure"],
+        &refusing(&daemon, end),
+    );
+    waits_as(&daemon, &id, "Running");
+    assert_eq!(runs(&daemon), 1);
+    std::fs::write(daemon.work.join("again"), "").unwrap();
+    writable_again(&daemon, &id);
+    let status = daemon.until(&id, &["Succeeded", "Lost"]);
+    assert_eq!(status["state"], "Succeeded");
+    assert_eq!(status["attempt"], 2);
+    assert_eq!(runs(&daemon), 2);
+}
+
+#[test]
+fn durable_supervisor_ends_when_the_directory_of_its_job_is_gone() {
+    if root_writes_everywhere() {
+        return;
+    }
+    let mut daemon = Daemon::start("held-removed");
+    let id = submitted(&daemon, &[], &refusing(&daemon, "exit 5"));
+    let supervisor = waits_as(&daemon, &id, "Running");
+    daemon.stop();
+    let directory = daemon.state.join("jobs").join(&id);
+    std::fs::rename(&directory, daemon.base.join("removed")).unwrap();
+    within("the supervisor stayed without its Job", || {
+        !supervisor.lives()
+    });
+    assert!(
+        !directory.exists(),
+        "the supervisor made the directory again"
+    );
+    let removed = daemon.base.join("removed");
+    std::fs::set_permissions(removed.join("run"), std::fs::Permissions::from_mode(0o770)).unwrap();
+    let log = std::fs::read_to_string(removed.join("shim.err")).unwrap();
+    assert!(log.contains("the directory of the Job is gone"), "{log}");
+}
+
+fn replaced(daemon: &Daemon, id: &str, change: impl FnOnce(&Path)) -> PathBuf {
+    let directory = daemon.state.join("jobs").join(id);
+    let copy = daemon.base.join(format!("copy-{id}"));
+    let earlier = daemon.base.join(format!("earlier-{id}"));
+    let copied = Command::new("cp")
+        .arg("-a")
+        .args([&directory, &copy])
+        .status()
+        .unwrap();
+    assert!(copied.success());
+    std::fs::set_permissions(copy.join("run"), std::fs::Permissions::from_mode(0o770)).unwrap();
+    change(&copy);
+    std::fs::rename(&directory, &earlier).unwrap();
+    std::fs::rename(&copy, &directory).unwrap();
+    std::fs::set_permissions(earlier.join("run"), std::fs::Permissions::from_mode(0o770)).unwrap();
+    earlier
+}
+
+#[test]
+fn durable_outcome_that_waits_follows_a_copy_of_the_state_directory() {
+    if root_writes_everywhere() {
+        return;
+    }
+    let mut daemon = Daemon::start("held-copied");
+    let id = submitted(&daemon, &[], &refusing(&daemon, "exit 5"));
+    let supervisor = waits_as(&daemon, &id, "Running");
+    daemon.stop();
+    replaced(&daemon, &id, |_| {});
+    within("the supervisor stayed", || !supervisor.lives());
+    assert!(run_of(&daemon, &id).join("result.json").is_file());
+    daemon.restart("");
+    let status = daemon.until(&id, &["Succeeded", "Failed", "Lost"]);
+    assert_eq!(status["state"], "Failed", "{}", status["stop"]);
+    assert_eq!(status["result"]["exit_code"], 5);
+}
+
+#[test]
+fn durable_outcome_of_an_earlier_attempt_stays_out_of_the_later_one() {
+    if root_writes_everywhere() {
+        return;
+    }
+    let mut daemon = Daemon::start("held-later");
+    let jobs = [(), ()].map(|()| submitted(&daemon, &[], &refusing(&daemon, "exit 5")));
+    let supervisors = [0, 1].map(|at| waits_as(&daemon, &jobs[at], "Running"));
+    daemon.stop();
+    let archived = replaced(&daemon, &jobs[0], |copy| {
+        std::fs::create_dir_all(copy.join("attempts/1")).unwrap();
+    });
+    let started = replaced(&daemon, &jobs[1], |copy| {
+        std::fs::write(
+            copy.join("run/started.json"),
+            "{\"attempt\": 2, \"at_ms\": 1}",
+        )
+        .unwrap();
+    });
+    for (at, earlier) in [archived, started].iter().enumerate() {
+        within("the supervisor stayed", || !supervisors[at].lives());
+        assert_eq!(
+            unfinished_files(&run_of(&daemon, &jobs[at])),
+            Vec::<String>::new()
+        );
+        assert!(!run_of(&daemon, &jobs[at]).join("result.json").exists());
+        let log = std::fs::read_to_string(earlier.join("shim.err")).unwrap();
+        assert!(log.contains("a later attempt has taken"), "{log}");
+    }
+}
+
+#[test]
+fn durable_exit_status_is_made_up_for_before_the_result() {
+    let daemon = Daemon::start("held-exit");
+    let id = submitted(&daemon, &[], &obstructing(&daemon, "exit 5"));
+    let supervisor = waits_as(&daemon, &id, "Running");
+    let exit = run_of(&daemon, &id).join("exit.json");
+    let released = now_ms();
+    std::fs::rename(&exit, daemon.base.join("exit-obstacle")).unwrap();
+    within("the exit status was not made up for", || exit.is_file());
+    let recorded: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&exit).unwrap()).unwrap();
+    assert_eq!(recorded["attempt"], 1);
+    assert_eq!(recorded["exit_code"], 5);
+    assert!(recorded["at_ms"].as_u64().unwrap() < released, "{recorded}");
+    assert_eq!(daemon.status(&id)["state"], "Running");
+    assert!(supervisor.lives(), "the supervisor ended without a result");
+    supervisor.kill();
+    let status = daemon.until(&id, &["Succeeded", "Failed", "Lost"]);
+    assert_eq!(status["state"], "Failed");
+    assert_eq!(status["result"]["exit_code"], 5);
+}
+
+#[test]
+fn durable_pauses_between_the_attempts_grow_and_no_unfinished_file_stays() {
+    const ROUND: Duration = Duration::from_millis(400);
+    let daemon = Daemon::start("held-pauses");
+    let id = submitted(&daemon, &[], &obstructing(&daemon, "exit 5"));
+    command_ended(&daemon, &id);
+    let run = run_of(&daemon, &id);
+    let changed = || std::fs::metadata(&run).unwrap().modified().unwrap();
+    let mut rounds = vec![changed()];
+    let mut gaps = Vec::new();
+    within("no pause of four seconds came", || {
+        let last = changed();
+        let kept = rounds.last_mut().unwrap();
+        let gap = last.duration_since(*kept).unwrap_or_default();
+        if gap >= ROUND {
+            gaps.push(gap);
+            rounds.push(last);
+        } else {
+            *kept = last;
+        }
+        gaps.last()
+            .is_some_and(|gap| *gap >= Duration::from_millis(3900))
+    });
+    assert!(gaps.len() >= 4, "{gaps:?}");
+    for (gap, least) in gaps[gaps.len() - 4..].iter().zip([450, 950, 1950, 3900]) {
+        assert!(*gap >= Duration::from_millis(least), "{gaps:?}");
+    }
+    std::thread::sleep(ROUND);
+    assert_eq!(unfinished_files(&run), Vec::<String>::new());
+    assert_eq!(daemon.status(&id)["state"], "Running");
+    for name in ["exit.json", "result.json"] {
+        std::fs::rename(run.join(name), daemon.base.join(name)).unwrap();
+    }
+    let status = daemon.until(&id, &["Succeeded", "Failed", "Lost"]);
+    assert_eq!(status["state"], "Failed");
+    assert_eq!(status["result"]["exit_code"], 5);
+    assert_eq!(unfinished_files(&run), Vec::<String>::new());
+}
+
+#[test]
+#[ignore = "waits more than two minutes to see the longest pause twice"]
+fn durable_longest_pause_is_half_a_minute_and_fills_no_log() {
+    if root_writes_everywhere() {
+        return;
+    }
+    let daemon = Daemon::start("held-long");
+    let id = submitted(&daemon, &[], &refusing(&daemon, "exit 5"));
+    command_ended(&daemon, &id);
+    let supervisor = Supervisor::of(&daemon, &id);
+    std::thread::sleep(Duration::from_secs(45));
+    let early = supervisor_log(&daemon, &id);
+    assert!((2..=20).contains(&early.lines().count()), "{early}");
+    std::thread::sleep(Duration::from_secs(85));
+    assert_eq!(supervisor_log(&daemon, &id), early);
+    assert!(supervisor.lives());
+    writable_again(&daemon, &id);
+    let released = Instant::now();
+    let status = daemon.until(&id, &["Succeeded", "Failed", "Lost"]);
+    let waited = released.elapsed();
+    assert_eq!(status["state"], "Failed");
+    assert_eq!(status["result"]["exit_code"], 5);
+    assert!(waited < Duration::from_secs(45), "{waited:?}");
+}
+
+const SMALL_DISK: &str = "mount -t tmpfs -o size=1m,mode=700 tmpfs \"$1\"";
+const MEMORY_FIGURES: &str = "mount --bind \"$1/meminfo\" /proc/meminfo && \
+                              mount --bind \"$1/swaps\" /proc/swaps";
+
+fn behind(mount: &str, at: &Path) -> Command {
+    let script = format!(
+        "{mount} && u=$2 g=$3 && shift 3 && \
+         exec unshare --user --map-user=\"$u\" --map-group=\"$g\" \"$@\""
+    );
+    let mut command = Command::new("unshare");
+    command
+        .args(["--user", "--map-root-user", "--mount"])
+        .args(["sh", "-c", &script, "sh"])
+        .arg(at)
+        .arg(job_sys::ids::euid().to_string())
+        .arg(job_sys::ids::egid().to_string());
+    command
+}
+
+fn mounts(mount: &str, at: &Path) -> bool {
+    let probe = behind(mount, at).arg("true").stdin(Stdio::null()).output();
+    let mounted = probe.as_ref().is_ok_and(|probe| probe.status.success());
+    if !mounted {
+        eprintln!("skipped: no mount in a user namespace here: {probe:?}");
+    }
+    mounted
+}
+
+fn memory_figures(at: &Path, available_kib: u64) {
+    std::fs::write(
+        at.join("meminfo"),
+        format!("MemTotal: 16000000 kB\nMemFree: 1000 kB\nMemAvailable: {available_kib} kB\n"),
+    )
+    .unwrap();
+}
+
+#[test]
+fn durable_outcome_that_waits_does_not_hold_back_the_next_stop_for_memory() {
+    if root_writes_everywhere() {
+        return;
+    }
+    let mut daemon = Daemon::start("held-memory");
+    daemon.stop();
+    let figures = daemon.base.join("figures");
+    std::fs::create_dir_all(&figures).unwrap();
+    std::fs::write(figures.join("swaps"), "").unwrap();
+    memory_figures(&figures, 15_000_000);
+    if !mounts(MEMORY_FIGURES, &figures) {
+        return;
+    }
+    let config = daemon.base.join("config.toml");
+    let legacy = std::fs::read_to_string(&config)
+        .unwrap()
+        .replace("'ordinary'", "'legacy'");
+    std::fs::write(&config, legacy).unwrap();
+    let mut command = behind(MEMORY_FIGURES, &figures);
+    command.args([env!("CARGO_BIN_EXE_job"), "daemon"]);
+    daemon.child = Daemon::spawn_as(command, &daemon.base, "");
+    daemon.ready();
+    let options = ["--mem", "300M", "--cores", "1"];
+    let hold = "x=$(head -c 40000000 /dev/zero | tr '\\0' x); chmod 500 \"$run\"; \
+                echo > holds; sleep 600; :";
+    let first = submitted(&daemon, &options, &script(&daemon, hold));
+    let next = submitted(&daemon, &options, &script(&daemon, "sleep 600; :"));
+    within("the Jobs did not start", || {
+        runs(&daemon) == 2 && daemon.work.join("holds").exists()
+    });
+    let supervisor = Supervisor::of(&daemon, &first);
+    let _ended = Ended(&supervisor);
+    std::thread::sleep(Duration::from_secs(1));
+    memory_figures(&figures, 1000);
+    let status = daemon.until(&next, &["Stopping", "Failed"]);
+    assert_eq!(status["stop"]["kind"], "HostMemory");
+    let status = daemon.status(&first);
+    assert_eq!(status["state"], "Stopping");
+    assert_eq!(status["stop"]["kind"], "HostMemory");
+    assert!(supervisor.lives());
+    writable_again(&daemon, &first);
+    let status = daemon.until(&first, &["Succeeded", "Failed", "Lost"]);
+    assert_eq!(status["state"], "Failed");
+    assert_eq!(status["stop"]["kind"], "HostMemory");
+}
+
+#[test]
+fn durable_outcome_waits_until_a_full_disk_has_space_again() {
+    let mut daemon = Daemon::start("held-full");
+    let end = "head -c 4194304 /dev/zero > \"$run/fill\" 2> full; exit 5";
+    let id = daemon.ok(&["create", "--", "sh", "-c", &script(&daemon, end)]);
+    daemon.stop();
+    let directory = daemon.state.join("jobs").join(&id);
+    std::fs::create_dir_all(&directory).unwrap();
+    if !mounts(SMALL_DISK, &directory) {
+        return;
+    }
+    let mut command = behind(SMALL_DISK, &directory);
+    command.args([env!("CARGO_BIN_EXE_job"), "daemon"]);
+    daemon.child = Daemon::spawn_as(command, &daemon.base, "");
+    daemon.ready();
+    daemon.ok(&["release", &id]);
+    let supervisor = waits_as(&daemon, &id, "Running");
+    let _ended = Ended(&supervisor);
+    let full = std::fs::read_to_string(daemon.work.join("full")).unwrap();
+    assert!(!full.is_empty(), "the disk did not fill");
+    let run = PathBuf::from(format!(
+        "/proc/{}/root{}",
+        daemon.child.id(),
+        run_of(&daemon, &id).display()
+    ));
+    let names = std::fs::read_dir(&run).unwrap().count();
+    assert!(names > 1, "the test does not see the small disk");
+    within("an unfinished file stayed on the full disk", || {
+        unfinished_files(&run).is_empty()
+    });
+    assert!(!run.join("result.json").exists());
+    std::fs::remove_file(run.join("fill")).unwrap();
+    let status = daemon.until(&id, &["Succeeded", "Failed", "Lost"]);
+    assert_eq!(status["state"], "Failed");
+    assert_eq!(status["result"]["exit_code"], 5);
+    assert!(status["result"]["held_ms"].as_u64().unwrap() > 0);
+    assert_eq!(runs(&daemon), 1);
+    within("the supervisor stayed", || !supervisor.lives());
 }
 
 #[test]
@@ -1602,8 +2400,15 @@ fn review_edit_moves_the_idempotency_key_to_the_edited_specification() {
     assert_eq!(job_count(&daemon), 1);
     assert_eq!(records::reservations(&daemon.state).len(), 1);
     let plain = daemon.ok(&["create", "--", "true"]);
+    let automatic = daemon.record(&plain)["idempotency_key"].clone();
+    assert!(
+        automatic
+            .as_str()
+            .is_some_and(|key| key.starts_with("auto:")),
+        "{automatic}"
+    );
     daemon.ok(&["edit", &plain, "--", "false"]);
-    assert!(daemon.record(&plain).get("idempotency_key").is_none());
+    assert_eq!(daemon.record(&plain)["idempotency_key"], automatic);
 }
 
 #[test]

@@ -1,6 +1,6 @@
 use std::io;
 
-use super::disk::Disk;
+use super::disk::{self, Disk};
 use super::frame::{BLOCK, HeaderFault, Segment};
 
 pub const SEGMENT: u64 = 64 << 20;
@@ -52,17 +52,17 @@ pub fn create(disk: &impl Disk, header: Segment, size: u64) -> Result<String, Re
     }
     let name = name(header.first_lsn);
     let unfinished = unfinished(header.first_lsn);
-    disk.create(&unfinished)?;
-    disk.write(&unfinished, 0, &header.encode())?;
-    let zeros = vec![0u8; CHUNK];
-    let mut at = BLOCK as u64;
-    while at < size {
-        let length = (size - at).min(CHUNK as u64) as usize;
-        disk.write(&unfinished, at, &zeros[..length])?;
-        at += length as u64;
-    }
-    disk.sync(&unfinished)?;
-    disk.rename(&unfinished, &name)?;
+    disk::finished(disk, &unfinished, &name, || {
+        disk.write(&unfinished, 0, &header.encode())?;
+        let zeros = vec![0u8; CHUNK];
+        let mut at = BLOCK as u64;
+        while at < size {
+            let length = (size - at).min(CHUNK as u64) as usize;
+            disk.write(&unfinished, at, &zeros[..length])?;
+            at += length as u64;
+        }
+        Ok(())
+    })?;
     disk.sync_directory()?;
     Ok(name)
 }
@@ -138,6 +138,7 @@ pub fn open(disk: &impl Disk) -> Result<Vec<Segment>, Refusal> {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::Ordering;
 
     use super::super::disk::testing::Limited;
     use super::super::disk::{Crash, Directory, Simulated};
@@ -172,7 +173,9 @@ mod tests {
 
     #[test]
     fn a_created_segment_survives_a_crash_only_whole() {
-        let steps = 2 + (SMALL as u32 - BLOCK as u32).div_ceil(CHUNK as u32) + 3;
+        let counting = Limited::new(&Arc::default(), 1_000, false);
+        create(&counting, header_of(500), SMALL).unwrap();
+        let steps = 1_000 - counting.left.load(Ordering::Relaxed);
         for stopped_after in 0..=steps {
             for mode in [
                 Crash::Unsynced,

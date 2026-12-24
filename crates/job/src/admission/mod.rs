@@ -16,6 +16,7 @@ pub mod planner;
 #[cfg(test)]
 mod tests;
 
+pub const FILE: &str = "scheduling.json";
 pub const MIN_PRIORITY: i32 = -1000;
 pub const MAX_PRIORITY: i32 = 1000;
 
@@ -324,7 +325,7 @@ pub fn clock_ms() -> io::Result<u64> {
 
 impl Ledger {
     pub fn load(store: &Store) -> io::Result<Self> {
-        let path = store.root.join("scheduling.json");
+        let path = store.root.join(FILE);
         match std::fs::symlink_metadata(&path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 return Ok(Self {
@@ -432,7 +433,7 @@ impl Ledger {
         boot: &str,
         unwritten: bool,
     ) -> io::Result<bool> {
-        let path = store.root.join("scheduling.json");
+        let path = store.root.join(FILE);
         match self.advanced(graph, jobs, boot)? {
             Some(next) => {
                 crate::store::write_json(&path, &next)?;

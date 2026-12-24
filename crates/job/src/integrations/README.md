@@ -6,7 +6,7 @@ Keeps the registry of integrations: programs other than the `job` command that w
 
 A binding gives one integration named rights on one Queue or Group, or on the root. Rights are named one by one and a preset is expanded when the binding is made, so a right added to job later is held by nobody until a new binding names it. A binding is never edited; another scope or other rights is a new binding. A Queue or Group that is the scope of a binding cannot be removed, and an integration with bindings cannot be removed.
 
-The registry is the file `integrations.json` in the state directory, written atomically. Without it there are no integrations and nothing about the service differs. A service started on demand refuses to register an integration, because it ends when it is idle.
+The registry is the file `integrations.json` in the state directory, written atomically, with a copy `integrations.json.good` beside it. The copy is removed before each change and written after it, so it never grants more than the file. A damaged registry is set aside at a start and written again from the copy, or empty without one. Without the file there are no integrations and nothing about the service differs. A service started on demand refuses to register an integration, because it ends when it is idle.
 
 `job integration list|show|create|credential|enable|disable|remove|bind|unbind` reach it through the main socket.
 

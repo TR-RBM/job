@@ -315,19 +315,24 @@ impl Default for Registry {
 
 impl Registry {
     pub fn load(store: &Store) -> io::Result<Self> {
-        let path = store.root.join(FILE);
-        let registry: Self = match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(e) => return Err(e),
-        };
+        match Self::read(&store.root.join(FILE)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            read => read,
+        }
+    }
+
+    pub fn read(path: &std::path::Path) -> io::Result<Self> {
+        let registry: Self =
+            serde_json::from_slice(&std::fs::read(path)?).map_err(io::Error::other)?;
         registry.validate().map_err(io::Error::other)?;
         Ok(registry)
     }
 
     pub fn save(&self, store: &Store) -> io::Result<()> {
         self.validate().map_err(io::Error::other)?;
-        crate::store::write_json(&store.root.join(FILE), self)
+        let path = store.root.join(FILE);
+        crate::migration::aside::without_copy(&path)?;
+        crate::migration::aside::save_with_copy(&path, self)
     }
 
     pub fn validate(&self) -> Result<(), String> {

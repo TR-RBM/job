@@ -390,6 +390,16 @@ fn contract_command_help_needs_no_service() {
     ] {
         assert!(run.contains(line), "{line}");
     }
+    for command in ["run", "submit", "create"] {
+        let text = out(&offline(&[command, "--help"]));
+        assert_eq!(text.matches("\n  76   ").count(), 1, "{command}: {text}");
+    }
+    for command in ["wait", "edit", "release", "cancel"] {
+        let text = out(&offline(&[command, "--help"]));
+        assert!(!text.contains("\n  76   "), "{command}: {text}");
+    }
+    let manual = std::fs::read_to_string(MANUAL).unwrap();
+    assert_eq!(manual.matches("\n.It 76\n").count(), 1);
     let after = offline(&["run", "--", "true", "--help"]);
     assert_eq!(after.status.code(), Some(125));
     assert!(err(&after).contains("daemon"));

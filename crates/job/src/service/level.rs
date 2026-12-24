@@ -14,6 +14,8 @@ pub const READY_WAIT: Duration = Duration::from_secs(60);
 
 pub const IN_JOB_WAIT: Duration = Duration::from_secs(15);
 
+pub const RETURN_WAIT: Duration = Duration::from_secs(5);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Choice {

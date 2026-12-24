@@ -203,28 +203,33 @@ pub fn load(store: &Store) -> io::Result<BTreeMap<String, Operation>> {
         return Ok(all);
     }
     for entry in fs::read_dir(store.root.join("resource-updates"))? {
-        let entry = entry?;
-        let path = entry.path();
-        if path
-            .extension()
-            .is_some_and(|s| s.to_string_lossy().starts_with("tmp"))
-        {
-            continue;
+        if let Some(op) = record(&entry?)? {
+            all.insert(op.plan.operation.clone(), op);
         }
-        if !entry.file_type()?.is_file() || path.extension().is_none_or(|s| s != "json") {
-            return Err(error("invalid resource update journal"));
-        }
-        let op: Operation = serde_json::from_slice(&fs::read(&path)?)?;
-        validate(&op)?;
-        if entry.file_name() != format!("{}.json", op.plan.operation).as_str() {
-            return Err(error("invalid resource update journal"));
-        }
-        all.insert(op.plan.operation.clone(), op);
     }
     if all.values().filter(|op| op.pending()).count() > 1 {
         return Err(error("invalid resource update journal"));
     }
     Ok(all)
+}
+
+pub fn record(entry: &fs::DirEntry) -> io::Result<Option<Operation>> {
+    let path = entry.path();
+    if path
+        .extension()
+        .is_some_and(|s| s.to_string_lossy().starts_with("tmp"))
+    {
+        return Ok(None);
+    }
+    if !entry.file_type()?.is_file() || path.extension().is_none_or(|s| s != "json") {
+        return Err(error("invalid resource update journal"));
+    }
+    let op: Operation = serde_json::from_slice(&fs::read(&path)?)?;
+    validate(&op)?;
+    if entry.file_name() != format!("{}.json", op.plan.operation).as_str() {
+        return Err(error("invalid resource update journal"));
+    }
+    Ok(Some(op))
 }
 
 fn io_rows(text: &str) -> BTreeMap<String, String> {

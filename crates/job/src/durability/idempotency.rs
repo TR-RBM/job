@@ -4,18 +4,32 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::model::{Job, Net, Spec};
-use crate::store::{Store, write_json};
+use crate::store::{Recorded, Store, write_json};
 
 const KEY_LIMIT: usize = 128;
 const ENVIRONMENT_POLICY: &str = "captured-at-first-submission";
 
 pub const DIGEST_VERSION: u32 = 2;
+
+pub const AUTOMATIC_KEPT: Duration = Duration::from_secs(600);
+
+pub const AUTOMATIC_ASKED: Duration = Duration::from_secs(300);
+
+const _: () = assert!(
+    AUTOMATIC_KEPT.as_secs() >= 2 * AUTOMATIC_ASKED.as_secs()
+        && AUTOMATIC_ASKED.as_secs() >= 10 * crate::service::level::IN_JOB_WAIT.as_secs()
+);
+
+pub fn automatic(key: &str) -> bool {
+    key.starts_with(crate::client::AUTOMATIC_KEY)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Key {
@@ -227,8 +241,18 @@ fn looked_up(store: &Store, key: &Key, entry: Entry, inherited: bool) -> io::Res
     if entry.key != key.key || entry.id == 0 || entry.owner.is_some() == inherited {
         return Err(error("invalid idempotency index"));
     }
-    let Some(job) = store
-        .load_job(entry.id)
+    let job = match recorded(store, entry.id) {
+        Some(Recorded::Absent) => return Ok(Lookup::Fresh),
+        Some(_) => store.load_job(entry.id),
+        None => None,
+    };
+    let Some(job) = job else {
+        return Err(io::Error::other(crate::ondemand::message(
+            "Job {id} belongs to this idempotency key and its record cannot be read; nothing was added",
+            &[("id", entry.id.to_string())],
+        )));
+    };
+    let Some(job) = Some(job)
         .filter(|job| job.durability.idempotency_key.as_deref() == Some(key.key.as_str()))
         .filter(|job| !inherited || job.owner == Some(key.owner))
     else {
@@ -253,6 +277,14 @@ fn looked_up(store: &Store, key: &Key, entry: Entry, inherited: bool) -> io::Res
             ),
             job.id
         )))
+    }
+}
+
+fn recorded(store: &Store, id: u64) -> Option<Recorded> {
+    if crate::statelog::service::attached() {
+        crate::statelog::service::recorded(id)
+    } else {
+        Some(store.recorded(id))
     }
 }
 

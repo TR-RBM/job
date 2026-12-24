@@ -205,8 +205,18 @@ pub fn misused(attempt: &Attempt<'_>) -> bool {
             .is_some_and(|kind| misparsed(kind, attempt.arguments))
 }
 
+pub fn failed() -> u8 {
+    if crate::client::unknown() {
+        crate::EXIT_UNKNOWN
+    } else {
+        crate::EXIT_SERVICE_ERROR
+    }
+}
+
 fn failure(kind: &str, status: u8, error: Option<&str>, refused: bool) {
-    let outcome = if misused(&Attempt {
+    let outcome = if status == crate::EXIT_UNKNOWN && crate::client::unknown() {
+        "unknown"
+    } else if misused(&Attempt {
         kind: Some(kind),
         arguments: arguments(),
         flagged: USAGE.load(Ordering::Relaxed),
@@ -257,7 +267,7 @@ pub fn run(action: impl FnOnce() -> Result<ExitCode, String>) -> Result<ExitCode
     })?;
     match (&result, compact(&text)) {
         (_, Some(document)) => raw(kind, &document),
-        (Err(error), None) => failure(kind, crate::EXIT_SERVICE_ERROR, Some(error), true),
+        (Err(error), None) => failure(kind, failed(), Some(error), true),
         (Ok(code), None) => match (number(*code), text.trim()) {
             (0, "") => raw(kind, "null"),
             (0, words) => emit(kind, &serde_json::Value::from(words)),

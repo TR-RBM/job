@@ -1190,17 +1190,67 @@ prints the same with key, option, configured, effective, source, takes_effect
 and reasons for each setting.
 .Sh RELIABILITY
 A submission the service has answered is on disk and survives a service crash.
-A client that lost its connection before the answer repeats the request with
+.Cm run ,
+.Cm submit
+and
+.Cm create
+give every submission an idempotency key, the one of
 .Fl -idempotency-key
-and receives the same Job.
+or one of their own that begins with
+.Li auto: .
+When the service ends after it read the submission and before it answered,
+they ask again with the same key for up to 15 seconds and receive the same
+Job; they stop earlier when the service has ended three times after it read
+the submission.
+If no answer comes, or the service refuses the repeated request, they end
+with 76 and name the key: the same command with
+.Fl -idempotency-key
+and that key returns the recorded Job or submits it, and never runs it twice.
+Give it within 5 minutes of the message: the service knows a key it did not
+get from the user for 10 minutes only.
+When 5 minutes have passed since the submission was sent, it is not sent
+again, and the message says to look for the Job with
+.Cm list Fl -all .
+If the repeated command ends with 125, the first submission may still have
+been carried out.
+When no service can be reached and the one of the state directory crashed,
+they wait up to 5 seconds for it to come back.
 No command runs before its supervisor's identity is recorded; a launch
 interrupted before that point is queued again and runs once.
 The exit status is recorded when the command exits, before cleanup.
+When the result cannot be written, for example on a full disk, the
+supervisor keeps it and tries again after 0.5 seconds, 1 second, 2 seconds
+and so on up to 30 seconds, until it is written or the directory of the Job
+is gone.
+Until then the Job is shown as running and keeps its reservation, and
+.Cm wait
+goes on waiting; the result then has held_ms, the time it waited.
+A stop the service orders after the command has ended, such as that of
+.Fl -time
+or
+.Fl -bound-to ,
+is taken back when the Job ends; a cancellation that was asked for stays.
+.Cm cancel
+does not end this waiting; a signal to shim_pid of
+.Cm status Fl -json
+does, and gives up the result.
 .Pp
 The outcome lost means the supervisor confirmed the launch and ended, and
 neither a result nor an exit status was found; the command may have run in
 part or completely.
+A reboot of the host while a Job runs, or while its result waits to be
+written, can end that way.
 Effects of a command outside job are never exactly-once.
+.Pp
+A damaged or unreadable file beside the state log does not keep the service
+from starting, except a few such as
+.Pa schema.json :
+it is set aside in the state directory, never deleted, and
+named in the service's log.
+A Job whose environment was damaged is not started; it ends with a start
+error, and
+.Cm retry Fl -current-env
+runs it with the environment of the caller.
 .Pp
 The key is compared with a digest of what was asked for: the command, the
 working directory, the Queue, held or not, whether
@@ -1492,11 +1542,11 @@ A command that is PID 1 of its PID namespace refuses to start one.
 .Pp
 A connection the service closed without an answer means it did not act on
 the request, unless it crashed.
-At level 1 a command repeats a request that only reads, and a submission,
-which it gives an automatic idempotency key beginning with
-.Li auto: ;
-any other request that changes something is not repeated, and the command
-says it may have been carried out.
+A command repeats a request that only reads, and a submission; any other
+request that changes something is not repeated, and the command says when it
+may have been carried out.
+What a submission does then is described in
+.Sx RELIABILITY .
 .Pp
 .Cm service stop
 stops the service on purpose.
@@ -2150,7 +2200,9 @@ A command that refuses its arguments before any request reaches the service
 reports outcome
 .Li usage_error ;
 .Li service_error
-means that the service was asked and refused or could not be reached.
+means that the service was asked and refused or could not be reached;
+.Li unknown ,
+with exit status 76, that a submission may have been carried out.
 .Cm list ,
 .Cm queue list
 and
@@ -2193,11 +2245,20 @@ requested change is still pending.
 .Cm run
 also returns 75 when its client left the job running after a second
 interrupt, a hangup or a closed output.
+.It 76
+The service read a submission of
+.Cm run ,
+.Cm submit
+or
+.Cm create
+and did not answer: it may have been carried out.
+Repeat it only with the key the message names; see
+.Sx RELIABILITY .
 .It 125
 Service failure, lost job, start error, or usage error.
 .El
 .Pp
-A job may itself exit with 1, 75 or 125; the outcome in the structured result of
+A job may itself exit with 1, 75, 76 or 125; the outcome in the structured result of
 .Cm run
 and
 .Cm wait

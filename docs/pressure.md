@@ -177,7 +177,7 @@ stopped: the host's available memory fell to 3.10 GiB, below the floor of 3.72 G
 stopped: memory pressure stayed at 72 % (full, avg10) for 30s; this job held 9.80 GiB, the most of any job
 ```
 
-Only one Job at a time is stopped for memory. While that Job has not ended and been recorded, neither memory condition selects another. After it has ended, a condition that still holds selects the next largest; the 30 seconds of the pressure condition start again after each stop. In the same way each file system has only one Job stopped for it at a time, and the next needs a further loss of a tenth of the floor.
+Only one Job at a time is stopped for memory. While processes of that Job are left, neither memory condition selects another. After that, a condition that still holds selects the next largest; the 30 seconds of the pressure condition start again after each stop. In the same way each file system has only one Job stopped for it at a time, and the next needs a further loss of a tenth of the floor.
 
 ### Limits of this policy
 

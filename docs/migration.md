@@ -26,6 +26,19 @@ This release writes state schema 18 and speaks protocol 20.
 
 Schema 19 keeps the Jobs' records in the state log instead of files: `log/` (the log's segments and its snapshot with the index of unfinished Jobs), `archive/` (the records of ended attempts), `blobs/` (the stored environments) and `store.secret` (the key that names them). `jobs/ID/` no longer holds `job.json`, `env.json` or `submitted-env.json`, and `jobs/ID/attempts/N/` holds an earlier attempt's output only. The next Job ID and the idempotency keys are in the log too: there is no `next-id` and no `idempotency/` in a schema 19 directory. `job state migrate` takes the files of a schema 18 directory into the log of the converted one and leaves them out of it; `job state dump --source PATH --destination PATH` writes the records back as those files into a new directory, for a person to read, and the service never reads them.
 
+The service keeps a copy of three files beside them: `objects.json.good`, `presets.json.good` and `integrations.json.good`. A file that is damaged or cannot be read is set aside at a start, and the service's log names it with its old and its new path:
+
+- A file beside the log goes to `damaged/`. Its name there is its path in the state directory with `-` for `/`, and the time in milliseconds behind it. The directory is made when it is first needed.
+- An environment in `blobs/` stays there as `damaged-blob-….env`, and a store secret stays in the state directory as `damaged-store.secret`.
+
+To put one back, for example from a backup, stop the service, move the good file to its old path and start the service again. An environment that was set aside and is whole again gets its name back at the next start by itself. After a lost store secret, leave the new `store.secret` as it is and put the old one beside it as `damaged-store.secret.old`: the environments stored under either key are then used. Overwriting the new one would shut out the Jobs submitted since.
+
+Nothing deletes what was set aside; remove it yourself when you no longer need it. Remove a `damaged-blob-….env` only when all Jobs from before the damage are removed: once it is gone, the service no longer counts those Jobs, and can delete an environment stored anew while one of them still needs it. Keep `damaged-store.secret` and the files beginning with that name for as long as such Jobs exist.
+
+When `objects.json` was lost without a copy, the default Queue and the root Group are back without their limits. If Jobs were queued in the default Queue, it is paused: set the limits again and use `job queue resume default`. The files in `net-secrets/` from before stay, so that a repaired `objects.json` finds the proxy passwords it names.
+
+A file that cannot be read, for example because of its mode, also keeps the `job state` commands from working while it lies in `damaged/`.
+
 Beside the records an earlier store had (`jobs/ID/job.json`, `result.json`, `output.log`, the saved environments, `objects.json`, `links/`, `history.jsonl`, `next-id`, `schema.json`), a schema 18 directory can hold:
 
 | Path | Content |
