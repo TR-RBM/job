@@ -9706,3 +9706,21 @@ fn a_request_larger_than_the_pool_is_refused_at_submission() {
         "{said}"
     );
 }
+
+#[test]
+fn the_queue_listing_names_its_bracket_a_reservation_and_an_unrequested_process_count_as_such() {
+    let daemon = Daemon::with_profile("reservation-words", "ordinary");
+    let running = text(&daemon.job(&["submit", "--", "sleep 600"]))
+        .trim()
+        .to_owned();
+    until_running(&daemon, &running);
+    let listing = text(&daemon.job(&["queue"]));
+    daemon.job(&["cancel", &running]);
+    daemon.job(&["wait", &running, "--timeout", "120s"]);
+    let line = listing
+        .lines()
+        .find(|line| line.trim_start().starts_with(running.as_str()))
+        .unwrap_or_default();
+    assert!(line.contains("[reserved: "), "{listing}");
+    assert!(line.contains("0 processes (not requested)]"), "{listing}");
+}

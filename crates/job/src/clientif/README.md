@@ -32,6 +32,7 @@ It answers the requests listed below, `report` and `history`: `subscribe`, `inte
 - `channel.rs`: `claim` and the management channel's thread, which answers its requests and, between them, writes what `management::channels` holds for it and the session's state when it changed.
 - `recall.rs`: `recall` on the management channel, the arguments read and the person's lines from `durability::audit::recall` as the answer.
 - `watch.rs`: `watch`, `interest` and `end` of a view on the management channel: the snapshot, the pushes between answers, the service's own Job and Queue views read from `jobs` and `tree` once a second, and the hooks a domain's views come through.
+- `connects.rs`: the log line of a connect that names a client, written for the first connect of a name and user in a run and then at most once an hour with the count of connects since the last such line.
 - `messages.rs`: the sentences of this module in English and German.
 
 ## How to test

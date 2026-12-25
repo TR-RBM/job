@@ -16,6 +16,7 @@ pub mod changes;
 mod channel;
 mod command;
 pub mod confirmed;
+mod connects;
 pub mod figures;
 mod grammar;
 mod grant;
@@ -662,16 +663,7 @@ fn welcome(shared: &Shared, line: &[u8]) -> Result<(String, Slot, u32), String> 
                 }
             })
             .collect();
-        crate::service::log::info(&format!(
-            "job daemon: {}",
-            message(
-                "client interface: {client} connected as user {uid}, process {pid}, version {version}"
-            )
-            .replace("{client}", &shown)
-            .replace("{uid}", &peer.uid.to_string())
-            .replace("{pid}", &peer.pid.to_string())
-            .replace("{version}", &version.to_string())
-        ));
+        connects::connected(&shown, peer.uid, peer.pid, version);
     }
     Ok((greeting(shared, version, peer), slot, peer.uid))
 }

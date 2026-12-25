@@ -3604,3 +3604,73 @@ fn a_job_that_pauses_its_work_says_so_in_its_report_and_stays_running() {
         "{answer}"
     );
 }
+
+#[test]
+#[ignore = "requires a writable delegated cgroup; run through job"]
+fn a_process_left_in_a_cgroup_the_job_made_below_its_own_is_killed_at_the_end() {
+    let service = Service::start("leftover-below");
+    let id = service.ok(&[
+        "submit",
+        "--",
+        &format!(
+            "c=/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup); mkdir \"$c/below\"; {}",
+            background_sleep("623.4331", "echo $! > \"$c/below/cgroup.procs\"; exit 0")
+        ),
+    ]);
+    let result = service.cli(&["wait", &id, "--timeout", "120s"]);
+    assert_eq!(result.status.code(), Some(0));
+    let record = service.status(&id);
+    assert_eq!(record["result"]["leftover_processes"], 1, "{record}");
+    assert!(
+        record["result"]["leftover_names"][0]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("sleep 623.4331 (pid "),
+        "{record}"
+    );
+    pidns_gone("623.4331");
+}
+
+#[test]
+#[ignore = "requires a writable delegated cgroup; run through job"]
+fn job_signal_reaches_a_process_in_a_cgroup_the_job_made_below_its_own() {
+    let service = Service::start("signal-below");
+    let id = service.ok(&[
+        "submit",
+        "--",
+        &format!(
+            "c=/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup); mkdir \"$c/below\"; {}",
+            background_sleep(
+                "623.4332",
+                "s=$!; echo $s > \"$c/below/cgroup.procs\"; trap '' TERM; touch ready; wait $s; exit $?"
+            )
+        ),
+    ]);
+    service.wait_file("ready");
+    service.ok(&["signal", "-s", "TERM", &id]);
+    let result = service.cli(&["wait", &id, "--timeout", "60s"]);
+    assert_eq!(result.status.code(), Some(143), "{result:?}");
+    pidns_gone("623.4332");
+}
+
+#[test]
+#[ignore = "requires a writable delegated cgroup; run through job"]
+fn job_signal_kill_ends_a_process_below_through_cgroup_kill() {
+    let service = Service::start("signal-kill-below");
+    let id = service.ok(&[
+        "submit",
+        "--",
+        &format!(
+            "c=/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup); mkdir \"$c/below\"; {}",
+            background_sleep(
+                "623.4333",
+                "echo $! > \"$c/below/cgroup.procs\"; touch ready; wait"
+            )
+        ),
+    ]);
+    service.wait_file("ready");
+    service.ok(&["signal", "-s", "KILL", &id]);
+    pidns_gone("623.4333");
+    let result = service.cli(&["wait", &id, "--timeout", "60s"]);
+    assert_ne!(result.status.code(), Some(0), "{result:?}");
+}

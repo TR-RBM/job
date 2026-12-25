@@ -1962,6 +1962,8 @@ Default parent of the socket directory job; without it the socket is
 daemon.sock in the state directory.
 .It Ev JOB_SESSION
 Default descriptive session label; without it the label is unnamed.
+.It Ev JOB_ANSWER_WITHIN
+A duration above 0 such as 5s: the longest a command waits for each answer of the service (submission 76 with its key, unsent request or other request 125, a wait for a Job asks again and ends with 75 after 60 seconds); unset, it waits as long as the service takes.
 .It Ev JOB_CLI_COMPAT
 Absent or unix selects literal arguments and quiet wait.
 The explicit value legacy preserves the previous single-argument Bash rule,

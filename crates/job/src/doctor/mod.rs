@@ -86,23 +86,32 @@ struct Context {
     mode: paths::Mode,
     host: Option<HostInfo>,
     host_error: Option<String>,
+    silent: bool,
     socket: Option<PathBuf>,
     config: Result<(crate::config::Config, Option<PathBuf>), String>,
     local: Option<discovery::Found>,
 }
 
+const ANSWER: std::time::Duration = std::time::Duration::from_secs(15);
+
 impl Context {
     fn gather() -> Self {
         let mode = paths::mode(&paths::process);
         let socket = paths::client_socket().ok();
-        let (host, host_error) = match &socket {
-            Some(socket) => match crate::client::call(socket, &Request::Host) {
-                Ok(Response::Host { info }) => (Some(*info), None),
-                Ok(Response::Error { message }) => (None, Some(message)),
-                Ok(_) => (None, Some(plain("unexpected answer"))),
-                Err(error) => (None, Some(error.to_string())),
+        let (host, host_error, silent) = match &socket {
+            Some(socket) => match crate::client::call_within(socket, &Request::Host, ANSWER) {
+                Ok(Response::Host { info }) => (Some(*info), None, false),
+                Ok(Response::Error { message }) => (None, Some(message), true),
+                Ok(_) => (None, Some(plain("unexpected answer")), true),
+                Err(error) => {
+                    let absent = matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                    );
+                    (None, Some(error.to_string()), !absent)
+                }
             },
-            None => (None, None),
+            None => (None, None, false),
         };
         let config = crate::config::Config::load().map_err(|e| e.to_string());
         let local = config
@@ -113,10 +122,15 @@ impl Context {
             mode,
             host,
             host_error,
+            silent,
             socket,
             config,
             local,
         }
+    }
+
+    fn idle(&self) -> bool {
+        self.host.is_none() && !self.silent && self.on_demand()
     }
 
     fn on_demand(&self) -> bool {
@@ -909,7 +923,7 @@ fn socket(context: &Context) -> Check {
     }
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
-        Err(error) if context.on_demand() && context.host.is_none() => {
+        Err(error) if context.idle() => {
             return ok(
                 "socket",
                 message(
@@ -975,7 +989,7 @@ fn socket(context: &Context) -> Check {
 }
 
 fn daemon(context: &Context) -> Check {
-    if context.host.is_none() && context.on_demand() {
+    if context.idle() {
         return ok("daemon", idle_hint());
     }
     let Some(host) = &context.host else {
@@ -988,7 +1002,13 @@ fn daemon(context: &Context) -> Check {
                 ),
                 _ => plain("the socket path cannot be located"),
             },
-            start_hint(),
+            if context.silent {
+                plain(
+                    "the service took the connection and did not answer: it is busy with a long operation, such as cancelling thousands of Jobs, or it hangs; ask again, and read its log",
+                )
+            } else {
+                start_hint()
+            },
         );
     };
     let version = crate::daemon::version();
@@ -1016,7 +1036,7 @@ fn daemon(context: &Context) -> Check {
 
 fn health(context: &Context) -> Check {
     use crate::operations::{health, message as text};
-    if context.host.is_none() && context.on_demand() {
+    if context.idle() {
         return ok("health", idle_hint());
     }
     let Some(host) = &context.host else {

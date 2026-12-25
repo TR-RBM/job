@@ -3,6 +3,7 @@ DESTDIR ?=
 CARGO ?= cargo
 INSTALL ?= install
 JOB_BIN ?= target/release/job
+JOB_COMMIT ?= $(shell git describe --always --dirty --abbrev=12 --exclude='*' 2>/dev/null)
 
 bindir = $(PREFIX)/bin
 mandir = $(PREFIX)/share/man
@@ -34,7 +35,7 @@ FILES = \
 .PHONY: build install uninstall check
 
 build:
-	$(CARGO) build --release
+	$(if $(JOB_COMMIT),JOB_COMMIT=$(JOB_COMMIT) )$(CARGO) build --release
 
 install:
 	$(INSTALL) -d $(DESTDIR)$(bindir) $(DESTDIR)$(mandir)/man1 $(DESTDIR)$(mandir)/man5 \

@@ -302,6 +302,10 @@ const CATALOGUE: &[(&str, &str)] = &[
         "keine Antwort unter {path}: {error}",
     ),
     (
+        "the service took the connection and did not answer: it is busy with a long operation, such as cancelling thousands of Jobs, or it hangs; ask again, and read its log",
+        "der Dienst hat die Verbindung angenommen und nicht geantwortet: er ist mit einer langen Arbeit beschäftigt, etwa dem Abbrechen tausender Jobs, oder er hängt; frage noch einmal und lies sein Protokoll",
+    ),
+    (
         "service {version}, protocol {protocol}; this command {own_version}, protocol {own_protocol}",
         "Dienst {version}, Protokoll {protocol}; dieser Befehl {own_version}, Protokoll {own_protocol}",
     ),

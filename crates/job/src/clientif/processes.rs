@@ -1,5 +1,4 @@
 use std::fs;
-use std::path::Path;
 
 use serde_json::{Value, json};
 
@@ -12,30 +11,6 @@ use super::record::missing;
 
 const OP: &str = "processes";
 pub const LIMIT: usize = 4096;
-const GROUPS: usize = 1024;
-
-fn members(path: &Path) -> Vec<i32> {
-    let mut found = Vec::new();
-    let mut groups = vec![path.to_owned()];
-    let mut seen = 0;
-    while let Some(group) = groups.pop() {
-        seen += 1;
-        found.extend(crate::cgroup::Tree::processes(&group));
-        if seen >= GROUPS {
-            break;
-        }
-        if let Ok(entries) = fs::read_dir(&group) {
-            groups.extend(
-                entries
-                    .flatten()
-                    .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-                    .map(|entry| entry.path()),
-            );
-        }
-    }
-    found
-}
-
 fn described(pid: i32) -> Option<Value> {
     let text = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let stat = crate::procs::parse_stat(&text)?;
@@ -66,7 +41,7 @@ pub fn answer(shared: &Shared, args: &Args) -> Result<String, String> {
     let mut pids: Vec<i32> = if !job.state.active() {
         Vec::new()
     } else if let Some(path) = group {
-        members(path)
+        crate::cgroup::Tree::members(path)
     } else {
         loaded
             .subject

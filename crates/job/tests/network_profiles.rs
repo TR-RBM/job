@@ -3,6 +3,8 @@
     clippy::panic,
     reason = "a test or a benchmark ends at the first result it does not expect"
 )]
+mod leftovers;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -166,6 +168,9 @@ impl Daemon {
 
 impl Drop for Daemon {
     fn drop(&mut self) {
+        // Only while it runs: once waited for, its pid may belong to another process.
+        let running = matches!(self.child.try_wait(), Ok(None)).then(|| self.child.id());
+        leftovers::end(&self.state, running);
         let _ = self.child.kill();
         let _ = self.child.wait();
         let _ = std::fs::remove_dir_all(&self.base);
@@ -874,6 +879,8 @@ fn network_profile_sharing_decides_how_many_holders_serve_its_jobs() {
             "submit",
             "-q",
             "qa",
+            "--pids",
+            "64",
             "--net",
             "profile:pool",
             "--",
@@ -895,6 +902,8 @@ fn network_profile_sharing_decides_how_many_holders_serve_its_jobs() {
             "submit",
             "-q",
             "qb",
+            "--pids",
+            "64",
             "--net",
             "profile:pool",
             "--",
@@ -979,6 +988,8 @@ fn network_profile_sharing_decides_how_many_holders_serve_its_jobs() {
                 "0.1",
                 "--mem",
                 "64M",
+                "--pids",
+                "64",
                 "--net",
                 profile,
                 "--",

@@ -279,7 +279,7 @@ fn launch(
 
 pub fn done(store: &crate::store::Store, id: u64) {
     let request = crate::model::Request::Done { id };
-    let told = |socket: &Path| crate::client::call(socket, &request);
+    let told = |socket: &Path| crate::client::call_unbounded(socket, &request);
     let socket = store.socket();
     let first = told(&socket).or_else(|error| match record::read(&store.root) {
         Some(named) if named.socket != socket => told(&named.socket),

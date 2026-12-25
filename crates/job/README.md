@@ -2,7 +2,7 @@
 
 ## What it does
 
-One program containing the service, the per-Job supervisor and the command-line client. Invoked as `jobd` (or `job daemon`) it is the service; invoked as `job` it is the client; the service starts a supervisor from its own image for every Job. State schema 18, protocol 20.
+One program containing the service, the per-Job supervisor and the command-line client. Invoked as `jobd` (or `job daemon`) it is the service; invoked as `job` it is the client; the service starts a supervisor from its own image for every Job. State schema 19, protocol 20.
 
 The user documentation is in `docs/` at the repository root, starting with `docs/user-guide.md`. `docs/reference/syntax.md` is generated from the command table in `src/commands/` and lists every command and option. This page says where things are in the code.
 
@@ -40,7 +40,7 @@ Exit status of `job run` and `job wait`: the command's own on a normal exit; 128
 | `model.rs` | the protocol and the persisted types |
 | `store.rs` | the state directory: Job records, links, history, the lock, and the next Job ID kept in memory |
 | `schedule.rs`, `estimate.rs` | reservation-based admission and the estimator of the legacy profile |
-| `client.rs`, `query.rs`, `answer.rs` | the socket client, log queries and the text of an answer |
+| `client.rs`, `query.rs`, `answer.rs` | the socket client with the answer limit of `JOB_ANSWER_WITHIN`, log queries and the text of an answer |
 | `filter.rs`, `templates.rs`, `logfile.rs` | the diagnostic summary and the combined head and tail log |
 | `cgroup.rs`, `procs.rs` | the cgroup backend and the process-tree watcher |
 | `resources.rs`, `host.rs` | reservation vectors with their sources, and the host's memory, swap and pressure figures |

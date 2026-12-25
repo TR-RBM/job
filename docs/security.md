@@ -17,7 +17,7 @@ The socket is the access boundary, and there is one level of access.
 
 By default the runtime directory has mode 0700 and the socket 0600, and the service also checks the user of each connecting process and refuses any other user. With `[socket] group` in the configuration the socket is shared with one Unix group: the service user and the members of that group are admitted.
 
-Everyone admitted has the same, complete control over every Job, Queue, Group and terminal of that service: submit, edit, cancel, signal, remove, reconfigure. There are no roles, no owners and no per-object permissions. The session and creator labels on a Job describe it; they authorize nothing.
+Everyone admitted has the same, complete control over every Job, Queue, Group and terminal of that service: submit, edit, cancel, signal, remove, reconfigure. There are no roles, no owners and no per-object permissions. The session and creator labels on a Job describe it; they authorize nothing. A machine whose `jobd` runs under `job-broker` is different; see [below](#a-machine-whose-jobd-runs-under-job-broker).
 
 Because every Job runs as the service user, submitting a Job is the ability to run any program as that user. Admitting someone to the socket therefore gives them that account. Treat membership of the socket group like a login to the service account.
 
@@ -107,6 +107,19 @@ A system service runs under a dedicated account and shares its socket with one U
 A socket group is a way for a team that trusts each other to share one service. It is not multi-user isolation. Running Jobs as the user who submitted them, roles and per-object permissions are not part of this release.
 
 A system service was not run as root and not under systemd during development; see the [known limits](release-notes.md#known-limits).
+
+## A machine whose jobd runs under job-broker
+
+On a machine whose process 1 is `job-init`, `job-broker` runs as root and starts `jobd` as the unprivileged user `jobd`, without capabilities and with `no_new_privs`. This changes the model above:
+
+- The socket has mode 0666 and every local user is admitted. The service checks each request against the caller's user ID from the socket.
+- A user who is neither root nor a member of `wheel` may submit Jobs and see and steer their own, as `job list` shows them; every other request is refused. Their Jobs run as that user, not as the service account.
+- Root and the members of `wheel` administer every Job, Queue and Group. With `[management]` requiring the management channel, a member of `wheel` administers only from it.
+- A Job's supervisor starts as root through `job-broker` and leaves root before the command runs; the broker checks every act `jobd` asks for itself.
+- `job run --elevated` runs a program as root, or as an account named with `--as`, when a rule in `/etc/job/rules.toml` allows it and the proof the rule names is given. The Job runs the absolute program the rule was matched against, with only `DISPLAY` and `TERM` kept from the caller's environment.
+- Passwords are checked by `job-auth`, a process of its own per attempt, without network and under seccomp and Landlock.
+
+This was run on test machines only; see the [known limits](release-notes.md#known-limits).
 
 ## Reporting a vulnerability
 

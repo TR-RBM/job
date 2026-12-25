@@ -448,6 +448,7 @@ pub fn render(shared: &Shared) -> String {
     usage(&mut text, jobs.as_deref());
     objects(&mut text, &nodes);
     observed::written(&mut text);
+    super::process::written(&mut text);
     text.text()
 }
 

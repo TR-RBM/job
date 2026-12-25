@@ -133,6 +133,34 @@ const CATALOGUE: &[(&str, &str)] = &[
         "asked again, it refused: {error}",
         "noch einmal gefragt, lehnte er ab: {error}",
     ),
+    (
+        "{variable} must be a duration above 0, such as 5s: {reason}",
+        "{variable} muss eine Dauer über 0 sein, etwa 5s: {reason}",
+    ),
+    (
+        "the service did not answer within {limit}",
+        "der Dienst hat nicht binnen {limit} geantwortet",
+    ),
+    (
+        "the service did not take the request within {limit} ({variable}); it was not sent whole, so nothing was changed",
+        "der Dienst hat die Anfrage nicht binnen {limit} angenommen ({variable}); sie wurde nicht ganz gesendet, also wurde nichts geändert",
+    ),
+    (
+        "the service did not answer: {error}; it may be busy or hung, `job doctor` checks it",
+        "der Dienst hat nicht geantwortet: {error}; er ist vielleicht beschäftigt oder hängt, `job doctor` prüft das",
+    ),
+    (
+        "the service did not answer within {limit} ({variable})",
+        "der Dienst hat nicht binnen {limit} geantwortet ({variable})",
+    ),
+    (
+        "the service did not answer within {limit} ({variable}); the request only reads, so nothing was changed",
+        "der Dienst hat nicht binnen {limit} geantwortet ({variable}); die Anfrage liest nur, also wurde nichts geändert",
+    ),
+    (
+        "the service did not answer within {limit} ({variable}); the request may have been carried out; look at the state before asking again",
+        "der Dienst hat nicht binnen {limit} geantwortet ({variable}); die Anfrage ist vielleicht ausgeführt worden; sieh dir den Zustand an, bevor du noch einmal fragst",
+    ),
     ("usage: job service stop", "Aufruf: job service stop"),
     (
         "no service runs on {state}; there is nothing to stop",

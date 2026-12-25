@@ -75,7 +75,7 @@ A remote Job is recorded twice: by the destination's service, and again by the l
 
 Current protocol 20 retains the framed remote output introduced in protocol 17 with source tags, capture timestamps and an explicit completion marker. SSH stderr is recorded as diagnostics, never as workload stderr. Missing completion or malformed/partial frames marks output incomplete. Both peers require the matching protocol; live pipe submission checks the service's output capability before accepting work. Older merged recordings remain available without invented separation.
 
-Current state schema 18 retains the output metadata introduced in schema 15.
+Current state schema 19 retains the output metadata introduced in schema 15.
 
 ## Reading as a member of a socket group
 

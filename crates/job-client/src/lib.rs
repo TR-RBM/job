@@ -1,6 +1,7 @@
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -39,12 +40,25 @@ pub fn socket() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(SYSTEM_SOCKET))
 }
 
+fn by(limit: Option<Duration>) -> Option<Instant> {
+    limit.and_then(|limit| Instant::now().checked_add(limit))
+}
+
+fn waited(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    )
+}
+
 pub struct Client {
     reader: BufReader<UnixStream>,
     writer: UnixStream,
     next: u64,
     greeting: Value,
     language: Option<String>,
+    limit: Option<Duration>,
+    broken: bool,
 }
 
 pub struct Ended {
@@ -80,7 +94,18 @@ fn sealed(bytes: &[u8]) -> io::Result<std::fs::File> {
 
 impl Client {
     pub fn connect(path: &Path, client: &str) -> Result<Client> {
-        let writer = UnixStream::connect(path)?;
+        Client::greeted(path, client, None)
+    }
+
+    pub fn connect_within(path: &Path, client: &str, limit: Duration) -> Result<Client> {
+        Client::greeted(path, client, Some(limit))
+    }
+
+    fn greeted(path: &Path, client: &str, limit: Option<Duration>) -> Result<Client> {
+        let limit = limit.filter(|limit| !limit.is_zero());
+        let writer = job_sys::socket::connect_by(path, by(limit))?;
+        let deadline = by(limit);
+        writer.set_write_timeout(limit)?;
         let reader = BufReader::new(writer.try_clone()?);
         let mut connected = Client {
             reader,
@@ -88,9 +113,11 @@ impl Client {
             next: 1,
             greeting: Value::Null,
             language: None,
+            limit,
+            broken: false,
         };
         connected.send(&json!({"hello": {"versions": {"min": 1, "max": 1}, "client": client}}))?;
-        let greeting = connected.line()?;
+        let greeting = connected.line_by(deadline)?;
         if greeting.get("hello").is_none() {
             return Err(Error::Refused(
                 greeting["error"]["message"]
@@ -101,6 +128,12 @@ impl Client {
         }
         connected.greeting = greeting["hello"].clone();
         Ok(connected)
+    }
+
+    pub fn within(mut self, limit: Option<Duration>) -> Result<Client> {
+        self.limit = limit.filter(|limit| !limit.is_zero());
+        self.writer.set_write_timeout(self.limit)?;
+        Ok(self)
     }
 
     pub fn in_language(mut self, language: Option<&str>) -> Client {
@@ -119,10 +152,29 @@ impl Client {
     }
 
     fn send(&mut self, value: &Value) -> Result<()> {
+        self.usable()?;
         let mut line = value.to_string();
         line.push('\n');
-        self.writer.write_all(line.as_bytes())?;
+        match self.writer.write_all(line.as_bytes()) {
+            Ok(()) => Ok(()),
+            Err(error) if self.limit.is_some() && waited(&error) => Err(self.timed_out()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn usable(&self) -> Result<()> {
+        if self.broken {
+            return Err(Error::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "an earlier call on this connection ran out of time",
+            )));
+        }
         Ok(())
+    }
+
+    fn timed_out(&mut self) -> Error {
+        self.broken = true;
+        Error::Io(io::Error::from(io::ErrorKind::TimedOut))
     }
 
     fn send_descriptor(&mut self, file: Option<&std::fs::File>) -> Result<()> {
@@ -137,8 +189,29 @@ impl Client {
     }
 
     fn line(&mut self) -> Result<Value> {
+        self.line_by(None)
+    }
+
+    fn line_by(&mut self, deadline: Option<Instant>) -> Result<Value> {
+        self.usable()?;
+        if let Some(deadline) = deadline {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(self.timed_out());
+            }
+            self.reader.get_ref().set_read_timeout(Some(left))?;
+        } else {
+            self.reader.get_ref().set_read_timeout(None)?;
+        }
         let mut text = String::new();
-        if self.reader.read_line(&mut text)? == 0 {
+        let read = match self.reader.read_line(&mut text) {
+            Ok(read) => read,
+            Err(error) if deadline.is_some() && waited(&error) => {
+                return Err(self.timed_out());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if read == 0 {
             return Err(Error::Io(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "the service closed the connection",
@@ -159,8 +232,9 @@ impl Client {
     }
 
     fn answer_to(&mut self, id: u64) -> Result<Value> {
+        let deadline = by(self.limit);
         loop {
-            let line = self.line()?;
+            let line = self.line_by(deadline)?;
             if line["re"] != id {
                 continue;
             }
@@ -320,8 +394,16 @@ pub struct Subscription {
 
 impl Subscription {
     pub fn pushed(&mut self) -> Result<Value> {
+        let heartbeat = self.client.greeting["limits"]["heartbeat_ms"]
+            .as_u64()
+            .map(Duration::from_millis);
         loop {
-            let line = self.client.line()?;
+            let deadline = by(self
+                .client
+                .limit
+                .zip(heartbeat)
+                .map(|(limit, heartbeat)| limit.saturating_add(heartbeat)));
+            let line = self.client.line_by(deadline)?;
             if line.get("push").is_some() {
                 return Ok(line);
             }

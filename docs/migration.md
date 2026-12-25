@@ -6,12 +6,12 @@ The conversion is tested on constructed stores of every earlier schema. A conver
 
 ## Versions
 
-This release writes state schema 18 and speaks protocol 20.
+This release writes state schema 19 and speaks protocol 20.
 
 - The `job` command and the service must come from the same release. The service speaks protocol 20 only. A command of another protocol is refused with both ranges and exit status 125, and the service checks that before it reads the request. A command older than this negotiation cannot read the refusal and reports an unreadable answer.
 - Between two hosts, `--on` is refused when the remote protocols differ, and the message names both.
-- The offline commands `job state validate`, `backup`, `migrate` and `restore` read schemas 1 through 18 and unversioned stores of the earlier tool. The service itself starts only on schema 18.
-- An earlier program cannot use a schema 18 directory. To go back, restore the backup that the conversion made; see [Back up and restore](#back-up-and-restore).
+- The offline commands `job state validate`, `backup`, `migrate` and `restore` read schemas 1 through 19 and unversioned stores of the earlier tool. The service itself starts only on schema 19.
+- An earlier program cannot use a schema 19 directory. To go back, restore the backup that the conversion made; see [Back up and restore](#back-up-and-restore).
 
 ## What changes for an existing installation
 

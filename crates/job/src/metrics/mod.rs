@@ -2,6 +2,7 @@ mod gather;
 mod http;
 mod messages;
 mod observed;
+mod process;
 mod text;
 
 pub use messages::message;

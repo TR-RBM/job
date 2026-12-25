@@ -423,7 +423,7 @@ as = "web"
 proof = "password"
 ```
 
-which lets bob run `job --system run --elevated --as web -- …` after typing his password. A rule with `as` grants only that account; a rule without it grants only root.
+which lets bob run `job --system run --elevated --as web -- …` after typing his password. A rule with `as` grants only that account; a rule without it grants only root. A rule may also name `command`, the absolute path of the one program it allows. An elevated Job runs that path, found in `/usr/local/bin`, `/usr/bin`, `/usr/local/sbin`, `/usr/sbin`, `/bin` or `/sbin` when you type a bare name, with a clean environment: `DISPLAY`, `TERM`, `XAUTHORITY`, `WAYLAND_DISPLAY` and the locale variables (`LANG`, `LANGUAGE`, `LC_*`) are kept, and `HOME`, `SHELL`, `LOGNAME`, `USER`, `USERNAME` and `PATH` are those of the account it runs as. A rule for a program that starts other programs, such as `/usr/bin/env` or a shell, allows every program. An elevated Job runs on the host's own files, so `--image`, `--fs`, `--on`, `--send` and `--fetch` are refused with it, and unless you are in `wheel` you start it again with `--elevated` instead of `job retry`, since each run needs your proof.
 
 ### Images
 

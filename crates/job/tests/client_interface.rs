@@ -715,6 +715,14 @@ fn client_interface_names_are_what_exists_of_a_kind_from_a_prefix() {
 
 #[test]
 fn client_interface_names_list_services_images_integrations_keys_and_users() {
+    if Command::new("mkfs.erofs")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        eprintln!("skipped: mkfs.erofs is not installed");
+        return;
+    }
     let daemon = Daemon::start("names-kinds");
     let root = daemon.base.join("image-root");
     std::fs::create_dir_all(root.join("etc")).unwrap();

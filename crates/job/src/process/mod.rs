@@ -1,3 +1,4 @@
+pub mod deliver;
 mod messages;
 pub use messages::message;
 
@@ -129,6 +130,123 @@ mod tests {
             handle.signal(libc::SIGTERM).unwrap_err().raw_os_error(),
             Some(libc::ESRCH)
         );
+    }
+
+    /// Children that are killed and reaped when the test ends, also when it fails.
+    struct Sleepers(Vec<std::process::Child>);
+
+    impl Sleepers {
+        fn start(count: usize) -> Self {
+            Sleepers(
+                (0..count)
+                    .map(|_| Command::new("sleep").arg("10").spawn().unwrap())
+                    .collect(),
+            )
+        }
+
+        fn stat(&self, index: usize) -> crate::procs::Stat {
+            crate::procs::stat_of(self.0[index].id() as i32).unwrap()
+        }
+    }
+
+    impl Drop for Sleepers {
+        fn drop(&mut self) {
+            for child in &mut self.0 {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    fn own_cgroup() -> std::path::PathBuf {
+        let text = std::fs::read_to_string("/proc/self/cgroup").unwrap();
+        let own = text
+            .lines()
+            .find_map(|line| line.strip_prefix("0::"))
+            .unwrap();
+        std::path::Path::new("/sys/fs/cgroup").join(own.trim().trim_start_matches('/'))
+    }
+
+    #[test]
+    fn a_refused_process_does_not_keep_the_signal_from_the_others() {
+        let init_uid = std::fs::read_to_string("/proc/1/status")
+            .ok()
+            .and_then(|status| {
+                status
+                    .lines()
+                    .find_map(|line| line.strip_prefix("Uid:"))
+                    .and_then(|uids| uids.split_whitespace().next())
+                    .and_then(|uid| uid.parse::<u32>().ok())
+            });
+        if job_sys::ids::euid() == 0 || init_uid != Some(0) {
+            return;
+        }
+        let sleepers = Sleepers::start(1);
+        let init = crate::procs::stat_of(1).unwrap();
+        let delivery = deliver::to_processes(&[init, sleepers.stat(0)], None, libc::SIGCONT);
+        assert_eq!(delivery.refused, vec![1]);
+        assert_eq!(delivery.delivered, 1);
+        assert!(delivery.failed.is_empty());
+        let refused = deliver::to_processes(&[init], None, libc::SIGCONT);
+        assert_eq!(refused.settled(true).unwrap(), 0);
+        let probe = deliver::to_processes(&[init], None, 0);
+        assert_eq!(probe.delivered, 1);
+        assert!(probe.refused.is_empty());
+        let refused = deliver::to_processes(&[init], None, libc::SIGCONT);
+        assert_eq!(
+            refused.settled(false).unwrap_err().raw_os_error(),
+            Some(libc::EPERM)
+        );
+    }
+
+    #[test]
+    fn a_refusal_is_logged_only_where_the_cgroup_ends_it_and_not_for_kill_or_probe() {
+        let refused = |signal, by_cgroup| deliver::Delivery {
+            refused: vec![1],
+            signal,
+            by_cgroup,
+            ..deliver::Delivery::default()
+        };
+        assert!(refused(libc::SIGTERM, true).refusal().is_some());
+        assert!(refused(libc::SIGTERM, false).refusal().is_none());
+        assert!(refused(libc::SIGKILL, true).refusal().is_none());
+        assert!(refused(0, true).refusal().is_none());
+    }
+
+    #[test]
+    fn a_process_forked_during_the_walk_is_signalled_by_the_next_walk() {
+        let sleepers = Sleepers::start(2);
+        let (first, forked) = (sleepers.stat(0), sleepers.stat(1));
+        let mut walks = 0;
+        let delivery = deliver::until_settled(
+            || {
+                walks += 1;
+                if walks == 1 {
+                    vec![first]
+                } else {
+                    vec![first, forked]
+                }
+            },
+            None,
+            0,
+        );
+        assert_eq!(delivery.delivered, 2);
+        assert_eq!(walks, 3);
+    }
+
+    #[test]
+    fn a_process_outside_the_named_cgroup_is_not_signalled() {
+        let sleepers = Sleepers::start(1);
+        let own = own_cgroup();
+        let pid = sleepers.0[0].id() as i32;
+        assert!(deliver::within(pid, &own));
+        assert!(deliver::within(pid, own.parent().unwrap()));
+        assert!(!deliver::within(pid, &own.join("below")));
+        let inside = deliver::to_processes(&[sleepers.stat(0)], Some(&own), 0);
+        assert_eq!(inside.delivered, 1);
+        let outside = deliver::to_processes(&[sleepers.stat(0)], Some(&own.join("below")), 0);
+        assert_eq!(outside.delivered, 0);
+        assert!(outside.refused.is_empty() && outside.failed.is_empty());
     }
 
     #[test]

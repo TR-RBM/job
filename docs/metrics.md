@@ -108,6 +108,23 @@ The type of each family is given in its `# TYPE` line. "Since the service starte
 
 These are the figures of the health section of `job host`.
 
+### The service process
+
+| Name | Type | Meaning |
+| --- | --- | --- |
+| `process_open_fds` | gauge | file descriptors the service process holds open |
+| `process_max_fds` | gauge | its soft limit of open files; a descriptor past it fails with `EMFILE` and the service cannot accept a client or write its state log; absent when unlimited |
+| `process_cpu_seconds_total` | counter | CPU time of the service process in user and system mode |
+| `process_start_time_seconds` | gauge | Unix time at which the kernel started the process |
+| `process_resident_memory_bytes`, `process_virtual_memory_bytes` | gauge | its resident and virtual memory |
+| `process_threads` | gauge | its threads |
+
+The names are the ones Prometheus client libraries use for their own process. They are read from `/proc/self` when the text is written, outside the service's lock; a figure that cannot be read is left out. Open files against the limit:
+
+```
+process_open_fds / process_max_fds
+```
+
 ### Jobs
 
 | Name | Type | Labels | Meaning |
@@ -185,6 +202,5 @@ The histograms and `job_ended_total` keep a Queue path after the Queue is remove
 ## What is not there
 
 - No figures per Job. Use `job show`, `job list --format json` or the [client interface](client-interface.md) for those.
-- No figures of the service process itself (its CPU time, memory, open files).
 - No OpenMetrics format; the answer is always the text format 0.0.4, which Prometheus accepts whatever it asks for.
 - No TLS and no authentication on the listener.

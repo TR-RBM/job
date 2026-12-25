@@ -106,6 +106,18 @@ fn helper(user: &CStr, session: libc::pid_t, peer: Option<&CStr>) -> Option<Vec<
         std::ptr::null(),
     ];
     let environment = [c"PATH=/usr/bin".as_ptr(), std::ptr::null()];
+    run(HELPER, &arguments, &environment, HELPER_WAIT)
+}
+
+const HELPER_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn run(
+    program: &CStr,
+    arguments: &[*const c_char],
+    environment: &[*const c_char],
+    wait: std::time::Duration,
+) -> Option<Vec<u8>> {
+    let deadline = std::time::Instant::now() + wait;
     let mut pipe = [0 as libc::c_int; 2];
     // SAFETY: pipe points at an array of two integers that pipe2 fills.
     if unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
@@ -124,42 +136,78 @@ fn helper(user: &CStr, session: libc::pid_t, peer: Option<&CStr>) -> Option<Vec<
     if child == 0 {
         // SAFETY: writing is the open write end of the pipe, and dup2 only takes two numbers.
         unsafe { libc::dup2(writing, 1) };
-        // SAFETY: HELPER, every argument and every environment entry are NUL-terminated strings that live in this frame, and both arrays end with a null pointer.
-        unsafe { libc::execve(HELPER.as_ptr(), arguments.as_ptr(), environment.as_ptr()) };
+        // SAFETY: program, every argument and every environment entry are NUL-terminated strings the caller keeps alive, and both arrays end with a null pointer.
+        unsafe { libc::execve(program.as_ptr(), arguments.as_ptr(), environment.as_ptr()) };
         job_sys::process::exit_now(127);
     }
     // SAFETY: writing is the write end pipe2 opened above; the child holds its own copy, and the parent closes its end once.
     unsafe { libc::close(writing) };
+    let output = collect(reading, deadline);
+    // SAFETY: reading is the read end pipe2 opened above, owned here and closed once.
+    unsafe { libc::close(reading) };
+    let status = reap(child, deadline)?;
+    (libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0)
+        .then_some(output)
+        .flatten()
+}
+
+fn left(deadline: std::time::Instant) -> Option<libc::c_int> {
+    let rest = deadline.checked_duration_since(std::time::Instant::now())?;
+    libc::c_int::try_from(rest.as_millis())
+        .ok()
+        .filter(|ms| *ms > 0)
+}
+
+fn collect(reading: libc::c_int, deadline: std::time::Instant) -> Option<Vec<u8>> {
     let mut output = Vec::new();
     let mut buffer = [0u8; 4096];
     loop {
+        let mut watched = [libc::pollfd {
+            fd: reading,
+            events: libc::POLLIN,
+            revents: 0,
+        }];
+        match job_sys::process::poll(&mut watched, left(deadline)?) {
+            Ok(0) => return None,
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
         // SAFETY: the pointer and length describe buffer, which read may fill.
         let got = unsafe { libc::read(reading, buffer.as_mut_ptr().cast(), buffer.len()) };
         if got > 0 {
             let got = usize::try_from(got).unwrap_or(0);
-            if output.len() + got > FILTER_LIMIT * 16 + 64 {
-                break;
+            if output.len().saturating_add(got) > FILTER_LIMIT * 16 + 64 {
+                return None;
             }
             output.extend_from_slice(buffer.get(..got).unwrap_or(&[]));
-        } else if got == 0
-            || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
-        {
-            break;
-        }
-    }
-    // SAFETY: reading is the read end pipe2 opened above, owned here and closed once.
-    unsafe { libc::close(reading) };
-    let mut status = 0;
-    loop {
-        // SAFETY: status is a writable integer, and child is the process forked above.
-        if unsafe { libc::waitpid(child, &mut status, 0) } == child {
-            break;
-        }
-        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+        } else if got == 0 {
+            return Some(output);
+        } else if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
             return None;
         }
     }
-    (libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0).then_some(output)
+}
+
+fn reap(child: libc::pid_t, deadline: std::time::Instant) -> Option<libc::c_int> {
+    loop {
+        match job_sys::process::wait(child, libc::WNOHANG) {
+            Ok((found, status)) if found == child => return Some(status),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+        if left(deadline).is_none() {
+            let _ = job_sys::process::kill(child, libc::SIGKILL);
+            while let Err(error) = job_sys::process::wait(child, 0) {
+                if error.kind() != std::io::ErrorKind::Interrupted {
+                    break;
+                }
+            }
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 }
 
 /// # Safety
@@ -171,6 +219,14 @@ pub unsafe extern "C" fn pam_sm_open_session(
     _argc: c_int,
     _argv: *const *const c_char,
 ) -> c_int {
+    guarded(|| open_session(pamh))
+}
+
+pub fn guarded(body: impl FnOnce() -> c_int + std::panic::UnwindSafe) -> c_int {
+    std::panic::catch_unwind(body).unwrap_or(PAM_SESSION_ERR)
+}
+
+fn open_session(pamh: *const c_void) -> c_int {
     let Some(name) = user(pamh) else {
         return PAM_SESSION_ERR;
     };
@@ -206,6 +262,33 @@ pub unsafe extern "C" fn pam_sm_close_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_panic_inside_the_module_is_a_session_error() {
+        assert_eq!(guarded(|| PAM_SUCCESS), PAM_SUCCESS);
+        assert_eq!(guarded(|| unreachable!("a panic")), PAM_SESSION_ERR);
+    }
+
+    #[test]
+    fn a_helper_that_does_not_end_is_killed_at_the_bound() {
+        let environment = [std::ptr::null()];
+        let sleeping = [c"sleep".as_ptr(), c"30".as_ptr(), std::ptr::null()];
+        let started = std::time::Instant::now();
+        let wait = std::time::Duration::from_millis(200);
+        assert!(run(c"/bin/sleep", &sleeping, &environment, wait).is_none());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        let echo = [c"echo".as_ptr(), c"seccomp".as_ptr(), std::ptr::null()];
+        assert_eq!(
+            run(
+                c"/bin/echo",
+                &echo,
+                &environment,
+                std::time::Duration::from_secs(5)
+            )
+            .as_deref(),
+            Some(&b"seccomp\n"[..])
+        );
+    }
 
     #[test]
     fn the_helper_s_filter_line_reads_back_as_instructions() {

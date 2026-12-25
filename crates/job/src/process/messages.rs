@@ -14,6 +14,10 @@ const CATALOGUE: &[(&str, &str)] = &[
         "unerwartete Signalantwort: {response}",
     ),
     (
+        "{count} processes refused the signal (first: {pid}); the Job's cgroup ends them at the termination deadline",
+        "{count} Prozesse haben das Signal abgelehnt (zuerst: {pid}); die cgroup des Jobs beendet sie zur Abbruchfrist",
+    ),
+    (
         "signal delivery failed: {error}; some processes may already have received it",
         "Signalzustellung fehlgeschlagen: {error}; einige Prozesse haben das Signal möglicherweise bereits erhalten",
     ),

@@ -743,3 +743,72 @@ fn metrics_without_a_service_say_it_is_down() {
     assert!(help.status.success());
     assert!(String::from_utf8_lossy(&help.stdout).contains("Prometheus text format"));
 }
+
+fn soft_open_files(pid: u32) -> f64 {
+    let limits = std::fs::read_to_string(format!("/proc/{pid}/limits")).unwrap();
+    let line = limits
+        .lines()
+        .find(|line| line.starts_with("Max open files"))
+        .unwrap();
+    line.split_whitespace().nth(3).unwrap().parse().unwrap()
+}
+
+#[test]
+fn metrics_report_the_service_process_and_its_open_files_against_its_limit() {
+    let daemon = Daemon::start("process", None);
+    let exposition = daemon.metrics();
+    for family in [
+        "process_open_fds",
+        "process_max_fds",
+        "process_cpu_seconds_total",
+        "process_start_time_seconds",
+        "process_resident_memory_bytes",
+        "process_virtual_memory_bytes",
+        "process_threads",
+    ] {
+        assert_eq!(
+            exposition.types.get(family).map(String::as_str),
+            Some(if family.ends_with("_total") {
+                "counter"
+            } else {
+                "gauge"
+            }),
+            "{family}"
+        );
+    }
+    let open = exposition.get("process_open_fds");
+    let limit = exposition.get("process_max_fds");
+    assert_eq!(limit, soft_open_files(daemon.pid()));
+    assert!(open >= 3.0 && open <= limit, "{open} of {limit}");
+    let counted = std::fs::read_dir(format!("/proc/{}/fd", daemon.pid()))
+        .unwrap()
+        .count() as f64;
+    // Read a moment apart, and a connection or a journal may open or close between them.
+    assert!(
+        (open - counted).abs() <= 16.0,
+        "the service reports {open} open files, /proc counts {counted}"
+    );
+    assert!(exposition.get("process_threads") >= 2.0);
+    assert!(exposition.get("process_resident_memory_bytes") > 0.0);
+    assert!(
+        exposition.get("process_virtual_memory_bytes")
+            >= exposition.get("process_resident_memory_bytes")
+    );
+    let process_start = exposition.get("process_start_time_seconds");
+    let service_start = exposition.get("job_service_start_time_seconds");
+    assert!(
+        process_start <= service_start + 1.0 && service_start - process_start < 120.0,
+        "process {process_start}, service {service_start}"
+    );
+    let cpu = exposition.get("process_cpu_seconds_total");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    let cores = std::thread::available_parallelism().map_or(1, usize::from) as f64;
+    // A second of slack: the start time is given in whole clock ticks after boot.
+    assert!(
+        cpu >= 0.0 && cpu <= (now - process_start + 1.0) * cores,
+        "{cpu} CPU seconds since {process_start} on {cores} cores"
+    );
+}

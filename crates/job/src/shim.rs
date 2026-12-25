@@ -280,7 +280,7 @@ struct Leftovers {
 fn handle_leftovers(cgroup: Option<&Path>, init: Option<i32>) -> Leftovers {
     let own = std::process::id() as i32;
     let processes = match cgroup {
-        Some(path) => Tree::processes(path)
+        Some(path) => Tree::members(path)
             .into_iter()
             .filter_map(procs::stat_of)
             .collect(),
@@ -318,7 +318,7 @@ fn handle_leftovers(cgroup: Option<&Path>, init: Option<i32>) -> Leftovers {
         }
     }
     if let Some(path) = cgroup
-        && !leftovers.killed.is_empty()
+        && (!leftovers.killed.is_empty() || (init.is_none() && Tree::is_populated(path)))
     {
         let _ = Tree::kill(path);
     }

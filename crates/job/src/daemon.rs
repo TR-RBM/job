@@ -1534,6 +1534,13 @@ impl Daemon {
         if let Err(message) = self.resolve_settings(&mut spec) {
             return Response::Error { message };
         }
+        if self.elevating
+            && let Some(message) = crate::elevate::place_refusal(&spec.declared)
+        {
+            return Response::Error {
+                message: message.to_owned(),
+            };
+        }
         if spec.declared.on.is_some()
             && self.objects.ancestors(queue_id).iter().any(|id| {
                 crate::pressure::control::local(&self.objects, *id)
@@ -5098,41 +5105,11 @@ fn signal_job(
     supervisor: Option<&crate::process::Handle>,
     signal: i32,
 ) -> io::Result<usize> {
-    let targets = match cgroup {
-        Some(path) => Tree::processes(path)
-            .into_iter()
-            .filter_map(procs::stat_of)
-            .collect(),
-        None => {
-            let Some(supervisor) = supervisor.filter(|handle| handle.alive().unwrap_or(false))
-            else {
-                return Err(io::Error::from_raw_os_error(libc::ESRCH));
-            };
-            let targets = procs::descendants(supervisor.pid, &procs::all());
-            if !supervisor.alive().unwrap_or(false) {
-                return Err(io::Error::from_raw_os_error(libc::ESRCH));
-            }
-            targets
-        }
-    };
-    let mut delivered = 0;
-    for stat in targets {
-        let result =
-            crate::process::Handle::open(stat.pid, Some(stat.start_ticks)).and_then(|handle| {
-                if let Some(path) = cgroup
-                    && !Tree::processes(path).contains(&stat.pid)
-                {
-                    return Err(io::Error::from_raw_os_error(libc::ESRCH));
-                }
-                handle.signal(signal)
-            });
-        match result {
-            Ok(()) => delivered += 1,
-            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {}
-            Err(error) => return Err(error),
-        }
+    let delivery = crate::process::deliver::to_job(cgroup, supervisor, signal)?;
+    if let Some(line) = delivery.refusal() {
+        crate::service::log::warning(&format!("job daemon: {line}"));
     }
-    Ok(delivered)
+    delivery.settled(cgroup.is_some())
 }
 
 fn spawn_shim(
@@ -5180,7 +5157,7 @@ fn spawn_shim(
         job_sys::process::restore_open_files()?;
         job_sys::fs::inherit(handed)?;
         if let Some(file) = &shims_procs {
-            let _ = job_sys::fs::write(file, b"0");
+            job_sys::fs::write(file, b"0")?;
         }
         Ok(())
     };
@@ -6453,6 +6430,13 @@ fn respond(shared: &Shared, request: Request) -> Response {
             queue,
             allow_lost,
         } => {
+            if let Some(message) = daemon
+                .load(id)
+                .as_ref()
+                .and_then(crate::elevate::asked_retry_refusal)
+            {
+                return Response::Error { message };
+            }
             let response = daemon.retry(id, expected_attempt, held, env, queue, allow_lost);
             shared.changed.notify_all();
             response

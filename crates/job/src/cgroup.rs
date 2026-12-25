@@ -8,6 +8,7 @@ use crate::resources::{MILLI, Vector};
 pub const WEIGHT_PER_CORE: u64 = 100;
 pub const WANTED_CONTROLLERS: [&str; 4] = ["cpu", "memory", "pids", "io"];
 const MAX_WEIGHT: u64 = 10_000;
+const MEMBER_GROUPS: usize = 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tree {
@@ -71,7 +72,7 @@ impl Limits {
             ),
             swap_max: "0".to_string(),
             pids_max: need.pids.to_string(),
-            cpu_weight: (need.cores_milli * WEIGHT_PER_CORE / MILLI)
+            cpu_weight: (need.cores_milli.saturating_mul(WEIGHT_PER_CORE) / MILLI)
                 .clamp(1, MAX_WEIGHT)
                 .to_string(),
         }
@@ -517,6 +518,32 @@ impl Tree {
             .collect()
     }
 
+    pub fn members(path: &Path) -> Vec<i32> {
+        let mut found = Vec::new();
+        let mut groups = vec![path.to_owned()];
+        let mut seen = 0;
+        while let Some(group) = groups.pop() {
+            seen += 1;
+            found.extend(Tree::processes(&group));
+            if seen >= MEMBER_GROUPS {
+                break;
+            }
+            if let Ok(entries) = fs::read_dir(&group) {
+                let room = MEMBER_GROUPS.saturating_sub(seen + groups.len());
+                groups.extend(
+                    entries
+                        .flatten()
+                        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                        .map(|entry| entry.path())
+                        .take(room),
+                );
+            }
+        }
+        found.sort_unstable();
+        found.dedup();
+        found
+    }
+
     pub fn remove(path: &Path) -> io::Result<()> {
         fs::remove_dir(path)
     }
@@ -569,6 +596,24 @@ pub fn write_control(path: &Path, file: &str, value: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn members_name_a_process_once_and_visit_at_most_the_bound() {
+        let root = std::env::temp_dir().join(format!("job-members-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("a")).unwrap();
+        fs::write(root.join("cgroup.procs"), "7\n").unwrap();
+        fs::write(root.join("a/cgroup.procs"), "7\n8\n").unwrap();
+        assert_eq!(Tree::members(&root), vec![7, 8]);
+        for index in 0..MEMBER_GROUPS + 8 {
+            let group = root.join(format!("g{index}"));
+            fs::create_dir(&group).unwrap();
+            fs::write(group.join("cgroup.procs"), format!("{}\n", 100 + index)).unwrap();
+        }
+        let members = Tree::members(&root);
+        fs::remove_dir_all(&root).unwrap();
+        assert!(members.len() <= MEMBER_GROUPS + 1, "{}", members.len());
+    }
 
     #[test]
     fn ordinary_tracking_has_no_managed_resource_controls() {
@@ -673,6 +718,15 @@ mod tests {
         assert_eq!(limits.swap_max, "0");
         assert_eq!(limits.pids_max, "20");
         assert_eq!(limits.cpu_weight, "150");
+        let largest = Limits::for_reservation(
+            Vector {
+                cores_milli: u64::MAX,
+                memory: 0,
+                pids: 0,
+            },
+            None,
+        );
+        assert_eq!(largest.cpu_weight, MAX_WEIGHT.to_string());
     }
 
     #[test]

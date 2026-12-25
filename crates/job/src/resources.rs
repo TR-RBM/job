@@ -118,7 +118,11 @@ impl Reservation {
                 format_bytes(self.vector.memory),
                 self.memory_source.describe()
             ),
-            format!("{} processes", self.vector.pids),
+            if self.vector.pids == 0 {
+                format!("0 processes ({})", Source::Unset.describe())
+            } else {
+                format!("{} processes", self.vector.pids)
+            },
         ];
         if self.disk_source == Source::Declared {
             parts.push(format!("{} disk (declared)", format_bytes(self.disk)));
@@ -126,7 +130,7 @@ impl Reservation {
         for device in &self.devices {
             parts.push(format!("{device} alone"));
         }
-        parts.join(", ")
+        format!("reserved: {}", parts.join(", "))
     }
 }
 

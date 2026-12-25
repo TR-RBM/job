@@ -1094,7 +1094,11 @@ fn main_result() -> Result<ExitCode, String> {
         let args: Vec<String> = std::env::args().skip(1).collect();
         return Ok(service::run(&args));
     }
-    carry_out(&commands::arguments())
+    let args = commands::arguments();
+    if !matches!(args.first().map(String::as_str), Some("daemon" | "shim")) {
+        client::answer_within()?;
+    }
+    carry_out(&args)
 }
 
 fn carry_out(args: &[String]) -> Result<ExitCode, String> {
@@ -2879,8 +2883,14 @@ fn config_command(rest: &[String]) -> Result<ExitCode, String> {
         }
         ["reload"]
             if matches!(ondemand::reach(), ondemand::Reach::OnDemand(_))
-                && client::call(&socket(), &Request::Ping).is_err() =>
+                && let Err(error) = client::call(&socket(), &Request::Ping) =>
         {
+            if error.kind() == std::io::ErrorKind::TimedOut {
+                return Err(ondemand::message(
+                    "the service did not answer: {error}; it may be busy or hung, `job doctor` checks it",
+                    &[("error", error.to_string())],
+                ));
+            }
             return Err(ondemand::message(
                 "the service is not running; it reads the configuration when it starts",
                 &[],

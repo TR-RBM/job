@@ -46,6 +46,10 @@ const CATALOGUE: &[(&str, &str)] = &[
         "client interface: {client} connected as user {uid}, process {pid}, version {version}",
         "Client-Schnittstelle: {client} verbunden als Benutzer {uid}, Prozess {pid}, Version {version}",
     ),
+    (
+        "client interface: {client} connected as user {uid}, process {pid}, version {version}; {more} connections of it since the last such line",
+        "Client-Schnittstelle: {client} verbunden als Benutzer {uid}, Prozess {pid}, Version {version}; {more} Verbindungen davon seit der letzten solchen Zeile",
+    ),
     ("language is `en` or `de`", "language ist `en` oder `de`"),
     (
         "command needs words: an array with at least one string",

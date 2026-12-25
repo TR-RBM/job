@@ -725,17 +725,46 @@ fn scrub(value: &mut Value) {
     }
 }
 
-fn bounded(mut params: Value) -> Value {
+/// The scrubbed parameters within the limit, and whether anything was left out.
+fn bounded(mut params: Value) -> (Value, bool) {
     scrub(&mut params);
     let text = params.to_string();
     if text.len() <= PARAMS_LIMIT {
-        return params;
+        return (params, false);
+    }
+    if let Some(fitted) = fewer_names(&params) {
+        return (fitted, true);
     }
     let mut end = PARAMS_LIMIT - 256;
     while !text.is_char_boundary(end) {
         end -= 1;
     }
-    json!({"truncated": true, "bytes": text.len(), "prefix": &text[..end]})
+    (
+        json!({"truncated": true, "bytes": text.len(), "prefix": &text[..end]}),
+        true,
+    )
+}
+
+/// Keeps the parameters whole when the names of a large environment alone pass the limit:
+/// names are kept in their order while they fit, and `more` counts the rest.
+fn fewer_names(params: &Value) -> Option<Value> {
+    let names = params.get("env")?.get("names")?.as_array()?;
+    let mut fitted = params.clone();
+    let env = fitted.as_object_mut()?.get_mut("env")?;
+    *env = json!({"names": [], "more": names.len()});
+    let mut room = PARAMS_LIMIT.checked_sub(fitted.to_string().len())?;
+    let mut kept = Vec::new();
+    for name in names {
+        let cost = name.to_string().len() + 1;
+        if cost > room {
+            break;
+        }
+        room -= cost;
+        kept.push(name.clone());
+    }
+    let more = names.len() - kept.len();
+    *fitted.as_object_mut()?.get_mut("env")? = json!({"names": kept, "more": more});
+    (fitted.to_string().len() <= PARAMS_LIMIT).then_some(fitted)
 }
 
 fn inner(request: &Request) -> Value {
@@ -843,13 +872,15 @@ pub fn describe(request: &Request) -> Option<Pending> {
     };
     let target = target.map(|target| clip(&crate::netsecret::redact(&target), TARGET_LIMIT));
     let session = session.map(|session| clip(&crate::netsecret::redact(&session), SESSION_LIMIT));
+    let (params, cut) = bounded(inner(request));
     Some(Pending {
         action,
-        truncated: target.as_ref().is_some_and(|(_, cut)| *cut)
+        truncated: cut
+            || target.as_ref().is_some_and(|(_, cut)| *cut)
             || session.as_ref().is_some_and(|(_, cut)| *cut),
         target: target.map(|(target, _)| target),
         session: session.map(|(session, _)| session),
-        params: bounded(inner(request)),
+        params,
         mutating: !matches!(request, Request::Attach { .. }),
     })
 }

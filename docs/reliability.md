@@ -119,6 +119,10 @@ The service forgets an automatic key 10 minutes after it recorded it; the client
 
 This does not cover `job run --elevated`, whose request carries no key, and an `ssh` connection of `--on` that breaks after the other host has answered. Other users of a system service cannot see that it crashed, so their commands do not wait for it.
 
+## A service that does not answer
+
+A service that accepts a connection and never answers keeps a client waiting as long as it takes, unless `JOB_ANSWER_WITHIN` names a duration such as `5s`. Then a client waits at most that long for each answer, counted from the moment it is connected, and for a `job wait` that long beyond the time it waits for. Past it a submission whose bytes were sent ends with 76 and its key, as a lost answer does; a request that could not be sent whole ends with 125 and nothing changed; a request that only reads ends with 125 and says that nothing changed; any other request ends with 125 and says it may have been carried out; none of them is asked again. Commands that wait for a Job (`job wait`, `job run` while its Job runs, output that follows a Job) ask again as after a lost connection and end with 75 when the service stayed unavailable for 60 seconds. A value that is not a duration above 0 is refused by every command before anything is sent. The connect itself is not bounded for commands. `job doctor` connects and waits at most 15 s for the service's report. A desktop does not set the variable for its whole session; its programs set a limit per call through the Rust client.
+
 ## What job does not promise
 
 No exactly-once effects. A command can send mail, write a file or call a service before a failure is seen, and a retry does it again. Make the command safe to repeat, or check before retrying.
@@ -179,7 +183,7 @@ What is kept out of the journal:
 - The values of the environment; only the names are kept.
 - User and password in any address of the form `scheme://user:password@host`, wherever it occurs inside a string, in `params`, `session`, `target` and an error text.
 
-Every string a client supplies is bounded: `session` at 128 bytes, `target` at 256, `params` at 4 KiB, and the whole line at 8 KiB.
+Every string a client supplies is bounded: `session` at 128 bytes, `target` at 256, `params` at 4 KiB, and the whole line at 8 KiB. When `params` would pass 4 KiB because the submitting environment has many variables, the names are kept in their order while they fit and `params.env.more` counts the names left out; if that is not enough, `params` holds only `truncated`, `bytes` and the first part of the text as `prefix`. Either way the record has `truncated`.
 
 Actions: `submit`, `create`, `edit`, `release`, `retry`, `move`, `cancel`, `remove`, `signal`, `suspend`, `continue`, `reprioritize`, `update`, `update-abandon`, `config-reload`, `object-create`, `object-set`, `object-unset`, `object-rename`, `object-move`, `object-pause`, `object-resume`, `object-close`, `object-open`, `object-remove`, `queue-add`, `queue-set`, `queue-remove`, `queue-clear`, and `audit-rotation`. Previews (`--dry-run`) are not recorded.
 

@@ -101,7 +101,7 @@ The waiting time of a Job runs from the moment it became runnable (submitted, re
 
 `job host --json` also carries `activity`: `sync_calls`, the `fsync` and `fdatasync` calls the service itself made since it started (its supervisors are separate processes and not counted); `job_record_writes`, the Job records it put in place; `starts_pending`, true while admitted Jobs wait for their turn to be started; and `last_change`, the `action` of the last request that changed something with the `sync_calls` and `job_record_writes` that request itself made before it was answered. A submission shows 6 and 1 there.
 
-`job doctor` reads it in the check `health`: ok with a one-line summary, fail when a journal cannot be written or less than 64 MiB are left, warn when the service does not answer.
+`job doctor` reads it in the check `health`: ok with a one-line summary, fail when a journal cannot be written or less than 64 MiB are left, warn when the service does not answer within 15 s.
 
 ## Limits around the service
 
@@ -138,6 +138,33 @@ A boundary that cannot be established is not accepted quietly. In monitoring mod
 - `--mem` and `--pids` are refused with a capability error when the Job would become runnable: at `run` and `submit`, at `release` of a held Job, and at a retry that is not held. A held Job can still be created and inspected.
 
 Requests (`--cpu-request`, `--memory-request`, `--cores`), `--time` and `--write-budget` (earlier `--disk`) are not cgroup boundaries and are accepted. With the legacy profile `--mem` and `--pids` keep their earlier meaning: the service watches the Job and stops it when it passes them.
+
+## When the service does not answer
+
+A checklist a person follows by hand for a service that runs but leaves clients waiting. Steps 2 and 3 only read. Step 1 submits one Job that runs `true`; when the service starts nothing, that Job may stay queued and run later. Step 4 stops the service.
+
+1. Ask with a time limit, so that the check cannot hang with the service:
+
+   ```sh
+   timeout 5 job queue
+   timeout 5 job run -- true
+   ```
+
+   If `job queue` answers and `job run` does not, the service reads but starts nothing; go on with step 2. If neither answers, go on with step 3.
+
+2. Read the start of the service's log. The line `records of ended Jobs are read in the background now` says that it reads the newest records of ended Jobs after its start; a request waits for that at most half a second, and `job host` says while it goes on. The number of directories under `jobs/` in the state directory, `ls ~/.local/state/job/jobs | wc -l` for a user service, is the number of records it keeps. How many it keeps is set by [how long ended Jobs are kept](#how-long-ended-jobs-are-kept).
+
+3. Look at the process from outside. With the service's process ID from your service manager (`sv status`, `systemctl status`):
+
+   ```sh
+   ls /proc/PID/fd | wc -l
+   grep 'Max open files' /proc/PID/limits
+   top -b -n 1 -H -p PID | head -20
+   ```
+
+   Descriptors near the soft limit mean the next client or the next write of the state log fails with `Too many open files`; the service then ends with `the state log cannot be written, the service ends` and its service manager starts it again. `job metrics` reports the same as `process_open_fds` and `process_max_fds` while the service answers. A thread at 100 % in `top` names what the service is busy with.
+
+4. Stop the service only through its service manager, and only once. `SIGTERM` lets it answer what it has read and write the index of unfinished Jobs, so the next start reads only those. A second signal ends it at once; the next start then takes the unfinished Jobs from the state log, or reads every record when the log cannot name them. Either way it reads the newest records of ended Jobs in the background afterwards and only counts the others ([a clean stop and the next start](#a-clean-stop-and-the-next-start)).
 
 ## Output and terminals for a socket group
 

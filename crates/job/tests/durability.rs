@@ -4,6 +4,7 @@
     reason = "a test or a benchmark ends at the first result it does not expect"
 )]
 use std::io::{BufRead, BufReader, Read, Write};
+mod leftovers;
 mod records;
 
 use std::os::unix::fs::PermissionsExt;
@@ -195,6 +196,9 @@ impl Daemon {
 
 impl Drop for Daemon {
     fn drop(&mut self) {
+        // Only while it runs: once waited for, its pid may belong to another process.
+        let running = matches!(self.child.try_wait(), Ok(None)).then(|| self.child.id());
+        leftovers::end(&self.state, running);
         let _ = self.child.kill();
         let _ = self.child.wait();
         for job in std::fs::read_dir(self.state.join("jobs"))
@@ -1454,8 +1458,7 @@ fn uid() -> u64 {
 #[test]
 fn durable_audit_records_submit_signal_suspend_cancel_and_retry_with_the_peer() {
     let daemon = Daemon::start("audit-jobs");
-    let submitted = daemon
-        .command(&["submit", "--", "sleep", "600"])
+    let submitted = alone(daemon.command(&["submit", "--", "sleep", "600"]))
         .env("DURABLE_SECRET_TOKEN", "hunter2-value")
         .output()
         .unwrap();
@@ -1511,6 +1514,84 @@ fn durable_audit_records_submit_signal_suspend_cancel_and_retry_with_the_peer() 
     assert!(text.starts_with("seq\tat_ms\taction\ttarget"));
     assert_eq!(text.lines().count(), 2);
     assert!(!daemon.job(&["audit", "--bogus"]).status.success());
+}
+
+/// The command with only the variables the test set and PATH, so that what the runner's environment holds cannot change the result.
+fn alone(mut command: Command) -> Command {
+    let set: Vec<_> = command
+        .get_envs()
+        .filter_map(|(name, value)| Some((name.to_owned(), value?.to_owned())))
+        .collect();
+    command
+        .env_clear()
+        .envs(set)
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default());
+    command
+}
+
+#[test]
+fn durable_audit_keeps_a_request_whole_when_the_environment_is_large() {
+    let daemon = Daemon::start("audit-large-environment");
+    let mut command = alone(daemon.command(&[
+        "create",
+        "--net",
+        "socks5://someone:secretpw@127.0.0.1:9",
+        "--",
+        "sleep",
+        "600",
+    ]));
+    for index in 0..400 {
+        command.env(format!("LARGE_ENVIRONMENT_VARIABLE_{index:04}"), "x");
+    }
+    // The child's environment is built in the order of the names, and the client sends it in that order.
+    let mut sent: Vec<String> = command
+        .get_envs()
+        .map(|(name, _)| name.to_string_lossy().into_owned())
+        .collect();
+    sent.sort();
+    command.output().unwrap();
+    let entries = audit(&daemon, &[]);
+    let params = &entries[0]["params"];
+    assert!(params.get("truncated").is_none(), "{params}");
+    assert_eq!(entries[0]["truncated"], true, "{}", entries[0]);
+    assert_eq!(params["spec"]["argv"]["program"], "sleep", "{params}");
+    let names: Vec<&str> = params["env"]["names"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|name| name.as_str().unwrap())
+        .collect();
+    let more = params["env"]["more"].as_u64().unwrap();
+    assert!(more > 0 && !names.is_empty(), "{params}");
+    assert_eq!(names, sent[..names.len()], "{params}");
+    assert_eq!(names.len() as u64 + more, sent.len() as u64, "{params}");
+    assert!(params.to_string().len() <= 4096, "{params}");
+    let raw = std::fs::read_to_string(daemon.state.join("audit/current.jsonl")).unwrap();
+    assert!(!raw.contains("secretpw"), "{raw}");
+    assert!(raw.contains("socks5://***@127.0.0.1:9"), "{raw}");
+}
+
+#[test]
+fn durable_cleanup_spares_a_process_that_only_names_the_state_directory() {
+    use std::os::unix::process::CommandExt;
+    let daemon = Daemon::start("cleanup-spares");
+    let mut bystander = Command::new("sh")
+        .args(["-c", "sleep 600; :", "sh"])
+        .arg(&daemon.state)
+        .env_remove("JOB_STATE_DIR")
+        .process_group(0)
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    let group = bystander.id() as i32;
+    drop(daemon);
+    let survived = bystander.try_wait().unwrap().is_none();
+    let _ = job_sys::process::kill(-group, libc::SIGKILL);
+    let _ = bystander.wait();
+    assert!(
+        survived,
+        "the cleanup killed a process the test service did not start"
+    );
 }
 
 #[test]

@@ -105,6 +105,7 @@ On this class of machine: a virtual machine with a virtual disk, btrfs, where on
 | What | Target |
 |---|---|
 | One submission, service otherwise idle | p95 under 0.25 s, every one under 1 s |
+| One submission at any number of stored Jobs, also while the service reads the records of ended Jobs | p99 under 1 s; not yet measured beyond 10 000 records |
 | Submissions accepted | at least 8 per second in total, however many clients submit |
 | `true` Jobs started and completed from a waiting Queue | at least 4 per second, with or without `--max-running 4` |
 | One `true` Job on an idle service, submit and wait | p95 under 0.8 s |
@@ -135,7 +136,7 @@ The time the service's lock is held while gathering was not measured on its own;
 ## What was not measured
 
 - The cgroup backend for anything but the idle round trip, another file system, a physical disk, a machine under memory pressure.
-- More than 10 000 records, more than one Queue of waiting Jobs, running Jobs in the thousands.
+- More than 10 000 records, more than one Queue of waiting Jobs, running Jobs in the thousands. The target for a submission at any number of stored Jobs is therefore not yet shown.
 - Jobs with large environments: clients here pass five variables. A record with a full desktop environment is several times larger.
 - Output on stderr, PTY recordings, many Jobs writing at once, and reading logs while they are written.
 - Variation between runs: each group ran once before and once after the durability change. A run of the dispatch group at a load average of 10 gave 6.4 and 6.1 completions per second and reads of at most 0.58 s.

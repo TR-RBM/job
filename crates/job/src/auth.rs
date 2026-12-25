@@ -296,18 +296,33 @@ fn elevate(
     peer: Option<crate::durability::peer::Peer>,
     actor: u32,
     name: &str,
-    mut spec: crate::model::Spec,
+    spec: crate::model::Spec,
     env: crate::model::Env,
     out: &mut UnixStream,
     socket: &UnixStream,
 ) -> io::Result<Response> {
-    let program = crate::elevate::program(&spec.argv);
+    let target = spec.declared.as_user.clone();
+    let account = target.clone().unwrap_or_else(|| "root".to_owned());
+    let resolved = crate::elevate::program(&spec.argv).and_then(|program| {
+        crate::users::account(&account)
+            .map(|found| (program, found))
+            .ok_or_else(|| format!("there is no user {account}"))
+    });
+    let prepared = resolved.and_then(|(program, found)| {
+        crate::elevate::prepared(spec, &env, &program, &account, &found)
+            .map(|(spec, env)| (program, spec, env))
+    });
+    let (program, spec, env) = match prepared {
+        Ok(prepared) => prepared,
+        Err(message) => {
+            crate::durability::audit::authentication(peer, name, "refused", &message);
+            return Ok(Response::Error { message });
+        }
+    };
     let rules = match crate::elevate::rules() {
         Ok(rules) => rules,
         Err(message) => return Ok(Response::Error { message }),
     };
-    let target = spec.declared.as_user.clone();
-    let account = target.clone().unwrap_or_else(|| "root".to_owned());
     let Some(proof) = crate::elevate::proof_for(&rules, actor, name, &program, target.as_deref())
     else {
         let message = format!(
@@ -329,10 +344,11 @@ fn elevate(
         }
         (_, key) => key,
     };
-    spec.declared.identity = None;
-    spec.declared.console = None;
     let request = serde_json::to_vec(&(&spec, &env)).map_err(io::Error::other)?;
-    let nonce = crate::elevate::nonce();
+    let nonce = match crate::elevate::nonce() {
+        Ok(nonce) => nonce,
+        Err(message) => return Ok(Response::Error { message }),
+    };
     let digest = crate::elevate::challenge(&request, &nonce);
     let proven = match &key {
         Some(key) => {

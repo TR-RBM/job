@@ -217,6 +217,77 @@ pub fn peer_groups(socket: BorrowedFd<'_>) -> io::Result<Vec<u32>> {
     }
 }
 
+fn address(path: &std::path::Path) -> io::Result<(libc::sockaddr_un, libc::socklen_t)> {
+    use std::os::unix::ffi::OsStrExt;
+    // SAFETY: sockaddr_un is a C struct of integers and a byte array, for which all zero bytes are a valid value.
+    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.len() >= address.sun_path.len() || bytes.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the socket path is too long or holds a NUL byte",
+        ));
+    }
+    for (place, byte) in address.sun_path.iter_mut().zip(bytes) {
+        *place = *byte as libc::c_char;
+    }
+    let length = std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1;
+    let length = libc::socklen_t::try_from(length).map_err(io::Error::other)?;
+    Ok((address, length))
+}
+
+pub fn connect_by(
+    path: &std::path::Path,
+    deadline: Option<std::time::Instant>,
+) -> io::Result<std::os::unix::net::UnixStream> {
+    let Some(deadline) = deadline else {
+        return std::os::unix::net::UnixStream::connect(path);
+    };
+    let (address, length) = address(path)?;
+    // SAFETY: socket takes plain integer arguments and returns a new descriptor or -1.
+    let raw = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+            0,
+        )
+    };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: socket returned raw as a new descriptor of this process that nothing else owns.
+    let owned = unsafe { OwnedFd::from_raw_fd(raw) };
+    loop {
+        // SAFETY: address is a valid sockaddr_un of length bytes that lives across the call.
+        let result = unsafe {
+            libc::connect(
+                owned.as_raw_fd(),
+                std::ptr::from_ref(&address).cast(),
+                length,
+            )
+        };
+        if result == 0 {
+            break;
+        }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(libc::EAGAIN) => {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    return Err(io::Error::from(io::ErrorKind::TimedOut));
+                }
+                std::thread::sleep(left.min(std::time::Duration::from_millis(10)));
+            }
+            _ => return Err(error),
+        }
+    }
+    let stream = std::os::unix::net::UnixStream::from(owned);
+    stream.set_nonblocking(false)?;
+    Ok(stream)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

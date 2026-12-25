@@ -66,6 +66,15 @@ pub fn parse_rules(text: &str) -> Result<Vec<Rule>, String> {
         if rule.user.is_none() && rule.group.is_none() {
             return Err("every rule names a user or a group".to_owned());
         }
+        if let Some(command) = rule
+            .command
+            .as_deref()
+            .filter(|c| !Path::new(c).is_absolute())
+        {
+            return Err(format!(
+                "command = \"{command}\" is not an absolute path; a rule names the program by its path"
+            ));
+        }
     }
     Ok(rules.allow)
 }
@@ -126,25 +135,44 @@ pub fn load(store: &Store, user: &str) -> Option<Key> {
     serde_json::from_slice(&bytes).ok()
 }
 
+static SAVING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub fn save(store: &Store, user: &str, key: &Key) -> Result<(), String> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     let directory = keys(store);
-    std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
-    let _ = std::fs::set_permissions(
-        &directory,
-        std::os::unix::fs::PermissionsExt::from_mode(0o700),
-    );
     let path = key_path(store, user);
     let next = path.with_extension("json.next");
     let bytes = serde_json::to_vec_pretty(key).map_err(|error| error.to_string())?;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&next)
-        .and_then(|mut file| file.write_all(&bytes))
-        .and_then(|()| std::fs::rename(&next, &path))
-        .map_err(|error| format!("{}: {error}", path.display()))
+    let _one = SAVING
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let written = (|| -> std::io::Result<()> {
+        match std::fs::DirBuilder::new().mode(0o700).create(&directory) {
+            Ok(()) => std::fs::File::open(&store.root)?.sync_all()?,
+            Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => return Err(error),
+            Err(_) => {}
+        }
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&directory)?;
+        held.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+        match std::fs::remove_file(&next) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .mode(0o600)
+            .open(&next)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        std::fs::rename(&next, &path)?;
+        held.sync_all()
+    })();
+    written.map_err(|error| format!("{}: {error}", path.display()))
 }
 
 pub fn remove(store: &Store, user: &str) -> Result<bool, String> {
@@ -201,15 +229,11 @@ pub fn enrolled(line: &str, now_ms: u64) -> Result<Key, String> {
     })
 }
 
-pub fn nonce() -> [u8; 32] {
+pub fn nonce() -> Result<[u8; 32], String> {
     let mut bytes = [0u8; 32];
-    if job_sys::memory::random(&mut bytes).is_err() {
-        let mut hasher = Sha256::new();
-        hasher.update(std::process::id().to_le_bytes());
-        hasher.update(crate::shim::now_ms().to_le_bytes());
-        bytes.copy_from_slice(&hasher.finalize());
-    }
-    bytes
+    job_sys::memory::random(&mut bytes)
+        .map_err(|error| format!("the system gave no random bytes for the challenge: {error}"))?;
+    Ok(bytes)
 }
 
 pub fn challenge(request: &[u8], nonce: &[u8]) -> [u8; 32] {
@@ -232,20 +256,150 @@ pub fn signed(key: &Key, digest: &[u8; 32], signature: &str) -> bool {
     parsed.is_ok_and(|signature| verifying.verify_prehash(digest, &signature).is_ok())
 }
 
-pub fn program(argv: &[String]) -> String {
-    argv.first()
-        .map(|word| {
-            let path = Path::new(word);
-            if path.is_absolute() {
-                return word.clone();
-            }
-            ["/usr/local/bin", "/usr/bin"]
-                .iter()
-                .map(|directory| Path::new(directory).join(word))
-                .find(|candidate| candidate.is_file())
-                .map_or_else(|| word.clone(), |found| found.display().to_string())
+const SEARCHED: [&str; 6] = [
+    "/usr/local/bin",
+    "/usr/bin",
+    "/usr/local/sbin",
+    "/usr/sbin",
+    "/bin",
+    "/sbin",
+];
+const KEPT: [&str; 4] = ["DISPLAY", "TERM", "XAUTHORITY", "WAYLAND_DISPLAY"];
+const LOCALE: [&str; 2] = ["LANG", "LANGUAGE"];
+
+pub fn program(argv: &[String]) -> Result<String, String> {
+    let word = argv
+        .first()
+        .ok_or_else(|| "the command is empty".to_owned())?;
+    if Path::new(word).is_absolute() {
+        return Ok(word.clone());
+    }
+    if word.contains('/') {
+        return Err(format!(
+            "{word} is a relative path; an elevated command is named by its absolute path or by a name found in {}",
+            SEARCHED.join(", ")
+        ));
+    }
+    SEARCHED
+        .iter()
+        .map(|directory| Path::new(directory).join(word))
+        .find(|candidate| candidate.is_file())
+        .map(|found| found.display().to_string())
+        .ok_or_else(|| {
+            format!(
+                "{word} is in none of {}; name an elevated command by its absolute path",
+                SEARCHED.join(", ")
+            )
         })
-        .unwrap_or_default()
+}
+
+pub fn environment(
+    given: &crate::model::Env,
+    name: &str,
+    account: &crate::users::Account,
+) -> crate::model::Env {
+    let runtime = given
+        .vars
+        .iter()
+        .find(|(key, _)| key == "XDG_RUNTIME_DIR")
+        .map(|(_, value)| Path::new(value))
+        .filter(|path| path.is_absolute());
+    let mut vars: Vec<(String, String)> = given
+        .vars
+        .iter()
+        .filter_map(|(key, value)| kept(key, value, runtime).map(|value| (key.clone(), value)))
+        .collect();
+    vars.extend(
+        [
+            ("HOME", account.home.display().to_string()),
+            ("LOGNAME", name.to_owned()),
+            ("PATH", SEARCHED.join(":")),
+            ("SHELL", account.shell.clone()),
+            ("USER", name.to_owned()),
+            ("USERNAME", name.to_owned()),
+        ]
+        .map(|(key, value)| (key.to_owned(), value)),
+    );
+    crate::model::Env { vars }
+}
+
+fn kept(key: &str, value: &str, runtime: Option<&Path>) -> Option<String> {
+    let locale = LOCALE.contains(&key) || key.starts_with("LC_");
+    if locale {
+        return (!value.contains('/') && !value.starts_with('.')).then(|| value.to_owned());
+    }
+    if !KEPT.contains(&key) {
+        return None;
+    }
+    match key {
+        "XAUTHORITY" => Path::new(value).is_absolute().then(|| value.to_owned()),
+        "WAYLAND_DISPLAY" if !Path::new(value).is_absolute() => {
+            if value.contains('/') {
+                return None;
+            }
+            runtime.map(|directory| directory.join(value).display().to_string())
+        }
+        _ => Some(value.to_owned()),
+    }
+}
+
+pub fn place_refusal(declared: &crate::model::Declared) -> Option<&'static str> {
+    if declared.image.is_some() || !declared.views.is_empty() {
+        return Some(
+            "an elevated Job runs on the host's own files; --image and --fs could put another file at the path the rule names",
+        );
+    }
+    if declared.run_as.is_some() {
+        return Some("an elevated Job is not combined with --as dynamic or a subordinate range");
+    }
+    if declared.on.is_some() {
+        return Some("an elevated Job runs on this host; a rule here grants nothing on another");
+    }
+    if !declared.send.is_empty() || !declared.fetch.is_empty() {
+        return Some("an elevated Job does not copy files with --send or --fetch");
+    }
+    None
+}
+
+pub fn prepared(
+    mut spec: crate::model::Spec,
+    given: &crate::model::Env,
+    program: &str,
+    name: &str,
+    account: &crate::users::Account,
+) -> Result<(crate::model::Spec, crate::model::Env), String> {
+    if let Some(message) = place_refusal(&spec.declared) {
+        return Err(message.to_owned());
+    }
+    spec.declared.identity = None;
+    spec.declared.console = None;
+    if let Some(first) = spec.argv.first_mut() {
+        program.clone_into(first);
+    }
+    Ok((spec, environment(given, name, account)))
+}
+
+pub fn retry_refusal(
+    role: crate::users::Role,
+    id: u64,
+    spec: &crate::model::Spec,
+) -> Option<String> {
+    let crate::users::Role::User(_) = role else {
+        return None;
+    };
+    spec.declared.as_user.as_deref().map(|account| {
+        format!(
+            "Job {id} ran as {account} through --elevated; each run as {account} needs its own proof, so start it again with job run --elevated"
+        )
+    })
+}
+
+pub fn asked_retry_refusal(job: &crate::model::Job) -> Option<String> {
+    retry_refusal(
+        crate::users::role(crate::service::access::actor_uid()),
+        job.id,
+        job.requested_spec.as_ref().unwrap_or(&job.spec),
+    )
 }
 
 #[cfg(test)]
@@ -295,6 +449,9 @@ mod tests {
         assert!(parse_rules("[[allow]]\nproof = \"key\"\n").is_err());
         assert!(parse_rules("[[allow]]\nuser = \"a\"\nproof = \"touch\"\n").is_err());
         assert!(parse_rules("[[allow]]\nuser = \"a\"\nproof = \"key\"\nwindow = 5\n").is_err());
+        assert!(
+            parse_rules("[[allow]]\nuser = \"a\"\ncommand = \"id\"\nproof = \"key\"\n").is_err()
+        );
     }
 
     #[test]
@@ -312,6 +469,179 @@ mod tests {
             Some(Proof::Key)
         );
         assert_eq!(proof_for(&rules, 4243, "bob", "/usr/bin/id", None), None);
+    }
+
+    #[test]
+    fn a_saved_key_follows_no_link_and_leaves_a_private_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("job-elevate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = Store { root: root.clone() };
+        std::fs::create_dir_all(root.join("keys")).unwrap();
+        std::fs::set_permissions(root.join("keys"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let outside = root.join("outside");
+        std::fs::write(&outside, b"kept").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("keys/bob.json.next")).unwrap();
+        let (_, key) = pair();
+        let saved = save(&store, "bob", &key);
+        let mode = std::fs::metadata(root.join("keys"))
+            .unwrap()
+            .permissions()
+            .mode();
+        let kept = std::fs::read(&outside).unwrap();
+        let loaded = load(&store, "bob");
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(saved, Ok(()));
+        assert_eq!(kept, b"kept");
+        assert_eq!(mode & 0o777, 0o700);
+        assert_eq!(loaded, Some(key));
+    }
+
+    #[test]
+    fn an_elevated_command_is_the_program_the_rule_named_with_a_reset_environment() {
+        let argv = |word: &str| vec![word.to_owned()];
+        assert_eq!(program(&argv("/opt/x")).as_deref(), Ok("/opt/x"));
+        let sh = SEARCHED
+            .iter()
+            .map(|directory| format!("{directory}/sh"))
+            .find(|path| Path::new(path).is_file());
+        assert_eq!(program(&argv("sh")).ok(), sh);
+        assert!(program(&argv("./sh")).is_err());
+        assert!(program(&argv("no-such-program-anywhere")).is_err());
+        assert!(program(&[]).is_err());
+        let given = crate::model::Env {
+            vars: [
+                ("PATH", "/tmp/x"),
+                ("LD_PRELOAD", "/tmp/x.so"),
+                ("TERM", "xterm"),
+                ("HOME", "/home/bob"),
+                ("LANG", "de_DE.UTF-8"),
+                ("LC_TIME", "../../tmp/x"),
+                ("XAUTHORITY", "/home/bob/.Xauthority"),
+                ("XDG_RUNTIME_DIR", "/run/user/1000"),
+                ("WAYLAND_DISPLAY", "wayland-1"),
+            ]
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
+            .to_vec(),
+        };
+        let account = crate::users::Account {
+            uid: 0,
+            home: "/root".into(),
+            shell: "/bin/sh".to_owned(),
+        };
+        let reset = environment(&given, "root", &account).vars;
+        let value = |key: &str| {
+            reset
+                .iter()
+                .filter(|(found, _)| found == key)
+                .map(|(_, value)| value.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            value("PATH"),
+            ["/usr/local/bin:/usr/bin:/usr/local/sbin:/usr/sbin:/bin:/sbin"]
+        );
+        assert_eq!(value("HOME"), ["/root"]);
+        assert_eq!(value("TERM"), ["xterm"]);
+        assert_eq!(value("LANG"), ["de_DE.UTF-8"]);
+        assert_eq!(value("XAUTHORITY"), ["/home/bob/.Xauthority"]);
+        assert_eq!(value("WAYLAND_DISPLAY"), ["/run/user/1000/wayland-1"]);
+        assert!(value("LD_PRELOAD").is_empty());
+        assert!(value("LC_TIME").is_empty());
+        assert!(value("XDG_RUNTIME_DIR").is_empty());
+    }
+
+    #[test]
+    fn an_elevated_spec_runs_the_matched_program_on_the_host_and_a_retry_needs_a_new_proof() {
+        let account = crate::users::Account {
+            uid: 0,
+            home: "/root".into(),
+            shell: "/bin/sh".to_owned(),
+        };
+        let given = crate::model::Env {
+            vars: vec![("PATH".to_owned(), "/tmp/x".to_owned())],
+        };
+        let spec = crate::model::Spec {
+            argv: vec!["id".to_owned(), "-u".to_owned()],
+            cwd: "/".into(),
+            session: String::new(),
+            declared: crate::model::Declared {
+                as_user: Some("web".to_owned()),
+                console: Some("/dev/tty1".into()),
+                ..Default::default()
+            },
+            queue: None,
+        };
+        let (ran, env) = prepared(spec.clone(), &given, "/usr/bin/id", "web", &account).unwrap();
+        assert_eq!(ran.argv, ["/usr/bin/id", "-u"]);
+        assert_eq!(ran.declared.console, None);
+        assert_eq!(ran.declared.as_user.as_deref(), Some("web"));
+        assert!(
+            env.vars
+                .iter()
+                .all(|(key, value)| key != "PATH" || value != "/tmp/x")
+        );
+        let swapped: [fn(&mut crate::model::Declared); 6] = [
+            |d| d.image = Some("sha256:00".to_owned()),
+            |d| {
+                d.views.push(crate::images::run::View {
+                    host: "/home/bob/x".into(),
+                    inside: "/usr/bin".into(),
+                    writable: false,
+                })
+            },
+            |d| d.run_as = Some(crate::isolation::subordinate::parse("dynamic").unwrap()),
+            |d| {
+                d.on = Some(crate::model::Remote {
+                    target: "elsewhere".to_owned(),
+                    key: None,
+                    options: Vec::new(),
+                })
+            },
+            |d| d.send.push("/home/bob/x".into()),
+            |d| d.fetch.push("/etc/shadow".into()),
+        ];
+        for change in swapped {
+            let mut other = spec.clone();
+            change(&mut other.declared);
+            assert!(prepared(other, &given, "/usr/bin/id", "web", &account).is_err());
+        }
+        let user = crate::users::Role::User(4242);
+        assert!(retry_refusal(user, 9, &ran).is_some_and(|m| m.contains("--elevated")));
+        assert!(retry_refusal(crate::users::Role::Admin, 9, &ran).is_none());
+        assert!(retry_refusal(crate::users::Role::System, 9, &ran).is_none());
+        let mut own = ran;
+        own.declared.as_user = None;
+        assert!(retry_refusal(user, 9, &own).is_none());
+    }
+
+    #[test]
+    fn keys_saved_at_once_for_one_user_all_land() {
+        let root = std::env::temp_dir().join(format!("job-elevate-many-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = Store { root: root.clone() };
+        std::fs::create_dir_all(&root).unwrap();
+        let (_, key) = pair();
+        let results: Vec<Result<(), String>> = std::thread::scope(|scope| {
+            let saving: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        (0..50)
+                            .map(|_| save(&store, "bob", &key))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            saving
+                .into_iter()
+                .flat_map(|thread| thread.join().unwrap())
+                .collect()
+        });
+        let loaded = load(&store, "bob");
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(results.iter().all(Result::is_ok), "{results:?}");
+        assert_eq!(loaded, Some(key));
     }
 
     #[test]

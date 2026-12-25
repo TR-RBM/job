@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::MutexGuard;
 use std::time::Duration;
 
-use super::{Daemon, RESULT_POLL_MS, Shared, signal_job};
+use super::{Daemon, RESULT_POLL_MS, Shared};
 use crate::cli2::Answer;
 use crate::cli2::listing::state_name;
 use crate::idset::{Action, Call, Entry, KIND, Outcome, Report, Set};
@@ -81,11 +81,12 @@ impl Daemon {
                 &[("id", id.to_string())],
             ));
         }
-        signal_job(
+        crate::process::deliver::to_job(
             self.cgroup(id).as_deref(),
             self.supervisors.get(&id),
             signal,
         )
+        .and_then(|delivery| delivery.settled(false))
         .map_err(|error| {
             crate::process::message(
                 "signal delivery failed: {error}; some processes may already have received it",
@@ -320,6 +321,11 @@ impl Daemon {
                 "released",
                 crate::lifecycle::message("only held Jobs can be released"),
             ),
+            Action::Retry { .. } if crate::elevate::asked_retry_refusal(job).is_some() => (
+                false,
+                "retried",
+                crate::elevate::asked_retry_refusal(job).unwrap_or_default(),
+            ),
             Action::Retry { allow_lost, .. } if job.state == State::Lost && !allow_lost => (
                 false,
                 "retried",
@@ -375,6 +381,12 @@ impl Daemon {
                     }
                     Err(reason) => refused(job, reason),
                 },
+                Action::Retry { .. } if crate::elevate::asked_retry_refusal(job).is_some() => {
+                    refused(
+                        job,
+                        crate::elevate::asked_retry_refusal(job).unwrap_or_default(),
+                    )
+                }
                 Action::Retry {
                     held,
                     env,
